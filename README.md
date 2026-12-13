@@ -140,7 +140,7 @@ confirmation code arrives through the forwarding that `setup` created, so run
 | `cmail doctor [--offline]` | Read-only configuration, registrar tool, and authentication checks |
 | `cmail send-as` | Optional guided Gmail "Send mail as" |
 | `cmail sending enable [--dmarc auto\|none\|reject] [--dry-run]` | Onboard the domain to free Cloudflare Email Sending with a separate sending-only token; shows the DNS records and DMARC outcome and asks before writing. Never edits DNS: with `--dmarc none` you add `_dmarc` by hand first |
-| `cmail notify [MESSAGE] [--stdin] [--subject TEXT] [--to EMAIL] [--from LOCAL]` | Send a plain-text message to your own verified inbox (default `DEST_EMAIL`) with `CF_SENDING_TOKEN`; never prompts, so cron can run it. Refuses an unverified or unregistered recipient before sending (the Workers Free plan sends only to verified destinations) |
+| `cmail notify [MESSAGE] [--stdin] [--subject TEXT] [--to EMAIL] [--from LOCAL]` | Send a plain-text message to your own verified inbox (default `DEST_EMAIL`) with `CF_SENDING_TOKEN`; never prompts, so cron can run it. With `CLOUDFLARE_API_TOKEN` set, refuses an unverified or unregistered recipient before sending; without it, cmail warns and sends, and Cloudflare's Workers Free plan refuses an unverified recipient (HTTP 403, error code 10208) |
 | `cmail config init\|show\|check\|set\|path` | Manage the private configuration |
 | `cmail completion bash\|zsh\|fish` | Print a shell completion script |
 

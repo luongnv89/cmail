@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The README's `cmail notify` row now says the unverified-recipient
+  refusal before sending needs `CLOUDFLARE_API_TOKEN`; without it, cmail
+  warns and sends, and Cloudflare's Workers Free plan refuses an
+  unverified recipient (HTTP 403, error code 10208) (#50).
 - Local parts (`ADDRESSES`, `NOTIFY_FROM`, the local part of
   `DEST_EMAIL`, `cmail notify --from` / `--to` and `cmail forward`) must
   now be RFC 5321 dot-atoms: a trailing dot (`a.`) or consecutive dots
