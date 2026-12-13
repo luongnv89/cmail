@@ -13,8 +13,8 @@
 class Cmail < Formula
   desc "Free custom-domain email with Cloudflare Email Routing"
   homepage "https://github.com/luongnv89/cmail"
-  url "https://github.com/luongnv89/cmail/archive/refs/tags/v0.5.0.tar.gz"
-  sha256 "1f1cfa76d9eba61a4f16c288ccf45209be00f77c19cfa7c12c1da307449871b7"
+  url "https://github.com/luongnv89/cmail/archive/refs/tags/v0.6.0.tar.gz"
+  sha256 "ab4683223761e6a1c587c6df19bd9431ee59e8cda5b077cf7d2ecc710d9e0ada"
   license "MIT"
   head "https://github.com/luongnv89/cmail.git", branch: "main"
 
