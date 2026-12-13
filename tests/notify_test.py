@@ -172,7 +172,10 @@ class Success(Notify):
     def test_from_flag_beats_notify_from_beats_first_address(self):
         cases = [({'ADDRESSES': 'contact,hello'}, [], 'contact@example.com'),
                  ({'ADDRESSES': 'contact,hello', 'NOTIFY_FROM': 'alerts'}, [], 'alerts@example.com'),
-                 ({'ADDRESSES': 'contact,hello', 'NOTIFY_FROM': 'alerts'}, ['--from', 'ops'], 'ops@example.com')]
+                 ({'ADDRESSES': 'contact,hello', 'NOTIFY_FROM': 'alerts'}, ['--from', 'ops'], 'ops@example.com'),
+                 ({'ADDRESSES': 'contact'}, ['--from', 'first.last'], 'first.last@example.com'),
+                 ({'ADDRESSES': 'contact'}, ['--from', 'a+tag'], 'a+tag@example.com'),
+                 ({'ADDRESSES': 'contact', 'NOTIFY_FROM': 'a-b'}, [], 'a-b@example.com')]
         for settings, args, sender in cases:
             with self.subTest(sender=sender):
                 self.payloads.unlink(missing_ok=True)
@@ -436,6 +439,8 @@ class Refusals(Notify):
             ({'DOMAIN': None}, [], 'DOMAIN is required'),
             ({'ADDRESSES': "''"}, [], 'no sender — pass --from LOCAL, or set NOTIFY_FROM or ADDRESSES'),
             ({'NOTIFY_FROM': 'a@b.com'}, [], 'NOTIFY_FROM has an invalid value'),
+            ({'NOTIFY_FROM': 'alerts.'}, [], 'NOTIFY_FROM has an invalid value'),
+            ({'NOTIFY_FROM': 'a..b'}, [], 'NOTIFY_FROM has an invalid value'),
             ({'CF_ZONE_ID': '', 'CLOUDFLARE_API_TOKEN': None}, [],
              'set CF_ACCOUNT_ID, or CLOUDFLARE_API_TOKEN and CF_ZONE_ID (run cmail setup)'),
             ({'CLOUDFLARE_API_TOKEN': None}, [],
@@ -454,6 +459,11 @@ class Refusals(Notify):
             (['--to', 'a@b', 'hi'], '--to must be an email address'),
             (['--from', 'hello@example.com', 'hi'], '--from must be a local part'),
             (['--from', '.hello', 'hi'], '--from must be a local part'),
+            (['--from', 'hello.', 'hi'], '--from must be a local part'),
+            (['--from', 'first..last', 'hi'], '--from must be a local part'),
+            (['--to', 'a.@example.net', 'hi'], '--to must be an email address'),
+            (['--to', 'a..b@example.net', 'hi'], '--to must be an email address'),
+            (['--to', '.a@example.net', 'hi'], '--to must be an email address'),
             (['--subject', 'two\nlines', 'hi'], '--subject must be a single line'),
             (['--subject', 'Bcc: x\r', 'hi'], '--subject must be a single line'),
             (['--subject', 'é' * 999, 'hi'], '--subject must be at most 998 characters'),
