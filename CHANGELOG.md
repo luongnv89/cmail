@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Local parts (`ADDRESSES`, `NOTIFY_FROM`, the local part of
+  `DEST_EMAIL`, `cmail notify --from` / `--to` and `cmail forward`) must
+  now be RFC 5321 dot-atoms: a trailing dot (`a.`) or consecutive dots
+  (`a..b`) are refused with the existing validation messages, as a leading
+  dot already was (#49). `cmail notify --to a.@example.net` now fails
+  argument validation (exit 2) instead of the recipient pre-check (exit 3),
+  and a saved value with misplaced dots now fails config validation.
 - Terminal output redesign (plain, piped and `--format json` output are
   unchanged). `cmail list` no longer hides each address's enabled/disabled
   state behind `…` when destinations are long. Tables in `status` and

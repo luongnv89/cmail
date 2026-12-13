@@ -1143,6 +1143,14 @@ esac''')
         self.assertIn('not on example.com', result.stderr)
         self.assertFalse(self.calls.exists())
 
+    def test_forward_rejects_local_part_with_misplaced_dots(self):
+        for address in ['hello.', 'first..last', '.hello', 'hello.@example.com']:
+            with self.subTest(address=address):
+                result = self.tty_forward(address, '--destination', self.NEW)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('ADDRESS must be a local part', result.stderr)
+                self.assertFalse(self.calls.exists())
+
     def test_forward_requires_terminal(self):
         self.forward_fixtures()
         result = self.invoke('forward', 'hello', '--destination', self.NEW)
