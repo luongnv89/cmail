@@ -15,7 +15,8 @@ SECRETS = ("CLOUDFLARE_API_TOKEN", "CF_SENDING_TOKEN", "GDDY_PAT")
 PUBLIC = ("DOMAIN", "DEST_EMAIL", "ADDRESSES", "NOTIFY_FROM", "REGISTRAR", "GDDY_ENV", "CF_ACCOUNT_ID", "CF_ZONE_ID", "DRY_RUN")
 ALLOWED = set(REQUIRED) | set(SECRETS) | set(PUBLIC)
 DOMAIN = re.compile(r"(?=.{1,253}\Z)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}\Z")
-LOCAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
+# Mirrors local_valid in src/config.rs: no trailing dot and no "..", as cmail config check refuses them.
+LOCAL = re.compile(r"(?!.*\.\Z)(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
 # Keys whose format check alone admits an arbitrary opaque string, so --summary
 # must also screen the value for a token shape before echoing it. Addresses are
 # any comma-separated local parts (NOTIFY_FROM is one), so a misplaced credential
@@ -99,7 +100,8 @@ def is_email(value):
 
 
 def is_addresses(value):
-    addresses = [item.strip() for item in value.split(",")]
+    # Spaces only, like the binary: a tab next to an item makes it invalid.
+    addresses = [item.strip(" ") for item in value.split(",")]
     return all(LOCAL.fullmatch(item) for item in addresses) and len(set(addresses)) == len(addresses)
 
 
