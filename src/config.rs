@@ -234,6 +234,9 @@ pub fn local_valid(value: &str) -> bool {
         && b.len() <= 64
         && b[0].is_ascii_alphanumeric()
         && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(c))
+        // RFC 5321 dot-atom: dots only between atoms; Cloudflare rejects the rest.
+        && !value.ends_with('.')
+        && !value.contains("..")
 }
 
 /// Split ADDRESSES into trimmed local parts (spaces only, as the setup always did).
@@ -556,6 +559,27 @@ mod tests {
             assert!(!field_valid("NOTIFY_FROM", bad), "{bad}");
         }
         assert!(key_valid("NOTIFY_FROM") && !is_secret("NOTIFY_FROM"));
+        for bad in [".a", "a.", "a..b"] {
+            assert!(!field_valid("NOTIFY_FROM", bad), "{bad}");
+            assert!(!field_valid("ADDRESSES", bad), "{bad}");
+            assert!(!field_valid("ADDRESSES", &format!("hello, {bad}")), "{bad}");
+            assert!(!field_valid("DEST_EMAIL", &format!("{bad}@example.net")), "{bad}");
+        }
+        for good in ["hello", "first.last", "a+tag", "a-b", "a-", "a_"] {
+            assert!(field_valid("NOTIFY_FROM", good), "{good}");
+            assert!(field_valid("ADDRESSES", good), "{good}");
+            assert!(field_valid("DEST_EMAIL", &format!("{good}@example.net")), "{good}");
+        }
+    }
+
+    #[test]
+    fn local_part_is_a_dot_atom() {
+        assert!(!local_valid(".hello"), "leading dot");
+        assert!(!local_valid("hello."), "trailing dot");
+        assert!(!local_valid("first..last"), "consecutive dots");
+        assert!(!local_valid("a...b"), "three dots");
+        assert!(!local_valid("a.b."), "trailing dot after a dotted atom");
+        assert!(local_valid("first.last") && local_valid("a.b.c") && local_valid("a"), "single dots between atoms");
     }
 
     fn private(dir: &Path, body: &str) -> PathBuf {
