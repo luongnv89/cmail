@@ -113,7 +113,9 @@ impl Mode {
             Role::Low => color(LOW, 92),
             Role::Mid => color(MID, 93),
             Role::High => color(HIGH, 91),
-            Role::Grad(point) => color(gradient(point), [92, 93, 91][(point.min(100) as usize * 3).saturating_sub(1) / 100]),
+            Role::Grad(point) => {
+                color(gradient(point), [92, 93, 91][(point.min(100) as usize * 3).saturating_sub(1) / 100])
+            }
         };
         format!("\x1b[{code}m")
     }
@@ -381,6 +383,11 @@ fn render_line(mode: &Mode, line: &Line, max: usize) -> (String, usize) {
     (out, used)
 }
 
+/// Paint a line within `max` cells (for stderr lines outside a box).
+pub fn paint_line(mode: &Mode, line: &Line, max: usize) -> String {
+    render_line(mode, line, max).0
+}
+
 /// Pad cells of each column to a common width (two spaces between columns).
 pub fn table(rows: &[Vec<Line>]) -> Vec<Line> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -434,7 +441,9 @@ pub fn meter_cells(mode: &Mode, value: u8, cells: usize) -> Line {
         .collect()
 }
 
-/// A meter followed by its value, right-aligned: `■■■■■·····  50%`.
+/// A meter followed by its value, right-aligned: `■■■■■·····  50%`. No command
+/// shows a percentage yet (the wait line shows time instead), so only tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn meter(mode: &Mode, value: u8, cells: usize) -> Line {
     let mut line = meter_cells(mode, value, cells);
     line.push(span(Role::Text, format!(" {:>3}%", value.min(100))));
@@ -648,9 +657,8 @@ pub struct Record {
 /// padded to the longest, values wrapped under their first character.
 pub fn stack(records: &[Record], room: usize) -> Vec<Vec<Line>> {
     let heads = records.iter().map(|r| r.head.len()).max().unwrap_or(0);
-    let head_w: Vec<usize> = (0..heads)
-        .map(|c| records.iter().filter_map(|r| r.head.get(c)).map(line_width).max().unwrap_or(0))
-        .collect();
+    let head_w: Vec<usize> =
+        (0..heads).map(|c| records.iter().filter_map(|r| r.head.get(c)).map(line_width).max().unwrap_or(0)).collect();
     let aligned = records.iter().all(|r| {
         let n = r.head.len();
         n == 0 || head_w[..n - 1].iter().map(|w| w + 2).sum::<usize>() + line_width(&r.head[n - 1]) <= room
@@ -689,7 +697,11 @@ pub fn stack(records: &[Record], room: usize) -> Vec<Vec<Line>> {
             for (label, role, value) in &record.fields {
                 let indent = 2 + label_w + 2;
                 let prefix = format!("  {label}{}  ", " ".repeat(label_w - width(label)));
-                for (i, part) in wrap(value, room.saturating_sub(indent)).into_iter().enumerate() {
+                let avail = room.saturating_sub(indent);
+                // Lists break between items first, so a destination stays on one line.
+                let parts = if value.contains(", ") { wrap_list(value, avail) } else { None }
+                    .unwrap_or_else(|| wrap(value, avail));
+                for (i, part) in parts.into_iter().enumerate() {
                     let lead = if i == 0 { prefix.clone() } else { " ".repeat(indent) };
                     lines.push(vec![span(Role::Text, lead), span(*role, part)]);
                 }
@@ -904,16 +916,23 @@ mod tests {
                 assert!((0..3).all(|k| (counts[k] > 0) == (split[k] > 0)), "{counts:?} {cells} {split:?}");
             }
         }
-        let none: String = tally(&mode(Tier::None, Glyphs::Unicode), [1, 1, 1], 6).iter().map(|s| s.text.as_str()).collect();
+        let none: String =
+            tally(&mode(Tier::None, Glyphs::Unicode), [1, 1, 1], 6).iter().map(|s| s.text.as_str()).collect();
         assert_eq!(none, "●●▲▲✗✗");
-        let ascii: String = tally(&mode(Tier::None, Glyphs::Ascii), [1, 1, 1], 6).iter().map(|s| s.text.as_str()).collect();
+        let ascii: String =
+            tally(&mode(Tier::None, Glyphs::Ascii), [1, 1, 1], 6).iter().map(|s| s.text.as_str()).collect();
         assert_eq!(ascii, "++!!xx");
     }
 
     #[test]
     fn tally_line_drops_the_bar_but_never_the_count() {
         let m = mode(Tier::None, Glyphs::Unicode);
-        let text = |room| tally_line(&m, Some("rules"), [3, 0, 1], "enabled", room).iter().map(|s| s.text.as_str()).collect::<String>();
+        let text = |room| {
+            tally_line(&m, Some("rules"), [3, 0, 1], "enabled", room)
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        };
         assert_eq!(text(80), format!("rules  {}  3/4 enabled", "●".repeat(15) + &"✗".repeat(5)));
         assert_eq!(text(20), "rules  3/4 enabled");
     }
@@ -926,7 +945,9 @@ mod tests {
             vec![span(Role::Text, "disabled")],
         ]];
         let cols = [col("address"), wrap_col("forwards to"), col("state")];
-        let text = |lines: Vec<Line>| lines.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>()).collect::<Vec<_>>();
+        let text = |lines: Vec<Line>| {
+            lines.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>()).collect::<Vec<_>>()
+        };
         let wide = text(grid(&cols, &rows, 100).unwrap());
         assert_eq!(wide.len(), 2);
         assert!(wide[0].starts_with("address") && wide[0].contains("forwards to"));
@@ -944,7 +965,11 @@ mod tests {
             fields: vec![("to".into(), Role::Text, "x@example.com, y@example.com".into())],
         };
         let text = |blocks: Vec<Vec<Line>>| {
-            blocks.into_iter().flatten().map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>()).collect::<Vec<_>>()
+            blocks
+                .into_iter()
+                .flatten()
+                .map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
         };
         let out = text(stack(&[rec("a@example.com", "● on"), rec("long@example.com", "✗ off")], 36));
         assert_eq!(out[0], "a@example.com     ● on");

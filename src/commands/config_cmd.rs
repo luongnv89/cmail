@@ -4,7 +4,7 @@ use crate::cli::ConfigCommand;
 use crate::config::{self, Config, Overrides, KEYS};
 use crate::error::{config_error, usage, Error, Result};
 use crate::output::{self, check, envelope, record};
-use crate::style::{boxed, clean, span, table, Line, Role};
+use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mode, Role};
 use crate::{term, ui};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -43,21 +43,78 @@ fn show(path: PathBuf) -> Result<()> {
             (value, false)
         };
         plain.push(record(&[key, &value]));
-        let role = if secret { Role::Dim } else { Role::Text };
-        let shown = if value.is_empty() { c.out.g().empty.to_string() } else { clean(&value, false) };
-        rows.push(vec![vec![span(Role::Title, key)], vec![span(role, shown)]]);
+        // Secrets carry only "set" or "empty", never the value.
+        let state = if secret && value == "empty" { "" } else { value.as_str() };
+        rows.push(vec![vec![span(Role::Title, key)], setting_cell(&c.out, key, state, secret)]);
     }
     if c.json {
         let data =
             serde_json::json!({"path": config.path.display().to_string(), "settings": settings, "secrets": secrets});
         output::print(&envelope("config show", data));
     } else if c.out.styled {
-        let footer = clean(&config.path.display().to_string(), false);
-        output::print(&boxed(&c.out, "cmail config", Some(&footer), &[table(&rows)]));
+        let home = std::env::var("HOME").unwrap_or_default();
+        output::print(&render_show(&c.out, &rows, &shown_path(&config.path.display().to_string(), &home)));
     } else {
         output::print(&plain.join("\n"));
     }
     Ok(())
+}
+
+/// Keys `cmail config check` requires.
+const REQUIRED: [&str; 5] = ["DOMAIN", "DEST_EMAIL", "ADDRESSES", "CLOUDFLARE_API_TOKEN", "GDDY_ENV"];
+
+/// A setting's value with its state: required and set `● value`, required and
+/// empty `✗ missing`, optional and empty `— not set (optional)`, else the value.
+fn setting_cell(mode: &Mode, key: &str, value: &str, secret: bool) -> Line {
+    let required = REQUIRED.contains(&key);
+    if value.is_empty() {
+        return if required {
+            status(mode, Level::Bad, "missing")
+        } else {
+            vec![span(Role::Dim, format!("{} not set (optional)", mode.g().empty))]
+        };
+    }
+    let shown = clean(value, false);
+    if required || secret {
+        status(mode, Level::Ok, &shown)
+    } else {
+        vec![span(Role::Text, format!("  {shown}"))]
+    }
+}
+
+/// `~` for the home directory, so the file name is what the footer keeps.
+fn shown_path(path: &str, home: &str) -> String {
+    let path = clean(path, false);
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => path,
+    }
+}
+
+fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
+    let room = style::room(mode);
+    // Too narrow for two columns: each key on its own line, its value indented below.
+    let body = grid(&[col(""), col("")], rows, room).unwrap_or_else(|| {
+        let mut lines = Vec::new();
+        for row in rows {
+            lines.push(row[0].clone());
+            let value = &row[1];
+            if style::line_width(value) + 2 <= room {
+                let mut line = vec![span(Role::Text, "  ")];
+                line.extend(value.iter().cloned());
+                lines.push(line);
+            } else {
+                let text: String = value.iter().map(|s| s.text.as_str()).collect();
+                let role = value.last().map_or(Role::Text, |s| s.role);
+                for part in style::wrap(text.trim_start(), room.saturating_sub(2)) {
+                    lines.push(vec![span(Role::Text, "  "), span(role, part)]);
+                }
+            }
+        }
+        lines
+    });
+    let footer = style::truncate_left(path, style::label_room(mode), mode.g().ellipsis);
+    boxed(mode, "cmail config", Some(&footer), &[body])
 }
 
 fn check_ready(path: PathBuf) -> Result<()> {
@@ -120,4 +177,45 @@ fn set(path: PathBuf, key: &str, value: Option<&str>, stdin: bool) -> Result<()>
     config.set(key, &value)?;
     output::print(&format!("Updated {key} (value hidden)."));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::{width, Glyphs, Tier};
+
+    fn text(line: &Line) -> String {
+        line.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn settings_show_their_state() {
+        let m = Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: 80 };
+        assert_eq!(text(&setting_cell(&m, "DOMAIN", "example.com", false)), "● example.com");
+        assert_eq!(text(&setting_cell(&m, "DEST_EMAIL", "", false)), "✗ missing");
+        assert_eq!(text(&setting_cell(&m, "CLOUDFLARE_API_TOKEN", "set", true)), "● set");
+        assert_eq!(text(&setting_cell(&m, "NOTIFY_FROM", "", false)), "— not set (optional)");
+        assert_eq!(text(&setting_cell(&m, "REGISTRAR", "manual", false)), "  manual");
+        assert_eq!(text(&setting_cell(&m, "CF_SENDING_TOKEN", "", true)), "— not set (optional)");
+        assert_eq!(text(&setting_cell(&m, "CLOUDFLARE_API_TOKEN", "", true)), "✗ missing");
+    }
+
+    #[test]
+    fn footer_keeps_the_file_name() {
+        assert_eq!(shown_path("/home/me/.config/cmail/.env", "/home/me"), "~/.config/cmail/.env");
+        assert_eq!(shown_path("/home/meta/x.env", "/home/me"), "/home/meta/x.env");
+        let rows: Vec<Vec<Line>> = KEYS
+            .iter()
+            .map(|k| vec![vec![span(Role::Title, *k)], vec![span(Role::Text, "owner@example.net")]])
+            .collect();
+        for w in [80, 40, 24] {
+            let m = Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: w };
+            let out = render_show(&m, &rows, "/var/folders/vp/a-long-temporary-directory/T/tmp/c.env");
+            assert!(out.lines().all(|l| width(l) <= w), "{out}");
+            assert!(out.contains("c.env"), "{out}");
+            for key in KEYS {
+                assert!(out.contains(key), "{w} {key}\n{out}");
+            }
+        }
+    }
 }

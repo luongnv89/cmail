@@ -214,7 +214,9 @@ class Destination(Flow):
         self.fixtures[self.REGISTER] = ok(self.PENDING)
         self.save()
         result = self.setup()
-        self.expect(result, 0, 'verification email sent to owner@example.net', 'still unverified', 'owner@example.net verified')
+        self.expect(result, 0, 'verification email sent to owner@example.net', 'still unverified', 'owner@example.net verified',
+                    'step 1/9 · Dependencies', 'step 8/9 · Destination address: owner@example.net',
+                    'step 9/9 · Forwarding addresses')
         self.assertEqual(self.writes(), [self.REGISTER])
         self.assertEqual(self.sent()[0]['body'], {'email': 'owner@example.net'})
         self.assertIn('sleep 15', self.log())

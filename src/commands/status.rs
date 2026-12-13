@@ -4,7 +4,9 @@ use crate::cloudflare::{describe_targets, Cf};
 use crate::config::{Config, Overrides};
 use crate::error::{config_error, Result};
 use crate::output::{self, envelope, record};
-use crate::style::{self, boxed, clean, col, grid, table, span, stack, status as mark, wrap_col, Level, Line, Mode, Record, Role};
+use crate::style::{
+    self, boxed, clean, col, grid, span, stack, status as mark, wrap_col, Level, Line, Mode, Record, Role,
+};
 use crate::ui;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -89,7 +91,11 @@ pub fn render_status(mode: &Mode, data: &Value) -> String {
     let overview = grid(
         &[col(""), col(""), col("")],
         &[
-            vec![cell(Role::Title, "zone"), mark(mode, zone_level, &clean(&zone_status, false)), cell(Role::Dim, &zone_id)],
+            vec![
+                cell(Role::Title, "zone"),
+                mark(mode, zone_level, &clean(&zone_status, false)),
+                cell(Role::Dim, &zone_id),
+            ],
             vec![cell(Role::Title, "routing"), mark(mode, routing_level, on_off(enabled)), cell(Role::Dim, &routing)],
         ],
         room,
@@ -147,7 +153,7 @@ pub fn render_status(mode: &Mode, data: &Value) -> String {
     if rule_rows.is_empty() {
         rule_lines.push(cell(Role::Dim, "none"));
     } else {
-        rule_lines.extend(forwarding(&rule_rows, room).0);
+        rule_lines.extend(forwarding(&rule_rows, room));
     }
     let footer = format!(
         "{}{sep}{} enabled{sep}{}",
@@ -164,19 +170,26 @@ fn flat(records: Vec<Vec<Line>>) -> Vec<Line> {
     records.into_iter().flatten().collect()
 }
 
-/// `address  forwards to  state` rows as a table, or stacked records (the second
-/// value is true) when the table cannot fit `room`.
-fn forwarding(rows: &[(Line, String, Line)], room: usize) -> (Vec<Line>, bool) {
+/// `address  forwards to  state` rows as a table, when it fits `room`.
+fn forwarding_table(rows: &[(Line, String, Line)], room: usize) -> Option<Vec<Line>> {
     let table: Vec<Vec<Line>> =
         rows.iter().map(|(a, to, s)| vec![a.clone(), vec![span(Role::Text, to.clone())], s.clone()]).collect();
-    if let Some(lines) = grid(&[col("address"), wrap_col("forwards to"), col("state")], &table, room) {
-        return (lines, false);
-    }
-    let records: Vec<Record> = rows
-        .iter()
-        .map(|(a, to, s)| Record { head: vec![a.clone(), s.clone()], fields: vec![("to".into(), Role::Text, to.clone())] })
-        .collect();
-    (flat(stack(&records, room)), true)
+    grid(&[col("address"), wrap_col("forwards to"), col("state")], &table, room)
+}
+
+/// The same rows as stacked records: `address  state`, then `to  destinations`.
+fn forwarding_records(rows: &[(Line, String, Line)]) -> Vec<Record> {
+    rows.iter()
+        .map(|(a, to, s)| Record {
+            head: vec![a.clone(), s.clone()],
+            fields: vec![("to".into(), Role::Text, to.clone())],
+        })
+        .collect()
+}
+
+/// The table, or the stacked records joined into one section.
+fn forwarding(rows: &[(Line, String, Line)], room: usize) -> Vec<Line> {
+    forwarding_table(rows, room).unwrap_or_else(|| flat(stack(&forwarding_records(rows), room)))
 }
 
 /// A bare `cmail`: the configured domain's addresses, exactly as `cmail list`.
@@ -228,32 +241,57 @@ pub fn render_list(mode: &Mode, data: &Value) -> String {
         });
         return lines.join("\n");
     }
-    let rows: Vec<Vec<Line>> = addresses
+    let room = style::room(mode);
+    let on = addresses.iter().filter(|a| a["enabled"] == true).count();
+    let rows: Vec<(Line, String, Line)> = addresses
         .iter()
         .map(|a| {
             let on = a["enabled"] == true;
-            vec![
+            (
                 cell(Role::Text, &shown(a)),
-                cell(Role::Dim, mode.g().arrow),
-                cell(Role::Text, &describe_targets(&a["actions"], true)),
+                clean(&describe_targets(&a["actions"], true), false),
                 mark(mode, if on { Level::Ok } else { Level::Bad }, on_off(on)),
-            ]
+            )
         })
         .collect();
-    let body = if rows.is_empty() { vec![cell(Role::Dim, "no addresses")] } else { table(&rows) };
+    let mut sections = Vec::new();
+    let mut first = style::tally_lines(mode, None, [on, 0, addresses.len() - on], "enabled", room);
+    if rows.is_empty() {
+        first.push(cell(Role::Dim, "no addresses"));
+        sections.push(first);
+    } else if let Some(table) = forwarding_table(&rows, room) {
+        first.extend(table);
+        sections.push(first);
+    } else {
+        // Stacked: one section per address, so each record stands apart.
+        sections.push(first);
+        sections.extend(stack(&forwarding_records(&rows), room));
+    }
+    let catch_head = Line::from([span(Role::Title, "catch-all")]);
     let catch = if catch_all.is_null() {
-        vec![vec![span(Role::Title, "catch-all "), span(Role::Dim, "(any other address): not configured")]]
+        let line = vec![span(Role::Title, "catch-all "), span(Role::Dim, "(any other address): not configured")];
+        if style::line_width(&line) <= room {
+            vec![line]
+        } else {
+            flat(stack(&[Record { head: vec![catch_head, cell(Role::Dim, "not configured")], fields: vec![] }], room))
+        }
     } else {
         let on = catch_all["enabled"] == true;
-        let mut line = vec![span(Role::Title, "catch-all "), span(Role::Dim, format!("{} ", mode.g().arrow))];
-        line.push(span(Role::Text, clean(&describe_targets(&catch_all["actions"], true), false)));
+        let state = mark(mode, if on { Level::Ok } else { Level::Bad }, on_off(on));
+        let to = clean(&describe_targets(&catch_all["actions"], true), false);
+        let mut line = vec![span(Role::Title, "catch-all"), span(Role::Text, "  "), span(Role::Text, to.clone())];
         line.push(span(Role::Text, "  "));
-        line.extend(mark(mode, if on { Level::Ok } else { Level::Bad }, on_off(on)));
-        vec![line]
+        line.extend(state.clone());
+        if style::line_width(&line) <= room {
+            vec![line]
+        } else {
+            flat(stack(&[Record { head: vec![catch_head, state], fields: vec![("to".into(), Role::Text, to)] }], room))
+        }
     };
+    sections.push(catch);
     let title = format!("{} addresses", clean(&text(&data["domain"]), false));
-    let footer = format!("{} addresses", addresses.len());
-    boxed(mode, &title, Some(&footer), &[body, catch])
+    let footer = format!("{}{}{on} enabled", style::count(addresses.len(), "address", "addresses"), mode.g().sep);
+    boxed(mode, &title, Some(&footer), &sections)
 }
 
 #[cfg(test)]
@@ -331,12 +369,62 @@ mod tests {
 
     #[test]
     fn status_wide_has_headers_and_narrow_stacks() {
-        let wide = strip(&render_status(&Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: 80 }, &sample()));
+        let wide = strip(&render_status(
+            &Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: 80 },
+            &sample(),
+        ));
         assert!(wide.contains("forwards to"), "{wide}");
         assert!(wide.contains("3 rules · 2 enabled · 2 destinations"), "{wide}");
-        let narrow = strip(&render_status(&Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: 40 }, &sample()));
+        let narrow = strip(&render_status(
+            &Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: 40 },
+            &sample(),
+        ));
         assert!(!narrow.contains("forwards to"), "{narrow}");
         assert!(narrow.contains("  to  owner@example.net"), "{narrow}");
+    }
+
+    fn list_sample() -> Value {
+        let fwd = |dests: &[(&str, &str)]| json!([{"type": "forward", "destinations": dests.iter().map(|(e, s)| json!({"email": e, "state": s})).collect::<Vec<_>>()}]);
+        json!({
+            "domain": "example.com",
+            "addresses": [
+                {"address": "bot@example.com", "enabled": true, "actions": [{"type": "worker", "value": ["parser"]}]},
+                {"address": "contact@example.com", "enabled": false,
+                 "actions": fwd(&[("pending@example.org", "unverified"), ("ghost@example.io", "unregistered")])},
+                {"address": "hello@example.com", "enabled": true, "actions": fwd(&[("owner@example.net", "verified")])}
+            ],
+            "catch_all": {"enabled": false, "actions": fwd(&[("owner@example.net", "verified")])}
+        })
+    }
+
+    #[test]
+    fn list_always_shows_state_and_keeps_every_field() {
+        for w in [80, 60, 40, 24] {
+            let mode = Mode { styled: true, tier: Tier::C256, glyphs: Glyphs::Unicode, width: w };
+            let out = render_list(&mode, &list_sample());
+            let plain = strip(&out);
+            for line in plain.lines() {
+                assert!(width(line) <= w, "width {w}: {line:?}\n{plain}");
+            }
+            assert!(
+                !plain.contains('…') || plain.lines().last().unwrap().contains('…'),
+                "width {w}: value cut\n{plain}"
+            );
+            assert_eq!(plain.matches("● enabled").count(), 2, "width {w}\n{plain}");
+            assert_eq!(plain.matches("✗ disabled").count(), 2, "width {w}\n{plain}");
+            let all = squashed(&out);
+            for field in [
+                "bot@example.com",
+                "workerparser",
+                "pending@example.org(unverified),",
+                "ghost@example.io(unregistered)",
+                "owner@example.net(verified)",
+                "catch-all",
+                "2/3enabled",
+            ] {
+                assert!(all.contains(field), "width {w}: {field}\n{plain}");
+            }
+        }
     }
 
     #[test]

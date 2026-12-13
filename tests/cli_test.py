@@ -2,6 +2,7 @@
 """Offline CLI subprocess contracts. Credentials and providers are synthetic."""
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -261,6 +262,44 @@ esac''')
             self.assertNotIn('\x1b',result.stdout)
         rule=[l for l in self.invoke('status').stdout.splitlines() if l.startswith('rule')][0]
         self.assertEqual(len(rule.split('\t')),4,rule)
+
+    def styled_lines_fit(self, text, width):
+        plain = re.sub(r'\x1b\[[0-9;]*m', '', text)
+        wide = [line for line in plain.splitlines() if len(line) > width]
+        self.assertEqual(wide, [], plain)
+
+    def test_forced_color_fits_a_phone_terminal(self):
+        self.list_fixtures()
+        for args in (('status',), ('list',), ('doctor',), ('config', 'show'), ('setup', '--dry-run')):
+            for width in ('40', '24'):
+                with self.subTest(args=args, width=width):
+                    result = self.invoke(*args, env={'FORCE_COLOR': '1', 'COLUMNS': width})
+                    self.assertIn('\x1b[', result.stdout)
+                    self.styled_lines_fit(result.stdout, int(width))
+
+    def test_list_shows_every_state_at_80_columns(self):
+        self.list_fixtures()
+        result = self.invoke('list', env={'FORCE_COLOR': '1', 'NO_COLOR': '1', 'COLUMNS': '80'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('…', result.stdout)
+        self.assertEqual(result.stdout.count('● enabled'), 3, result.stdout)
+        self.assertEqual(result.stdout.count('✗ disabled'), 2, result.stdout)
+        self.assertIn('forwards to', result.stdout)
+
+    def test_piped_output_ignores_width(self):
+        self.list_fixtures()
+        for args in (('status',), ('list',), ('doctor',), ('config', 'show'), ('setup', '--dry-run')):
+            with self.subTest(args=args):
+                narrow = self.invoke(*args, env={'COLUMNS': '40'})
+                wide = self.invoke(*args, env={'COLUMNS': '200'})
+                self.assertEqual(narrow.stdout, wide.stdout)
+                self.assertNotIn('\x1b', narrow.stdout)
+
+    def test_errors_wrap_to_the_terminal(self):
+        result = self.invoke('config', 'set', 'CLOUDFLARE_API_TOKEN', 'x', env={'FORCE_COLOR': '1', 'COLUMNS': '40'})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.styled_lines_fit(result.stderr, 40)
+        self.assertIn('never pass a token', re.sub(r'\s+', ' ', re.sub(r'\x1b\[[0-9;]*m', '', result.stderr)))
 
     def test_quiet_keeps_errors_and_results(self):
         result=self.invoke('doctor','--offline','--quiet')

@@ -330,7 +330,8 @@ Public DNS can cache the missing answer for up to 30 minutes after you add it.
 /// the wait, so an error never counts as found (fail closed).
 fn wait_for_dmarc(domain: &str) -> Result<()> {
     let limit = ui::ctx().wait_timeout;
-    let deadline = Instant::now() + Duration::from_secs(limit);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(limit);
     ui::note(&format!("waiting for _dmarc.{domain} in public DNS (rechecking every 15s, up to {limit}s)…"));
     let mut errors = 0;
     let mut last_error = None;
@@ -342,14 +343,14 @@ fn wait_for_dmarc(domain: &str) -> Result<()> {
             break; // the previous round already re-checked at the deadline
         }
         if left > 0 {
-            term::sleep(left.min(15));
+            ui::wait("_dmarc record", started, limit, "missing", left.min(15));
         }
         match read_dmarc(domain)? {
             Ok(DmarcState::Present { .. }) => return Ok(()),
             Ok(DmarcState::Missing) => {
                 errors = 0;
                 last_error = None;
-                ui::note("_dmarc still missing — waiting…");
+                ui::wait_note("_dmarc still missing — waiting…");
             }
             Err(reason) => {
                 errors += 1;
