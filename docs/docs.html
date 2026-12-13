@@ -83,21 +83,24 @@ bash install.sh --local      # or: cargo install --path .</code></pre>
         <div class="term" aria-label="Example: cmail status and cmail doctor">
           <div class="term-bar" aria-hidden="true"><i></i><i></i><i></i><span>example</span></div>
           <pre><span class="p">$</span> cmail list
-╭─┐example.com addresses┌──────────────────────────────────────────╮
-│ contact@example.com  →  owner@example.net (verified)  ✗ disabled │
-│ hello@example.com    →  owner@example.net (verified)  ● enabled  │
-├──────────────────────────────────────────────────────────────────┤
-│ catch-all → drop  ✗ disabled                                     │
-╰─┘2 addresses└────────────────────────────────────────────────────╯
+╭─┐example.com addresses┌───────────────────────────────────────╮
+│ <span class="k">■■■■■■■■■■</span><span class="e">■■■■■■■■■■</span>  1/2 enabled                             │
+│ address              forwards to                   state      │
+│ contact@example.com  owner@example.net (verified)  <span class="e">✗</span> disabled │
+│ hello@example.com    owner@example.net (verified)  <span class="k">●</span> enabled  │
+├───────────────────────────────────────────────────────────────┤
+│ catch-all  drop  <span class="e">✗</span> disabled                                   │
+╰─┘2 addresses · 1 enabled└─────────────────────────────────────╯
 
 <span class="p">$</span> cmail doctor --offline
 ╭─┐cmail doctor┌──────────────────────────────────────────────╮
-│ ● pass  config     configuration ready                      │
-│ ● pass  registrar  manual registrar mode; gddy not required │
+│ <span class="k">■■■■■■■■■■■■■■■■■■■■</span>  2/2 ok                                │
+│ <span class="k">●</span> pass  config     configuration ready                      │
+│ <span class="k">●</span> pass  registrar  manual registrar mode; gddy not required │
 ╰─┘2 checks · 2 ok└───────────────────────────────────────────╯</pre>
         </div>
         <p class="meta">Destinations are marked <code>verified</code>, <code>unverified</code> (click the Cloudflare link) or <code>unregistered</code>.</p>
-        <p class="meta">On a terminal, reports are drawn as boxes. Piped into another program they become plain tab-separated records, one per line with no header (for example <code>hello@example.com→owner@example.net (verified)→enabled</code>, where → is a tab). For scripts, prefer <code>--format json</code>.</p>
+        <p class="meta">On a terminal, reports are drawn as boxes with a bar of ok, attention and failed counts. They fit the terminal width: on a narrow screen such as a phone, each record stacks onto its own lines instead of being cut. Piped into another program they become plain tab-separated records, one per line with no header (for example <code>hello@example.com→owner@example.net (verified)→enabled</code>, where → is a tab). For scripts, prefer <code>--format json</code>.</p>
         <p class="meta">To move an existing address to a new inbox, run <code>cmail forward hello --destination new@example.org</code> in a terminal. The address and its rule stay; only the destination changes. If Cloudflare has not verified the new inbox, nothing changes: cmail offers to send the verification email, and you rerun the command after clicking the link. <code>DEST_EMAIL</code> is updated only when every configured address then forwards to the new inbox.</p>
       </section>
 

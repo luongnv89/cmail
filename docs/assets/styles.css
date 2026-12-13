@@ -4,7 +4,7 @@
   --ink: #000000; --paper: #FFFFFF; --muted: #6B7280; --accent: #22C55E;
   --soft: #F5F5F4; --line: #D6D3D1; --warn: #B45309;
   --term-bg: #0C110E; --term-ink: #E7E5E4; --term-dim: #A8A29E; --term-ok: #4ADE80;
-  --term-ask: #FACC15; --term-step: #7DD3FC;
+  --term-ask: #FACC15; --term-step: #7DD3FC; --term-bad: #F87171;
   --mono: ui-monospace, 'SF Mono', Menlo, Consolas, 'Courier New', monospace;
 }
 * { box-sizing: border-box; }
@@ -109,6 +109,7 @@ details p { margin: .4rem 0; }
 .term .q { color: var(--term-ask); }
 .term .d { color: var(--term-dim); }
 .term .w { color: var(--term-ask); }
+.term .e { color: var(--term-bad); }
 .term .u { color: #FFFFFF; font-weight: 700; }
 .term .ln { display: block; }
 .term[data-replay] pre { max-height: 30rem; overflow-y: auto; }
