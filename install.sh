@@ -219,7 +219,7 @@ main() {
   done
   if [ -n "$VERSION" ]; then
     case "$VERSION" in v*) ;; *) VERSION="v$VERSION" ;; esac
-    printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+    grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' <<<"$VERSION" \
       || die "invalid release tag: $VERSION (expected vX.Y.Z)"
   fi
   [ -n "${HOME:-}" ] || die "HOME must be set"

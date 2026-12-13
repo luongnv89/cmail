@@ -224,7 +224,11 @@ class SiteTests(unittest.TestCase):
                      'domain you already own, at any registrar (e.g. example.com)']:
             self.assertIn(line, html)
             self.assertIn(line.rstrip(), source)
-        for header in re.findall(r'── ([^─]+?) ──', html):
+        numbered = re.findall(r'── step (\d+)/9 · ([^─]+?) ──', html)
+        self.assertEqual([int(n) for n, _ in numbered], list(range(1, 10)))
+        self.assertIn('pub const SETUP_STEPS: usize = 9;', source)
+        self.assertIn('step {n}/{total}', source)
+        for _, header in numbered:
             fixed = re.split(r'[:(]', header)[0].strip()
             self.assertIn(fixed, source, header)
         self.assertIn('Created private configuration:', source)

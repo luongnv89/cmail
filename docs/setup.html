@@ -208,48 +208,49 @@ Then:
           <pre><span class="p">$</span> cmail setup
 <span class="s">==&gt;</span> Setting up RECEIVING: your custom addresses will forward to an inbox you already use.
 
-<span class="s">── Dependencies ──</span>
+<span class="s">── step 1/9 · Dependencies ──</span>
 <span class="k"> ●</span> no external tools needed in manual registrar mode
 
-<span class="s">── Configuration ──</span>
+<span class="s">── step 2/9 · Configuration ──</span>
 <span class="q"> ?</span> email address to receive forwarded mail (any provider): <span class="u">you@gmail.com</span>
 <span class="q"> ?</span> domain you already own, at any registrar (e.g. example.com): <span class="u">example.com</span>
 
-<span class="s">── Cloudflare API token ──</span>
+<span class="s">── step 3/9 · Cloudflare API token ──</span>
 <span class="d">   … token instructions, browser opens …</span>
 <span class="q"> ?</span> paste Cloudflare API token: <span class="d">(hidden)</span>
 <span class="k"> ●</span> Cloudflare token verified and saved to .env
 
-<span class="s">── Cloudflare zone: example.com ──</span>
+<span class="s">── step 4/9 · Cloudflare zone: example.com ──</span>
 <span class="k"> ●</span> zone 9a7f…e21c — nameservers: ada.ns.cloudflare.com bob.ns.cloudflare.com
 
-<span class="s">── Registrar nameservers: example.com ──</span>
+<span class="s">── step 5/9 · Registrar nameservers: example.com ──</span>
 <span class="w"> ▲</span> zone is 'pending' — update the nameservers at your domain registrar yourself
 <span class="d">   … see step 4 …</span>
 
-<span class="s">── Waiting for zone activation (nameserver propagation) ──</span>
+<span class="s">── step 6/9 · Waiting for zone activation (nameserver propagation) ──</span>
 <span class="d">    status: pending — retrying in 20s</span>
+<span class="d">◷</span> activation  <span class="k">■■</span><span class="d">■■■■■■■■■■■■■■■■■■</span>  2m 40s / 20m  <span class="d">pending</span>
 <span class="k"> ●</span> zone active
 
-<span class="s">── Enable Cloudflare Email Routing ──</span>
+<span class="s">── step 7/9 · Enable Cloudflare Email Routing ──</span>
 <span class="k"> ●</span> email routing enabled (Cloudflare routing DNS records added and locked)
 
-<span class="s">── Destination address: you@gmail.com ──</span>
+<span class="s">── step 8/9 · Destination address: you@gmail.com ──</span>
 <span class="w"> ▲</span> verification email sent to you@gmail.com — click the Cloudflare link
 <span class="d">    still unverified — waiting (click the email link)…</span>
+<span class="d">◷</span> verification  <span class="k">■■■</span><span class="d">■■■■■■■■■■■■■■■■■</span>  3m 5s / 20m  <span class="d">unverified</span>
 <span class="k"> ●</span> you@gmail.com verified
 
-<span class="s">── Forwarding addresses (hello,contact -&gt; you@gmail.com) ──</span>
+<span class="s">── step 9/9 · Forwarding addresses (hello,contact -&gt; you@gmail.com) ──</span>
 <span class="k"> ●</span> hello@example.com -&gt; you@gmail.com
 <span class="k"> ●</span> contact@example.com -&gt; you@gmail.com
 
-<span class="u">Receiving is set up</span>
-  hello@example.com -&gt; you@gmail.com
-  contact@example.com -&gt; you@gmail.com
-
-Elapsed time: 6m 41s (401 seconds)</pre>
+╭─┐Receiving is set up┌─────────────────╮
+│ hello@example.com    <span class="d">→</span>  you@gmail.com │
+│ contact@example.com  <span class="d">→</span>  you@gmail.com │
+╰─┘Elapsed time: 6m 41s (401 seconds)└──╯</pre>
         </div>
-        <p class="term-caption">Illustrative session, shortened. Your values and timing will differ.</p>
+        <p class="term-caption">Illustrative session, shortened. Your values and timing will differ. In a terminal, each <code>◷</code> wait line redraws in place every second and disappears once the wait ends.</p>
       </div>
     </li>
 

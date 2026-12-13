@@ -39,6 +39,20 @@ pub enum Role {
     Low,
     Mid,
     High,
+    /// A point (0-100) on the low → mid → high gradient, for meter cells.
+    Grad(u8),
+}
+
+const LOW: (u8, u8, u8) = (0x77, 0xca, 0x9b);
+const MID: (u8, u8, u8) = (0xcb, 0xc0, 0x6c);
+const HIGH: (u8, u8, u8) = (0xdc, 0x4c, 0x4c);
+
+/// The gradient color at `point` (0-100): low → mid over 0-50, mid → high over 50-100.
+pub fn gradient(point: u8) -> (u8, u8, u8) {
+    let point = point.min(100) as f64;
+    let (from, to, t) = if point <= 50.0 { (LOW, MID, point / 50.0) } else { (MID, HIGH, (point - 50.0) / 50.0) };
+    let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * t + 0.5).floor() as u8;
+    (mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2))
 }
 
 /// Inputs to the per-stream decision, gathered from the process environment.
@@ -76,7 +90,7 @@ impl Mode {
         Mode { styled, tier, glyphs, width }
     }
 
-    fn colored(&self) -> bool {
+    pub fn colored(&self) -> bool {
         self.styled && self.tier != Tier::None
     }
 
@@ -96,9 +110,12 @@ impl Mode {
             Role::Title => "1".to_string(),
             Role::Dim => "2".to_string(),
             Role::Border => color((0x55, 0x6d, 0x59), 32),
-            Role::Low => color((0x77, 0xca, 0x9b), 92),
-            Role::Mid => color((0xcb, 0xc0, 0x6c), 93),
-            Role::High => color((0xdc, 0x4c, 0x4c), 91),
+            Role::Low => color(LOW, 92),
+            Role::Mid => color(MID, 93),
+            Role::High => color(HIGH, 91),
+            Role::Grad(point) => {
+                color(gradient(point), [92, 93, 91][(point.min(100) as usize * 3).saturating_sub(1) / 100])
+            }
         };
         format!("\x1b[{code}m")
     }
@@ -152,6 +169,9 @@ pub struct G {
     pub sep: &'static str,
     pub empty: &'static str,
     pub rule: &'static str,
+    pub cell: &'static str,
+    pub cell_empty: &'static str,
+    pub clock: &'static str,
 }
 
 pub static UNICODE: G = G {
@@ -175,6 +195,9 @@ pub static UNICODE: G = G {
     sep: " · ",
     empty: "—",
     rule: "──",
+    cell: "■",
+    cell_empty: "·",
+    clock: "◷",
 };
 
 pub static ASCII: G = G {
@@ -198,6 +221,9 @@ pub static ASCII: G = G {
     sep: ", ",
     empty: "-",
     rule: "--",
+    cell: "#",
+    cell_empty: ".",
+    clock: "*",
 };
 
 /// Make user-supplied text safe to print: controls become visible escapes.
@@ -223,7 +249,7 @@ pub fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-fn truncate(text: &str, max: usize, ellipsis: &str) -> String {
+pub fn truncate(text: &str, max: usize, ellipsis: &str) -> String {
     if width(text) <= max {
         return text.to_string();
     }
@@ -244,6 +270,103 @@ fn truncate(text: &str, max: usize, ellipsis: &str) -> String {
     out
 }
 
+/// Keep the end of `text` (a path's file name, say) within `max` cells.
+pub fn truncate_left(text: &str, max: usize, ellipsis: &str) -> String {
+    if width(text) <= max {
+        return text.to_string();
+    }
+    let ellipsis = if width(ellipsis) > max { "" } else { ellipsis };
+    let room = max - width(ellipsis);
+    let mut kept: Vec<char> = Vec::new();
+    let mut used = 0;
+    for ch in text.chars().rev() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > room {
+            break;
+        }
+        used += w;
+        kept.push(ch);
+    }
+    format!("{ellipsis}{}", kept.into_iter().rev().collect::<String>())
+}
+
+/// Greedy word wrap to `max` cells; a word longer than a line breaks at the width.
+pub fn wrap(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if !line.is_empty() && width(&line) + 1 + width(word) > max {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        let mut word = word;
+        while width(&line) + width(word) > max {
+            let room = max - width(&line);
+            let mut head = truncate(word, room, "");
+            if head.is_empty() {
+                if !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    continue;
+                }
+                // A character wider than the whole line still takes a line of its own.
+                head = word.chars().next().map(String::from).unwrap_or_default();
+            }
+            line.push_str(&head);
+            lines.push(std::mem::take(&mut line));
+            word = &word[head.len()..];
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Greedy word wrap that never breaks a word; a word wider than `max` gets a line of its own.
+pub fn wrap_words(text: &str, max: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if !line.is_empty() && width(&line) + 1 + width(word) > max {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    lines.push(line);
+    lines
+}
+
+/// `1 rule`, `2 rules`.
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Cells a box offers its content: the width less the frame, or the whole width
+/// below 30 columns, where boxes drop their frame.
+pub fn room(mode: &Mode) -> usize {
+    if mode.width < 30 {
+        mode.width
+    } else {
+        mode.width - 4
+    }
+}
+
+/// Cells a box offers its title or footer text.
+pub fn label_room(mode: &Mode) -> usize {
+    if mode.width < 30 {
+        mode.width
+    } else {
+        mode.width - 6
+    }
+}
+
 /// A run of text drawn in one role.
 #[derive(Clone, Debug)]
 pub struct Span {
@@ -257,7 +380,7 @@ pub fn span(role: Role, text: impl Into<String>) -> Span {
 
 pub type Line = Vec<Span>;
 
-fn line_width(line: &Line) -> usize {
+pub fn line_width(line: &Line) -> usize {
     line.iter().map(|s| width(&s.text)).sum()
 }
 
@@ -275,6 +398,11 @@ fn render_line(mode: &Mode, line: &Line, max: usize) -> (String, usize) {
         out.push_str(&mode.paint(part.role, &text));
     }
     (out, used)
+}
+
+/// Paint a line within `max` cells (for stderr lines outside a box).
+pub fn paint_line(mode: &Mode, line: &Line, max: usize) -> String {
+    render_line(mode, line, max).0
 }
 
 /// Pad cells of each column to a common width (two spaces between columns).
@@ -314,10 +442,323 @@ pub enum Level {
     Bad,
 }
 
+/// Meter cells: cell i (1..=cells) is filled when `value >= round(i * 100 / cells)`, in
+/// the gradient color at its position; empty cells are faint (`·` without color).
+pub fn meter_cells(mode: &Mode, value: u8, cells: usize) -> Line {
+    let g = mode.g();
+    (1..=cells)
+        .map(|i| {
+            let point = ((i * 100) as f64 / cells as f64 + 0.5).floor() as usize;
+            if value as usize >= point {
+                span(Role::Grad(point.min(100) as u8), g.cell)
+            } else {
+                span(Role::Dim, if mode.colored() { g.cell } else { g.cell_empty })
+            }
+        })
+        .collect()
+}
+
+/// A meter followed by its value, right-aligned: `■■■■■·····  50%`. No command
+/// shows a percentage yet (the wait line shows time instead), so only tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn meter(mode: &Mode, value: u8, cells: usize) -> Line {
+    let mut line = meter_cells(mode, value, cells);
+    line.push(span(Role::Text, format!(" {:>3}%", value.min(100))));
+    line
+}
+
+/// Split `cells` among ok/warn/bad counts in proportion, at least one cell per
+/// non-zero count, largest remainders first.
+pub fn tally_split(counts: [usize; 3], cells: usize) -> [usize; 3] {
+    let total: usize = counts.iter().sum();
+    if total == 0 || cells == 0 {
+        return [0; 3];
+    }
+    let mut split = [0usize; 3];
+    for k in 0..3 {
+        split[k] = counts[k] * cells / total;
+        if counts[k] > 0 && split[k] == 0 {
+            split[k] = 1;
+        }
+    }
+    while split.iter().sum::<usize>() > cells {
+        let k = (0..3).max_by_key(|&k| (split[k], 3 - k)).unwrap();
+        if split[k] <= 1 {
+            break;
+        }
+        split[k] -= 1;
+    }
+    let mut order: Vec<usize> = (0..3).filter(|&k| counts[k] > 0).collect();
+    order.sort_by_key(|&k| (std::cmp::Reverse((counts[k] * cells) % total), k));
+    let mut next = 0;
+    while split.iter().sum::<usize>() < cells {
+        split[order[next % order.len()]] += 1;
+        next += 1;
+    }
+    split
+}
+
+/// A bar of ok/warn/bad cells in the level colors; without color each cell is the
+/// level's status mark, so the bar never relies on color alone.
+pub fn tally(mode: &Mode, counts: [usize; 3], cells: usize) -> Line {
+    let g = mode.g();
+    let split = tally_split(counts, cells);
+    let parts = [(Role::Low, g.ok), (Role::Mid, g.warn), (Role::High, g.bad)];
+    let mut line = Line::new();
+    for (k, (role, mark)) in parts.iter().enumerate() {
+        if split[k] > 0 {
+            let glyph = if mode.colored() { g.cell } else { mark };
+            line.push(span(*role, glyph.repeat(split[k])));
+        }
+    }
+    line
+}
+
+/// `label  ■■■■■■  3/4 word`: the bar takes what the room leaves, up to 20 cells,
+/// and is left out under 5 cells. The count always prints; when it does not fit
+/// beside the label it moves to a second line, indented two cells.
+pub fn tally_lines(mode: &Mode, label: Option<&str>, counts: [usize; 3], word: &str, room: usize) -> Vec<Line> {
+    let number = format!("{}/{} {word}", counts[0], counts.iter().sum::<usize>());
+    match label {
+        Some(text) if width(text) + 2 + width(&number) > room => {
+            let mut second = vec![span(Role::Text, "  ")];
+            second.extend(tally_line(mode, None, counts, word, room.saturating_sub(2)));
+            vec![vec![span(Role::Title, text)], second]
+        }
+        _ => vec![tally_line(mode, label, counts, word, room)],
+    }
+}
+
+pub fn tally_line(mode: &Mode, label: Option<&str>, counts: [usize; 3], word: &str, room: usize) -> Line {
+    let total: usize = counts.iter().sum();
+    let number = format!("{}/{total} {word}", counts[0]);
+    let mut line = Line::new();
+    let mut used = width(&number);
+    if let Some(label) = label {
+        line.push(span(Role::Title, label));
+        line.push(span(Role::Text, "  "));
+        used += width(label) + 2;
+    }
+    let cells = room.saturating_sub(used + 2).min(20);
+    if cells >= 5 && total > 0 {
+        line.extend(tally(mode, counts, cells));
+        line.push(span(Role::Text, "  "));
+    }
+    line.push(span(Role::Text, number));
+    line
+}
+
+/// A table column: its header label and whether its cells may wrap at `, `.
+#[derive(Clone, Copy, Debug)]
+pub struct Col {
+    pub label: &'static str,
+    pub wrap: bool,
+}
+
+pub const fn col(label: &'static str) -> Col {
+    Col { label, wrap: false }
+}
+
+pub const fn wrap_col(label: &'static str) -> Col {
+    Col { label, wrap: true }
+}
+
+/// Split `text` at `, ` into lines of at most `max` cells (each but the last keeps its comma).
+fn wrap_list(text: &str, max: usize) -> Option<Vec<String>> {
+    let items: Vec<&str> = text.split(", ").collect();
+    let mut lines: Vec<String> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let piece = if i + 1 < items.len() { format!("{item},") } else { item.to_string() };
+        if width(&piece) > max {
+            return None;
+        }
+        match lines.last_mut() {
+            Some(last) if width(last) + 1 + width(&piece) <= max => {
+                last.push(' ');
+                last.push_str(&piece);
+            }
+            _ => lines.push(piece),
+        }
+    }
+    Some(lines)
+}
+
+/// Each `, `-separated item on its own line(s), word-wrapped inside the item.
+fn list_items(text: &str, max: usize) -> Vec<String> {
+    let items: Vec<&str> = text.split(", ").collect();
+    let last = items.len() - 1;
+    items
+        .iter()
+        .enumerate()
+        .flat_map(|(i, item)| wrap(&if i < last { format!("{item},") } else { item.to_string() }, max))
+        .collect()
+}
+
+/// Lay rows out as a table, columns two cells apart, with a header row in the
+/// title role when any column has a label. One wrap column may break at `, `
+/// when it keeps at least 20 cells. `None` when the table cannot fit `room`:
+/// stack the records instead (see [`stack`]).
+pub fn grid(cols: &[Col], rows: &[Vec<Line>], room: usize) -> Option<Vec<Line>> {
+    let header = cols.iter().any(|c| !c.label.is_empty());
+    let mut widths: Vec<usize> = cols
+        .iter()
+        .enumerate()
+        .map(|(c, col)| {
+            let cells = rows.iter().filter_map(|r| r.get(c)).map(line_width).max().unwrap_or(0);
+            cells.max(if header { width(col.label) } else { 0 })
+        })
+        .collect();
+    let total = |widths: &[usize]| widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1);
+    let wrap_at = cols.iter().position(|c| c.wrap);
+    let mut wrapped: Option<Vec<Vec<String>>> = None;
+    if total(&widths) > room {
+        let w = wrap_at?;
+        let fixed = total(&widths) - widths[w];
+        let avail = room.checked_sub(fixed)?;
+        if avail < 20.max(width(cols[w].label)) {
+            return None;
+        }
+        let cells: Option<Vec<Vec<String>>> = rows
+            .iter()
+            .map(|r| {
+                let text: String = r.get(w).map(|l| l.iter().map(|s| s.text.as_str()).collect()).unwrap_or_default();
+                wrap_list(&text, avail)
+            })
+            .collect();
+        let cells = cells?;
+        widths[w] = cells.iter().flatten().map(|l| width(l)).max().unwrap_or(0).max(width(cols[w].label));
+        wrapped = Some(cells);
+    }
+    let last = cols.len().saturating_sub(1);
+    let pad = |line: &mut Line, used: usize, c: usize| {
+        if c < last {
+            line.push(span(Role::Text, " ".repeat(widths[c] - used + 2)));
+        }
+    };
+    let mut out = Vec::new();
+    if header {
+        let mut line = Line::new();
+        for (c, col) in cols.iter().enumerate() {
+            line.push(span(Role::Title, col.label));
+            pad(&mut line, width(col.label), c);
+        }
+        out.push(line);
+    }
+    for (r, row) in rows.iter().enumerate() {
+        let extra = wrapped.as_ref().map_or(1, |cells| cells[r].len().max(1));
+        for k in 0..extra {
+            let mut line = Line::new();
+            for c in 0..cols.len() {
+                let cell: Line = match (&wrapped, wrap_at) {
+                    (Some(cells), Some(w)) if w == c => {
+                        let role = row.get(c).and_then(|l| l.first()).map_or(Role::Text, |s| s.role);
+                        cells[r].get(k).map(|t| vec![span(role, t.clone())]).unwrap_or_default()
+                    }
+                    _ if k == 0 => row.get(c).cloned().unwrap_or_default(),
+                    _ => Line::new(),
+                };
+                let used = line_width(&cell);
+                line.extend(cell);
+                pad(&mut line, used, c);
+            }
+            // Drop trailing padding on continuation lines.
+            while line.last().is_some_and(|s| s.text.trim().is_empty()) {
+                line.pop();
+            }
+            out.push(line);
+        }
+    }
+    Some(out)
+}
+
+/// One record for the stacked layout: priority-1 fields on the first line, then
+/// `label  value` lines.
+#[derive(Clone, Debug, Default)]
+pub struct Record {
+    pub head: Vec<Line>,
+    pub fields: Vec<(String, Role, String)>,
+}
+
+/// Stack records for narrow terminals so no field is lost: first lines aligned
+/// across records when they all fit, else unaligned, else one field per line
+/// (later ones indented two cells); other fields indented two cells, labels
+/// padded to the longest, values wrapped under their first character.
+pub fn stack(records: &[Record], room: usize) -> Vec<Vec<Line>> {
+    let heads = records.iter().map(|r| r.head.len()).max().unwrap_or(0);
+    let head_w: Vec<usize> =
+        (0..heads).map(|c| records.iter().filter_map(|r| r.head.get(c)).map(line_width).max().unwrap_or(0)).collect();
+    let aligned = records.iter().all(|r| {
+        let n = r.head.len();
+        n == 0 || head_w[..n - 1].iter().map(|w| w + 2).sum::<usize>() + line_width(&r.head[n - 1]) <= room
+    });
+    let label_w = records.iter().flat_map(|r| r.fields.iter()).map(|f| width(&f.0)).max().unwrap_or(0);
+    records
+        .iter()
+        .map(|record| {
+            let mut lines = Vec::new();
+            let joined: usize =
+                record.head.iter().map(line_width).sum::<usize>() + 2 * record.head.len().saturating_sub(1);
+            if aligned || joined <= room {
+                let mut line = Line::new();
+                for (c, cell) in record.head.iter().enumerate() {
+                    line.extend(cell.iter().cloned());
+                    if c + 1 < record.head.len() {
+                        let target = if aligned { head_w[c] } else { line_width(cell) };
+                        line.push(span(Role::Text, " ".repeat(target - line_width(cell) + 2)));
+                    }
+                }
+                lines.push(line);
+            } else {
+                for (c, cell) in record.head.iter().enumerate() {
+                    let indent = if c == 0 { 0 } else { 2 };
+                    if line_width(cell) + indent <= room || cell.len() != 1 {
+                        let mut line = vec![span(Role::Text, " ".repeat(indent))];
+                        line.extend(cell.iter().cloned());
+                        lines.push(line);
+                    } else {
+                        for part in wrap(&cell[0].text, room - indent) {
+                            lines.push(vec![span(Role::Text, " ".repeat(indent)), span(cell[0].role, part)]);
+                        }
+                    }
+                }
+            }
+            for (label, role, value) in &record.fields {
+                let indent = 2 + label_w + 2;
+                let prefix = format!("  {label}{}  ", " ".repeat(label_w - width(label)));
+                let avail = room.saturating_sub(indent);
+                // Lists break between items first, so a destination stays on one line.
+                let parts = if value.contains(", ") {
+                    wrap_list(value, avail).unwrap_or_else(|| list_items(value, avail))
+                } else {
+                    wrap(value, avail)
+                };
+                for (i, part) in parts.into_iter().enumerate() {
+                    let lead = if i == 0 { prefix.clone() } else { " ".repeat(indent) };
+                    lines.push(vec![span(Role::Text, lead), span(*role, part)]);
+                }
+            }
+            lines
+        })
+        .collect()
+}
+
 /// A box with the title set into the top border and an optional footer, its
 /// sections divided by `├───┤`, sized to the content within the terminal width.
 pub fn boxed(mode: &Mode, title: &str, footer: Option<&str>, sections: &[Vec<Line>]) -> String {
     let g = mode.g();
+    if mode.width < 30 {
+        // No frame: title, records, then the footer as a faint last line.
+        let mut out = format!("{}\n", mode.paint(Role::Title, &truncate(title, mode.width, g.ellipsis)));
+        for line in sections.iter().flatten() {
+            out.push_str(&render_line(mode, line, mode.width).0);
+            out.push('\n');
+        }
+        if let Some(text) = footer {
+            out.push_str(&mode.paint(Role::Dim, &truncate(text, mode.width, g.ellipsis)));
+            out.push('\n');
+        }
+        return out;
+    }
     let content = sections.iter().flatten().map(line_width).max().unwrap_or(0);
     let title_w = width(title);
     let footer_w = footer.map(width).unwrap_or(0);
@@ -406,9 +847,12 @@ mod tests {
             for width_limit in 1..=40 {
                 let m = Mode { styled: true, tier: Tier::None, glyphs, width: width_limit };
                 let out = boxed(&m, "configuration", Some("2 sections"), &sections);
-                let limit = width_limit.max(12);
                 let rows: Vec<usize> = out.lines().map(width).collect();
-                assert!(rows.iter().all(|w| *w <= limit && *w == rows[0]), "width {width_limit}:\n{out}");
+                let framed = width_limit >= 30;
+                assert!(
+                    rows.iter().all(|w| *w <= width_limit && (!framed || *w == rows[0])),
+                    "width {width_limit}:\n{out}"
+                );
             }
         }
         for max in 0..4 {
@@ -464,6 +908,151 @@ mod tests {
     fn btop_256_conversion() {
         assert_eq!(to_256((0x55, 0x6d, 0x59)), 16 + 36 * 2 + 6 * 2 + 2);
         assert_eq!(to_256((0x30, 0x30, 0x30)), 232 + 4);
+    }
+
+    #[test]
+    fn meter_half_without_color() {
+        let m = mode(Tier::None, Glyphs::Unicode);
+        let text: String = meter(&m, 50, 10).iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "■■■■■····· 50%".replacen(" 50%", "  50%", 1));
+        let ascii: String = meter(&mode(Tier::None, Glyphs::Ascii), 50, 10).iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(ascii, "#####.....  50%");
+    }
+
+    #[test]
+    fn meter_colors_follow_the_gradient() {
+        let m = mode(Tier::True, Glyphs::Unicode);
+        let cells = meter_cells(&m, 100, 10);
+        assert_eq!(cells.first().unwrap().role, Role::Grad(10));
+        assert_eq!(cells.last().unwrap().role, Role::Grad(100));
+        assert_eq!(gradient(0), LOW);
+        assert_eq!(gradient(50), MID);
+        assert_eq!(gradient(100), HIGH);
+        assert!(m.sgr(Role::Grad(100)).contains("38;2;220;76;76"));
+        assert_eq!(mode(Tier::C16, Glyphs::Unicode).sgr(Role::Grad(20)), "\x1b[92m");
+        assert_eq!(mode(Tier::C16, Glyphs::Unicode).sgr(Role::Grad(50)), "\x1b[93m");
+        assert_eq!(mode(Tier::C16, Glyphs::Unicode).sgr(Role::Grad(90)), "\x1b[91m");
+    }
+
+    #[test]
+    fn tally_keeps_every_nonzero_count_visible() {
+        assert_eq!(tally_split([8, 2, 1], 20), [14, 4, 2]);
+        assert_eq!(tally_split([99, 0, 1], 20), [19, 0, 1]);
+        assert_eq!(tally_split([1, 1, 0], 8), [4, 4, 0]);
+        assert_eq!(tally_split([0, 0, 0], 8), [0, 0, 0]);
+        for counts in [[3, 0, 0], [1, 5, 9], [0, 0, 7], [50, 1, 1]] {
+            for cells in 5..=20 {
+                let split = tally_split(counts, cells);
+                assert_eq!(split.iter().sum::<usize>(), cells, "{counts:?} {cells}");
+                assert!((0..3).all(|k| (counts[k] > 0) == (split[k] > 0)), "{counts:?} {cells} {split:?}");
+            }
+        }
+        let none: String =
+            tally(&mode(Tier::None, Glyphs::Unicode), [1, 1, 1], 6).iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(none, "●●▲▲✗✗");
+        let ascii: String =
+            tally(&mode(Tier::None, Glyphs::Ascii), [1, 1, 1], 6).iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(ascii, "++!!xx");
+    }
+
+    #[test]
+    fn tally_line_drops_the_bar_but_never_the_count() {
+        let m = mode(Tier::None, Glyphs::Unicode);
+        let text = |room| {
+            tally_line(&m, Some("rules"), [3, 0, 1], "enabled", room)
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(text(80), format!("rules  {}  3/4 enabled", "●".repeat(15) + &"✗".repeat(5)));
+        assert_eq!(text(20), "rules  3/4 enabled");
+    }
+
+    #[test]
+    fn grid_wraps_lists_then_gives_up() {
+        let rows = vec![vec![
+            vec![span(Role::Text, "contact@example.com")],
+            vec![span(Role::Text, "pending@example.org (unverified), ghost@example.io")],
+            vec![span(Role::Text, "disabled")],
+        ]];
+        let cols = [col("address"), wrap_col("forwards to"), col("state")];
+        let text = |lines: Vec<Line>| {
+            lines.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let wide = text(grid(&cols, &rows, 100).unwrap());
+        assert_eq!(wide.len(), 2);
+        assert!(wide[0].starts_with("address") && wide[0].contains("forwards to"));
+        let wrapped = text(grid(&cols, &rows, 66).unwrap());
+        assert_eq!(wrapped.len(), 3, "{wrapped:?}");
+        assert!(wrapped.iter().all(|l| width(l) <= 66));
+        assert!(wrapped[1].contains("(unverified),") && wrapped[2].trim() == "ghost@example.io");
+        assert!(grid(&cols, &rows, 40).is_none());
+    }
+
+    #[test]
+    fn stack_aligns_then_splits() {
+        let rec = |a: &str, b: &str| Record {
+            head: vec![vec![span(Role::Text, a)], vec![span(Role::Text, b)]],
+            fields: vec![("to".into(), Role::Text, "x@example.com, y@example.com".into())],
+        };
+        let text = |blocks: Vec<Vec<Line>>| {
+            blocks
+                .into_iter()
+                .flatten()
+                .map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let out = text(stack(&[rec("a@example.com", "● on"), rec("long@example.com", "✗ off")], 36));
+        assert_eq!(out[0], "a@example.com     ● on");
+        assert_eq!(out[1], "  to  x@example.com, y@example.com");
+        let out = text(stack(&[rec("a-very-long-address@example.com", "● on")], 24));
+        assert!(out.iter().all(|l| width(l) <= 24), "{out:?}");
+        assert_eq!(out[1], "ple.com");
+        assert_eq!(out[2], "  ● on");
+        assert!(out.iter().any(|l| l.ends_with("y@example.com")), "{out:?}");
+    }
+
+    #[test]
+    fn stacked_lists_start_each_item_on_a_line() {
+        let rec = Record {
+            head: vec![vec![span(Role::Text, "contact@example.com")]],
+            fields: vec![(
+                "to".into(),
+                Role::Text,
+                "pending@example.org (unverified), ghost@example.io (unregistered)".into(),
+            )],
+        };
+        let out: Vec<String> =
+            stack(&[rec], 36).concat().iter().map(|l| l.iter().map(|s| s.text.as_str()).collect()).collect();
+        assert_eq!(
+            out,
+            vec![
+                "contact@example.com",
+                "  to  pending@example.org",
+                "      (unverified),",
+                "      ghost@example.io",
+                "      (unregistered)"
+            ]
+        );
+        assert_eq!(
+            wrap_words("see https://example.com/a-very-long-path now", 10),
+            vec!["see", "https://example.com/a-very-long-path", "now"]
+        );
+    }
+
+    #[test]
+    fn wrap_breaks_long_words_and_keeps_the_rest_whole() {
+        assert_eq!(wrap("one two three four", 9), vec!["one two", "three", "four"]);
+        assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("日本語", 1), vec!["日", "本", "語"]);
+        assert_eq!(truncate_left("/home/user/.config/cmail/.env", 12, "…"), "…/cmail/.env");
+    }
+
+    #[test]
+    fn frameless_below_30_columns() {
+        let m = Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: 24 };
+        let out = boxed(&m, "example.com status", Some("3 rules"), &[vec![vec![span(Role::Text, "zone  ● active")]]]);
+        assert_eq!(out, "example.com status\nzone  ● active\n3 rules\n");
     }
 
     #[test]

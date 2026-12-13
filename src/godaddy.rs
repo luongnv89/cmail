@@ -214,7 +214,7 @@ pub fn current_nameservers(json: &str) -> Option<Vec<String>> {
 pub fn set_nameservers(config: &Config, nameservers: &[String]) -> Result<()> {
     let domain = config.get("DOMAIN").to_string();
     let env = config.get("GDDY_ENV").to_string();
-    ui::step(&format!("GoDaddy: point {domain} nameservers at Cloudflare"));
+    ui::step_of(5, ui::SETUP_STEPS, &format!("GoDaddy: point {domain} nameservers at Cloudflare"));
     let (ok, out) = gddy(config, &["domain", "get", &domain, "--env", &env, "--json"], Io::CaptureShowErrors);
     if !ok {
         return die(format!(

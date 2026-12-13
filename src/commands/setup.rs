@@ -118,7 +118,7 @@ fn run(path: PathBuf, args: &SetupArgs) -> Result<()> {
     }
     ui::log("Setting up RECEIVING: your custom addresses will forward to an inbox you already use.");
     ui::note("Sending is optional and not part of this setup (cmail send-as, only if you want it).");
-    ui::step("Dependencies");
+    ui::step_of(1, ui::SETUP_STEPS, "Dependencies");
     if godaddy {
         if find_in_path("gddy").is_none() {
             return die("gddy missing — Install manually: https://developer.godaddy.com/en/docs/api-users/cli/set-up; check GitHub/network access, add ~/.local/bin to PATH, then re-run cmail setup");
@@ -127,7 +127,7 @@ fn run(path: PathBuf, args: &SetupArgs) -> Result<()> {
     } else {
         ui::ok("no external tools needed in manual registrar mode");
     }
-    ui::step("Configuration");
+    ui::step_of(2, ui::SETUP_STEPS, "Configuration");
     config::ensure_file(&path)?;
     config = match Config::load(path, &overrides) {
         Ok(config) => config,
@@ -206,7 +206,7 @@ fn require(config: &mut Config, key: &str, prompt: &str, secret: bool) -> Result
 }
 
 fn ensure_token(config: &mut Config, cf: &mut Cf) -> Result<()> {
-    ui::step("Cloudflare API token");
+    ui::step_of(3, ui::SETUP_STEPS, "Cloudflare API token");
     let mut token = config.get("CLOUDFLARE_API_TOKEN").to_string();
     loop {
         if !token.is_empty() {
@@ -265,7 +265,7 @@ fn valid_nameservers(zone: &Value) -> Option<Vec<String>> {
 
 fn zone_ensure(config: &Config, cf: &Cf) -> Result<(String, Vec<String>)> {
     let domain = config.get("DOMAIN");
-    ui::step(&format!("Cloudflare zone: {domain}"));
+    ui::step_of(4, ui::SETUP_STEPS, &format!("Cloudflare zone: {domain}"));
     let response = cf.get(&format!("/zones?name={domain}"))?;
     let Some(zones) = response["result"].as_array() else {
         return die("Cloudflare returned an invalid zone list — no zone created or nameservers changed");
@@ -334,7 +334,7 @@ fn zone_status(zone: &Value) -> Result<String> {
 /// Registrar-independent instructions; cmail never changes delegation here.
 fn manual_delegation(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
     let domain = config.get("DOMAIN");
-    ui::step(&format!("Registrar nameservers: {domain}"));
+    ui::step_of(5, ui::SETUP_STEPS, &format!("Registrar nameservers: {domain}"));
     let zone = cf.get(&format!("/zones/{zone_id}"))?;
     let status = zone_status(&zone)?;
     if status == "active" {
@@ -374,9 +374,10 @@ fn remaining(deadline: Instant) -> u64 {
 }
 
 fn wait_active(cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
-    ui::step("Waiting for zone activation (nameserver propagation)");
+    ui::step_of(6, ui::SETUP_STEPS, "Waiting for zone activation (nameserver propagation)");
     let limit = ui::ctx().wait_timeout;
-    let deadline = Instant::now() + Duration::from_secs(limit);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(limit);
     let mut status = String::new();
     for _ in 0..limit.div_ceil(20) {
         let left = remaining(deadline);
@@ -402,8 +403,8 @@ fn wait_active(cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
             break;
         }
         let delay = left.min(20);
-        ui::note(&format!("status: {status} — retrying in {delay}s"));
-        term::sleep(delay);
+        ui::wait_note(&format!("status: {status} — retrying in {delay}s"));
+        ui::wait("activation", started, limit, &status, delay);
     }
     let shown = if nameservers.is_empty() { "see dashboard".to_string() } else { nameservers.join(" ") };
     die(format!(
@@ -412,7 +413,7 @@ fn wait_active(cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
 }
 
 fn email_enable(cf: &Cf, zone_id: &str) -> Result<()> {
-    ui::step("Enable Cloudflare Email Routing");
+    ui::step_of(7, ui::SETUP_STEPS, "Enable Cloudflare Email Routing");
     let routing = cf.get(&format!("/zones/{zone_id}/email/routing"))?;
     let Some(enabled) = routing["result"]["enabled"].as_bool() else {
         return die("Cloudflare Email Routing settings missing a valid enabled state — no change applied");
@@ -434,7 +435,7 @@ fn email_enable(cf: &Cf, zone_id: &str) -> Result<()> {
 fn destination_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
     let dest = config.get("DEST_EMAIL");
     let domain = config.get("DOMAIN");
-    ui::step(&format!("Destination address: {dest}"));
+    ui::step_of(8, ui::SETUP_STEPS, &format!("Destination address: {dest}"));
     let account = cf.account_for_zone(zone_id, "no destination change applied")?;
     let find = |list: &[Value]| list.iter().find(|d| d["email"].as_str() == Some(dest)).cloned();
     let destination = match find(&cf.addresses(&account, None)?) {
@@ -467,13 +468,14 @@ fn destination_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
             ui::open_url("https://mail.google.com/");
         }
         let limit = ui::ctx().wait_timeout;
-        let deadline = Instant::now() + Duration::from_secs(limit);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(limit);
         for _ in 0..limit.div_ceil(15) {
             let left = remaining(deadline);
             if left == 0 {
                 break;
             }
-            term::sleep(left.min(15));
+            ui::wait("verification", started, limit, "unverified", left.min(15));
             let left = remaining(deadline);
             if left == 0 {
                 break;
@@ -483,7 +485,7 @@ fn destination_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
             if verified {
                 break;
             }
-            ui::note("still unverified — waiting (click the email link)…");
+            ui::wait_note("still unverified — waiting (click the email link)…");
         }
         if !verified {
             return die(format!(
@@ -511,7 +513,7 @@ fn rule_is_ready(matches: &[&Value], address: &str, dest: &str) -> bool {
 
 fn rules_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
     let (domain, dest) = (config.get("DOMAIN"), config.get("DEST_EMAIL"));
-    ui::step(&format!("Forwarding addresses ({} -> {dest})", config.get("ADDRESSES")));
+    ui::step_of(9, ui::SETUP_STEPS, &format!("Forwarding addresses ({} -> {dest})", config.get("ADDRESSES")));
     let mut rules = cf.rules(zone_id)?;
     let mut priority = 0;
     for local in config.addresses() {

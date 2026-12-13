@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Terminal output redesign (plain, piped and `--format json` output are
+  unchanged). `cmail list` no longer hides each address's enabled/disabled
+  state behind `…` when destinations are long. Tables in `status` and
+  `list` have header rows and a bar of verified or enabled counts; a long
+  destination list wraps at commas. Below 60 columns every box stacks one
+  record per block instead of cutting values, and below 30 columns it drops
+  the frame. Check lists (`doctor`, `config check`, `setup --dry-run`,
+  `sending enable --dry-run`) keep every message and `next:` hint at 40
+  columns and count each state in the footer. `config show` marks required
+  settings `●` set or `✗ missing` and keeps the file name when the path is
+  long. Setup steps are numbered (`step 3/9`), errors wrap to the terminal,
+  and long waits show one redrawn progress line on a terminal instead of a
+  note every 15–20 seconds.
 - New `cmail sending enable [--dmarc auto|none|reject] [--dry-run]` onboards
   the domain to free Cloudflare Email Sending (#43). It uses a separate,
   sending-only token in the new secret `CF_SENDING_TOKEN` (one permission:
