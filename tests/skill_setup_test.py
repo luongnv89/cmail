@@ -132,6 +132,58 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertEqual(self.invoke(FIXTURE.replace(old, new)).returncode, 1)
 
+    # Local parts follow `local_valid` in src/config.rs: an RFC 5321 dot-atom of
+    # at most 64 bytes from [A-Za-z0-9._+-], starting with a letter or digit.
+    LOCAL_VERDICTS = (("first.last", True), ("a+b", True), ("a-b", True), ("a.+b", True), ("a._", True),
+                      ("x" * 64, True), ("a.", False), ("a..b", False), ("A.b.", False), (".a", False),
+                      ("_a", False), ("x" * 65, False))
+    # ADDRESSES items are trimmed of spaces only, so a tab next to an item is refused.
+    ADDRESS_LIST_VERDICTS = (("a, b", True), ("a ,b", True), ("a,,b", False), ("a, ,b", False),
+                             ("a,b,a", False), ("a,\tb", False), ("a\t,b", False), ("first.last,a.", False))
+
+    def field_cases(self):
+        for local, ok in self.LOCAL_VERDICTS:
+            yield "ADDRESSES", local, ok
+            yield "NOTIFY_FROM", local, ok
+            yield "DEST_EMAIL", local + "@gmail.com", ok
+        for value, ok in self.ADDRESS_LIST_VERDICTS:
+            yield "ADDRESSES", value, ok
+
+    def test_local_parts_are_dot_atoms(self):
+        for key, value, ok in self.field_cases():
+            with self.subTest(key=key, value=value):
+                if ok:
+                    config.check_field(key, value)
+                else:
+                    with self.assertRaises(config.ConfigError):
+                        config.check_field(key, value)
+
+    @unittest.skipUnless(BIN.is_file(), "cmail binary not built (cargo build)")
+    def test_local_parts_agree_with_cmail_config_check(self):
+        # The binary lets the environment override the file, so drop every config key.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CMAIL_") and k not in (
+            "DOMAIN", "DEST_EMAIL", "ADDRESSES", "NOTIFY_FROM", "CLOUDFLARE_API_TOKEN", "CF_SENDING_TOKEN",
+            "REGISTRAR", "GDDY_ENV", "GDDY_PAT", "CF_ZONE_ID", "CF_ACCOUNT_ID", "DRY_RUN", "ENV_FILE")}
+        env.update(CMAIL_CF_API="http://127.0.0.1:9/client/v4", CMAIL_DOH_URL="http://127.0.0.1:9/dns-query")
+        base = {line.split("=", 1)[0]: line for line in FIXTURE.splitlines()}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.env"
+            path.write_text(FIXTURE)
+            path.chmod(0o600)
+
+            def verdicts():
+                checker = subprocess.run([sys.executable, str(SCRIPT), str(path)], text=True, capture_output=True)
+                binary = subprocess.run([str(BIN), "--config", str(path), "config", "check"], text=True,
+                                        capture_output=True, env=env, timeout=10)
+                return checker.returncode == 0, binary.returncode == 0
+
+            self.assertEqual(verdicts(), (True, True))
+            for key, value, ok in self.field_cases():
+                with self.subTest(key=key, value=value):
+                    lines = dict(base, **{key: f"{key}='{value}'"})
+                    path.write_text("\n".join(lines.values()) + "\n")
+                    self.assertEqual(verdicts(), (ok, ok))
+
     def test_optional_ids_and_preview(self):
         self.assertEqual(self.invoke(FIXTURE + "CF_ACCOUNT_ID=" + "a" * 32 + "\nDRY_RUN=1\n").returncode, 0)
         for field in ("CF_ACCOUNT_ID=wrong", "CF_ZONE_ID=wrong", "DRY_RUN=2"):

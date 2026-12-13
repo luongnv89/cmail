@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The cmail-setup skill's `check_config.py` (and `set_config.py`, which
+  reuses it) now refuses a trailing dot (`a.`) or consecutive dots (`a..b`)
+  in `ADDRESSES`, `NOTIFY_FROM` and the local part of `DEST_EMAIL`, and a
+  tab next to an `ADDRESSES` item, so it agrees with `cmail config check`
+  instead of passing a config the binary refuses (#54).
+
 ## v0.6.0 — 2026-12-14
 
 - The README's `cmail notify` row now says the unverified-recipient
