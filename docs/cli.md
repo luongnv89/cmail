@@ -1,6 +1,6 @@
-# cmail CLI guide (0.5.0)
+# cmail CLI guide (0.6.0)
 
-Set up custom-domain receiving, inspect forwarding, and diagnose problems. Incoming mail is forwarded by Cloudflare to an inbox you already own. Sending uses a separate optional manual guide.
+Set up custom-domain receiving, inspect forwarding, and diagnose problems. Incoming mail is forwarded by Cloudflare to an inbox you already own. Sending is optional: a manual Gmail guide (`cmail send-as`), or Cloudflare Email Sending (`cmail sending enable`) so `cmail notify` can email your own inbox.
 
 ## Install
 
@@ -91,6 +91,29 @@ Cloudflare forwards only to verified destination addresses, so the new inbox mus
 
 cmail refuses, without changing anything, when the address has no rule (create it with `cmail setup`). It also refuses when the address has more than one rule, a custom matcher, a Worker-managed rule, or an action other than a single forward. Change those in Cloudflare > Email > Email Routing > Routing rules. A disabled rule stays disabled, with a warning. If the address already forwards to the new inbox, nothing is written. `forward` has no `--dry-run` or JSON output; `cmail list` shows the current destinations.
 
+## Email Sending and notifications
+
+`cmail sending enable` onboards DOMAIN to Cloudflare Email Sending. Run it in a terminal after `cmail setup`: it needs `DOMAIN` and `CF_ZONE_ID`. It uses a separate sending-only token, `CF_SENDING_TOKEN`, with one permission (Email Sending · Edit; Account Resources: the account that owns the domain; Zone Resources: the domain). If the token is not set, cmail lists the steps and reads it with hidden input; `cmail config set CF_SENDING_TOKEN --stdin` works too. It must not be `CLOUDFLARE_API_TOKEN`, which keeps its four permissions and is never sent to Email Sending. cmail shows the DNS records Cloudflare adds and the DMARC outcome, then asks before writing.
+
+cmail never edits DNS. When `_dmarc.DOMAIN` has no record, Cloudflare adds `v=DMARC1; p=reject;`, and mail sent as @DOMAIN through other services (such as Gmail Send-as) then bounces. `--dmarc` chooses what happens:
+
+- `auto` (default): asks whether you send as @DOMAIN from Gmail or another service.
+- `none`: you add `v=DMARC1; p=none;` by hand; cmail waits for it in public DNS (up to `--wait-timeout`, default 1200 seconds) and never onboards while it is missing.
+- `reject`: lets Cloudflare add `p=reject`.
+
+`cmail sending enable --dry-run` (or `DRY_RUN=1`) prints the plan without writing, prompting or opening a browser.
+
+`cmail notify` sends a plain-text message from `LOCAL@DOMAIN` to your own verified destination inbox, using only `CF_SENDING_TOKEN`. It never prompts, so cron can run it:
+
+```bash
+cmail notify "Backup finished"
+df -h | cmail notify --stdin --subject "disk report"
+cmail notify --to second@example.net --from alerts "Deploy done"
+cmail notify --format json "ping"    # data: {message_id, delivered, queued}
+```
+
+The subject defaults to `cmail notification`, `--to` to `DEST_EMAIL`, and `--from` to `NOTIFY_FROM` or else the first `ADDRESSES` entry. On the Workers Free plan Cloudflare sends only to verified destination addresses, so with `CLOUDFLARE_API_TOKEN` set cmail refuses an unverified or unregistered recipient before sending. Without it, cmail warns and sends, and Cloudflare refuses an unverified recipient (HTTP 403, error code 10208).
+
 ## Registrar: manual (default) or GoDaddy (opt-in)
 
 `REGISTRAR` (or `setup --registrar manual|godaddy`) selects how DNS delegation reaches Cloudflare. An explicit `--registrar` is saved like `--domain`.
@@ -110,9 +133,9 @@ cmail config set REGISTRAR godaddy               # make the opt-in persistent
 
 ## Configuration files
 
-Configuration contains documented literal `KEY=value` assignments. Single/double quotes and literal backslash escapes are supported; shell commands and expansions are rejected. Files must be user-owned regular files with mode 600. Read-only commands do not repair permissions or create missing files. Use `config init` to create one; fix an existing file's permissions locally when instructed.
+Configuration contains documented literal `KEY=value` assignments. Single/double quotes and literal backslash escapes are supported; shell commands and expansions are rejected. Files must be user-owned regular files with mode 600. Read-only commands do not repair permissions or create missing files. Use `config init` to create one; fix an existing file's permissions locally when instructed. Local parts (`ADDRESSES` entries, `NOTIFY_FROM`, the part of `DEST_EMAIL` before `@`, and the addresses given to `forward` and `notify --from`/`--to`) start with a letter or digit, use letters, digits and `. _ + -`, are at most 64 characters, and have dots only between other characters: `first.last` works, while `.hello`, `hello.` and `first..last` are refused. A saved value with misplaced dots fails `config check`.
 
-Precedence: explicit command options → environment values → configuration file → defaults. An explicit empty environment value overrides a saved value. Operational environment names are `DOMAIN`, `DEST_EMAIL`, `ADDRESSES`, `NOTIFY_FROM`, `REGISTRAR`, `GDDY_ENV`, `GDDY_PAT`, `CLOUDFLARE_API_TOKEN`, `CF_ACCOUNT_ID`, `CF_ZONE_ID`, and `DRY_RUN`.
+Precedence: explicit command options → environment values → configuration file → defaults. An explicit empty environment value overrides a saved value. Operational environment names are `DOMAIN`, `DEST_EMAIL`, `ADDRESSES`, `NOTIFY_FROM`, `REGISTRAR`, `GDDY_ENV`, `GDDY_PAT`, `CLOUDFLARE_API_TOKEN`, `CF_SENDING_TOKEN`, `CF_ACCOUNT_ID`, `CF_ZONE_ID`, and `DRY_RUN`.
 
 Select a config with `--config PATH`; otherwise `CMAIL_CONFIG`, legacy `ENV_FILE`, and `${XDG_CONFIG_HOME:-~/.config}/cmail/.env` are tried in order. Global environment settings are `CMAIL_FORMAT`, `CMAIL_TIMEOUT`, `CMAIL_VERBOSE`, and `CMAIL_QUIET` (boolean settings use 0 or 1). Explicit global flags override those settings.
 
@@ -141,7 +164,7 @@ A successfully generated preview exits 0 even when its `data.blockers` array is 
 
 ## Output and timing
 
-Results go to stdout. Progress, prompts, warnings, and errors go to stderr. `--quiet` retains results and errors; `--verbose` adds redacted request context. They are mutually exclusive. On a terminal, status, list, doctor, config show/check and setup previews draw boxes with status marks (`●` ok, `▲` attention, `✗` failed). Boxes fit the terminal width: tables get a header row and a bar that counts ok, attention and failed items (for example `4/5 enabled`), and below 60 columns, such as a phone in portrait, each record stacks onto its own lines so no field is cut; below 30 columns the frame is dropped. Long setup waits (zone activation, destination verification, the `_dmarc` record) show one progress line with elapsed time against `--wait-timeout` when stderr is a terminal, and the usual notes otherwise. When stdout is piped, they print plain tab-separated records, one per line with no header, so they work with `cut`, `grep` and `awk`. `--format json` remains the stable scripting contract. A non-empty `NO_COLOR` or `--no-color` disables color; `FORCE_COLOR=1` styles output that is not a terminal (never JSON). Outside a UTF-8 locale, boxes use ASCII characters. `--no-browser` prints manual links; with `REGISTRAR=godaddy`, setup also requires an existing PAT in this mode to prevent automatic GoDaddy OAuth.
+Results go to stdout. Progress, prompts, warnings, and errors go to stderr. `--quiet` retains results and errors; `--verbose` adds redacted request context. They are mutually exclusive. On a terminal, status, list, doctor, config show/check, setup previews and `sending enable --dry-run` draw boxes with status marks (`●` ok, `▲` attention, `✗` failed). Boxes fit the terminal width: tables get a header row and a bar that counts ok, attention and failed items (for example `4/5 enabled`), and below 60 columns, such as a phone in portrait, each record stacks onto its own lines so no field is cut; below 30 columns the frame is dropped. Check lists (doctor, config check and both previews) keep every message and `next:` hint and count each state in the footer; `config show` marks required settings `●` set or `✗ missing`. Setup steps are numbered (`step 3/9`). Long setup waits (zone activation, destination verification, the `_dmarc` record) show one progress line with elapsed time against `--wait-timeout` when stderr is a terminal, and the usual notes otherwise. When stdout is piped, they print plain tab-separated records, one per line with no header, so they work with `cut`, `grep` and `awk`. `--format json` remains the stable scripting contract. A non-empty `NO_COLOR` or `--no-color` disables color; `FORCE_COLOR=1` styles output that is not a terminal (never JSON). Outside a UTF-8 locale, boxes use ASCII characters. `--no-browser` prints manual links; with `REGISTRAR=godaddy`, setup also requires an existing PAT in this mode to prevent automatic GoDaddy OAuth.
 
 JSON is available for status, list, doctor, notify, config show/check, setup previews, and `sending enable --dry-run`:
 
@@ -152,12 +175,14 @@ JSON is available for status, list, doctor, notify, config show/check, setup pre
 `cmail list` answers "which addresses exist and where does each one forward?" for the configured domain, or for any other zone the token can read with `--domain`. Each forward destination is marked `verified`, `unverified` (Cloudflare will not deliver until the verification link is clicked) or `unregistered`. Each rule is shown as enabled or disabled, and the catch-all rule is listed separately:
 
 ```text
-╭─┐example.com addresses┌──────────────────────────────────────────╮
-│ contact@example.com  →  owner@example.net (verified)  ✗ disabled │
-│ hello@example.com    →  owner@example.net (verified)  ● enabled  │
-├──────────────────────────────────────────────────────────────────┤
-│ catch-all → drop  ✗ disabled                                     │
-╰─┘2 addresses└────────────────────────────────────────────────────╯
+╭─┐example.com addresses┌───────────────────────────────────────╮
+│ ●●●●●●●●●●✗✗✗✗✗✗✗✗✗✗  1/2 enabled                             │
+│ address              forwards to                   state      │
+│ contact@example.com  owner@example.net (verified)  ✗ disabled │
+│ hello@example.com    owner@example.net (verified)  ● enabled  │
+├───────────────────────────────────────────────────────────────┤
+│ catch-all  drop  ✗ disabled                                   │
+╰─┘2 addresses · 1 enabled└─────────────────────────────────────╯
 ```
 
 Piped, the same command prints one record per address (address, destinations, state) and a final `catch-all` record:

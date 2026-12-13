@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.6.0 — 2026-12-14
+
 - The README's `cmail notify` row now says the unverified-recipient
   refusal before sending needs `CLOUDFLARE_API_TOKEN`; without it, cmail
   warns and sends, and Cloudflare's Workers Free plan refuses an

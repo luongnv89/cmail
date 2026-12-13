@@ -128,6 +128,18 @@ It guides the manual Gmail "Send mail as" setup with an App Password. Gmail's
 confirmation code arrives through the forwarding that `setup` created, so run
 `setup` first. Test outbound separately; pressing Enter does not verify it.
 
+To email yourself alerts from a script or cron job instead, onboard the domain
+to free Cloudflare Email Sending once, then send with `cmail notify`:
+
+```bash
+cmail sending enable          # in a terminal; uses a separate sending-only token
+echo "backup done" | cmail notify --stdin --subject "nightly backup"
+```
+
+`notify` delivers only to your own verified destination inbox (default
+`DEST_EMAIL`). `sending enable` never edits DNS; read its `--dmarc` options
+first if you also send as `@your-domain` from Gmail or another service.
+
 ## Commands
 
 | Command | Description |
@@ -179,7 +191,7 @@ atomically; secrets require `--stdin` so they never appear in shell history.
 |---|---|
 | `DOMAIN` | Custom domain to use |
 | `DEST_EMAIL` | Any email address you own that receives forwarded mail; must be a Gmail/Google account only for `send-as` |
-| `ADDRESSES` | Comma-separated local parts, e.g. `hello,contact,me` (default `hello`) |
+| `ADDRESSES` | Comma-separated local parts, e.g. `hello,contact,me` (default `hello`). Dots only between characters: `first.last` works; `.a`, `a.` and `a..b` are refused |
 | `NOTIFY_FROM` | Optional local part `cmail notify` sends from, as `NOTIFY_FROM@DOMAIN` (default: the first `ADDRESSES` entry) |
 | `CLOUDFLARE_API_TOKEN` | Zone:Read (Zone:Edit only if cmail adds the domain), Zone Settings:Edit, Email Routing Rules:Edit, Account Email Routing Addresses:Edit. Account Resources: only the account that owns the domain; Zone Resources: that domain (or all zones from that account when cmail adds it). Never All accounts. See [step 3 of the setup guide](docs/setup.md#3-create-a-cloudflare-api-token) |
 | `CF_SENDING_TOKEN` | Optional secret used by `cmail sending enable` and `cmail notify`: a separate token with only Email Sending · Edit (Account Resources: the owning account; Zone Resources: the domain). Never the same as `CLOUDFLARE_API_TOKEN` |
@@ -254,6 +266,8 @@ providers or change DNS. Individual suites:
 cargo test
 python3 tests/cli_test.py           # command contracts, output formats, completions
 python3 tests/setup_flow_test.py    # setup provider flows and recovery
+python3 tests/sending_test.py       # sending enable onboarding and DMARC safety
+python3 tests/notify_test.py        # notify recipient checks and sends
 python3 tests/timing_test.py        # elapsed time, interrupts, bounded waits
 bash tests/install_test.sh          # installer against a local fake release
 python3 tests/skill_setup_test.py   # cmail-setup skill and config helper

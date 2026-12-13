@@ -17,6 +17,19 @@
     <p class="lead">The highlights of each release. Full details are in <a href="https://github.com/luongnv89/cmail/blob/main/CHANGELOG.md">CHANGELOG.md</a>.</p>
   </div>
 
+  <article class="release" aria-labelledby="v060">
+    <div><h2 id="v060">v0.6.0</h2><p class="meta">14 December 2026 · <a href="https://github.com/luongnv89/cmail/releases/tag/v0.6.0">release</a></p></div>
+    <div>
+      <ul>
+        <li><span class="badge">New</span>Send yourself a notification email from the command line or a cron job with <code>cmail notify</code>, delivered free to your own verified inbox.</li>
+        <li><span class="badge">New</span>Turn on free Cloudflare Email Sending for your domain with <code>cmail sending enable</code>. It shows the DNS and DMARC outcome before it asks, uses its own sending-only token, and never edits your DNS.</li>
+        <li><span class="badge">Changed</span>Terminal output adapts to narrow windows: tables stack instead of cutting values, <code>cmail list</code> always shows whether each address is enabled, setup steps are numbered, and long waits show a single live progress line.</li>
+        <li><span class="badge">Fixed</span>Addresses with a trailing dot or two dots in a row (such as <code>a.</code> or <code>a..b</code>) are now refused up front, instead of being accepted and failing later. A saved setting with such an address now fails <code>cmail config check</code>.</li>
+        <li><span class="badge">Docs</span>The README now explains that checking a <code>cmail notify</code> recipient before sending needs <code>CLOUDFLARE_API_TOKEN</code>.</li>
+      </ul>
+    </div>
+  </article>
+
   <article class="release" aria-labelledby="v050">
     <div><h2 id="v050">v0.5.0</h2><p class="meta">2 November 2026 · <a href="https://github.com/luongnv89/cmail/releases/tag/v0.5.0">release</a></p></div>
     <div>
