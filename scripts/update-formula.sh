@@ -5,7 +5,7 @@
 set -euo pipefail
 tag="${1:-}"
 formula="${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/packaging/homebrew/cmail.rb}"
-printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { printf 'usage: %s vX.Y.Z [formula]\n' "$0" >&2; exit 2; }
+grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$tag" || { printf 'usage: %s vX.Y.Z [formula]\n' "$0" >&2; exit 2; }
 [ -f "$formula" ] || { printf 'formula not found: %s\n' "$formula" >&2; exit 1; }
 url="https://github.com/luongnv89/cmail/archive/refs/tags/$tag.tar.gz"
 tmp="$(mktemp)"
