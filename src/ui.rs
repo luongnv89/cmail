@@ -127,11 +127,18 @@ pub fn wait(label: &str, started: Instant, limit: u64, status: &str, seconds: u6
     }
 }
 
-/// A routine waiting note, left out when a progress line already shows the wait.
+/// A routine waiting note. With a progress line on screen each distinct note prints
+/// once (agents reading a pseudo-terminal log still see it), not on every recheck.
 pub fn wait_note(message: &str) {
-    if !progress_on() {
-        note(message);
+    static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if progress_on() {
+        let mut shown = SHOWN.lock().unwrap();
+        if shown.iter().any(|m| m == message) {
+            return;
+        }
+        shown.push(message.to_string());
     }
+    note(message);
 }
 
 /// Wrap `text` for a styled stderr, continuing each line under the text after a
@@ -141,8 +148,11 @@ fn wrapped(text: &str, indent: usize) -> String {
     if !c.err.styled {
         return text.to_string();
     }
-    let room = c.err.width.saturating_sub(indent).max(20);
-    let lines: Vec<String> = text.split('\n').flat_map(|part| style::wrap(part, room)).collect();
+    // Too little room beside the prefix: continue at the left edge instead.
+    let indent = if c.err.width.saturating_sub(indent) < 16 { 0 } else { indent };
+    let room = c.err.width.saturating_sub(indent).max(1);
+    // Words (URLs, paths, commands) stay whole so they can be copied.
+    let lines: Vec<String> = text.split('\n').flat_map(|part| style::wrap_words(part, room)).collect();
     lines.join(&format!("\n{}", " ".repeat(indent)))
 }
 
@@ -259,6 +269,7 @@ pub fn ask(text: &str, secret: bool) -> Option<String> {
 }
 
 pub fn pause() -> bool {
+    clear_progress();
     eprint!("{} ", ctx().err.paint(Role::Dim, "… press Enter to continue"));
     term::read_line().is_some()
 }

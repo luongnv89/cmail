@@ -95,6 +95,7 @@ pub fn install_signal_handlers() {
     std::thread::spawn(move || {
         if let Some(signal) = signals.forever().next() {
             restore_echo();
+            crate::ui::clear_progress();
             let hook = INTERRUPT_HOOK.lock().ok().and_then(|hook| *hook);
             if let Some(hook) = hook {
                 hook();

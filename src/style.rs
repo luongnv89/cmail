@@ -326,6 +326,23 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
     lines
 }
 
+/// Greedy word wrap that never breaks a word; a word wider than `max` gets a line of its own.
+pub fn wrap_words(text: &str, max: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if !line.is_empty() && width(&line) + 1 + width(word) > max {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    lines.push(line);
+    lines
+}
+
 /// `1 rule`, `2 rules`.
 pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -566,6 +583,17 @@ fn wrap_list(text: &str, max: usize) -> Option<Vec<String>> {
     Some(lines)
 }
 
+/// Each `, `-separated item on its own line(s), word-wrapped inside the item.
+fn list_items(text: &str, max: usize) -> Vec<String> {
+    let items: Vec<&str> = text.split(", ").collect();
+    let last = items.len() - 1;
+    items
+        .iter()
+        .enumerate()
+        .flat_map(|(i, item)| wrap(&if i < last { format!("{item},") } else { item.to_string() }, max))
+        .collect()
+}
+
 /// Lay rows out as a table, columns two cells apart, with a header row in the
 /// title role when any column has a label. One wrap column may break at `, `
 /// when it keeps at least 20 cells. `None` when the table cannot fit `room`:
@@ -699,8 +727,11 @@ pub fn stack(records: &[Record], room: usize) -> Vec<Vec<Line>> {
                 let prefix = format!("  {label}{}  ", " ".repeat(label_w - width(label)));
                 let avail = room.saturating_sub(indent);
                 // Lists break between items first, so a destination stays on one line.
-                let parts = if value.contains(", ") { wrap_list(value, avail) } else { None }
-                    .unwrap_or_else(|| wrap(value, avail));
+                let parts = if value.contains(", ") {
+                    wrap_list(value, avail).unwrap_or_else(|| list_items(value, avail))
+                } else {
+                    wrap(value, avail)
+                };
                 for (i, part) in parts.into_iter().enumerate() {
                     let lead = if i == 0 { prefix.clone() } else { " ".repeat(indent) };
                     lines.push(vec![span(Role::Text, lead), span(*role, part)]);
@@ -979,6 +1010,34 @@ mod tests {
         assert_eq!(out[1], "ple.com");
         assert_eq!(out[2], "  ● on");
         assert!(out.iter().any(|l| l.ends_with("y@example.com")), "{out:?}");
+    }
+
+    #[test]
+    fn stacked_lists_start_each_item_on_a_line() {
+        let rec = Record {
+            head: vec![vec![span(Role::Text, "contact@example.com")]],
+            fields: vec![(
+                "to".into(),
+                Role::Text,
+                "pending@example.org (unverified), ghost@example.io (unregistered)".into(),
+            )],
+        };
+        let out: Vec<String> =
+            stack(&[rec], 36).concat().iter().map(|l| l.iter().map(|s| s.text.as_str()).collect()).collect();
+        assert_eq!(
+            out,
+            vec![
+                "contact@example.com",
+                "  to  pending@example.org",
+                "      (unverified),",
+                "      ghost@example.io",
+                "      (unregistered)"
+            ]
+        );
+        assert_eq!(
+            wrap_words("see https://example.com/a-very-long-path now", 10),
+            vec!["see", "https://example.com/a-very-long-path", "now"]
+        );
     }
 
     #[test]

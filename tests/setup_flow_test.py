@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import subprocess
 import sys
 import tempfile
@@ -459,6 +460,52 @@ class Workflow(Flow):
         result = self.setup(command='send-as')
         self.expect(result, 1, 'Gmail guide paused without input', 'cmail send-as')
 
+
+
+class TerminalProgress(Flow):
+    """stdin, stdout and stderr all on one pseudo-terminal, as a person sees setup."""
+
+    def run_on_terminal(self, env=None):
+        settings = dict(self.env, COLUMNS='60', **(env or {}))
+        settings.pop('NO_COLOR', None)
+        master, slave = pty.openpty()
+        proc = subprocess.Popen([str(BIN), 'setup', '--no-browser', '--wait-timeout', '60'],
+                                stdin=slave, stdout=slave, stderr=slave, env=settings)
+        os.close(slave)
+        output = b''
+        try:
+            while True:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+                if b'[y/N]' in chunk or b'Enter' in chunk:
+                    os.write(master, b'y\n')
+            proc.wait(timeout=20)
+        finally:
+            os.close(master)
+        return proc.returncode, output.decode('utf-8', 'replace')
+
+    def test_activation_wait_draws_one_progress_line(self):
+        pending = ok({'id': ZONE, 'name': 'example.com', 'status': 'pending', 'account': {'id': ACCOUNT}, 'name_servers': NS})
+        self.fixtures['/zones/' + ZONE] = {'_sequence': [pending, pending, pending, self.fixtures['/zones/' + ZONE]]}
+        self.fixtures[RULES] = ok([self.rule('hello'), self.rule('contact')])
+        self.save()
+        code, out = self.run_on_terminal()
+        self.assertEqual(code, 0, out)
+        plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
+        frames = re.findall(r'\r(◷ activation [^\r\n]*)', plain)
+        self.assertGreater(len(frames), 1, plain)
+        self.assertTrue(all('/ 1m' in frame and len(frame) < 60 for frame in frames), frames)
+        # Each distinct note prints once; the progress line replaces the repeats.
+        self.assertEqual(plain.count('retrying in 20s'), 1, plain)
+        # The line is erased before the next message, which starts clean.
+        self.assertRegex(plain, r'\r {10,}\r\r?\n? ● zone active')
+        self.assertIn('step 6/9 · Waiting for zone activation', plain)
+        self.assertNotIn('◷', plain.split('zone active', 1)[1])
 
 if __name__ == '__main__':
     unittest.main()

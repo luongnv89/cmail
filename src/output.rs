@@ -10,6 +10,7 @@ pub fn envelope(command: &str, data: Value) -> String {
 }
 
 pub fn print(text: &str) {
+    ui::clear_progress();
     print!("{text}");
     if !text.ends_with('\n') {
         println!();
