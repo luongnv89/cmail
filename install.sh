@@ -100,8 +100,11 @@ download() {
   local url="$1" out="$2"
   check_url "$url"
   if command -v curl >/dev/null 2>&1; then
+    # Apple curl 8.14.1 exits 0 on an HTTP 404 when --fail and --retry are
+    # combined, so a missing output file also counts as a failed download.
     curl --fail --silent --show-error --location --proto '=https,http' --proto-redir '=https' \
-      --connect-timeout 15 --max-time 300 --retry 2 -o "$out" "$url"
+      --connect-timeout 15 --max-time 300 --retry 2 -o "$out" "$url" \
+      && [ -f "$out" ]
   elif command -v wget >/dev/null 2>&1; then
     wget --quiet --https-only --tries=3 --timeout=60 -O "$out" "$url" 2>/dev/null \
       || wget --quiet --tries=3 --timeout=60 -O "$out" "$url"
@@ -149,7 +152,7 @@ fetch_release() {
   fi
   info "Downloading $asset (${VERSION:-latest release})"
   download "$base/$asset" "$work/$asset" || die "download failed: $base/$asset (nothing was installed)"
-  download "$base/SHA256SUMS" "$work/SHA256SUMS" || die "checksum download failed (nothing was installed)"
+  download "$base/SHA256SUMS" "$work/SHA256SUMS" || die "checksum download failed: $base/SHA256SUMS (nothing was installed)"
   expected="$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$work/SHA256SUMS")"
   [ -n "$expected" ] || die "SHA256SUMS has no entry for $asset (nothing was installed)"
   actual="$(sha256_of "$work/$asset")"

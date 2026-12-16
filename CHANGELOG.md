@@ -14,6 +14,11 @@
   in `ADDRESSES`, `NOTIFY_FROM` and the local part of `DEST_EMAIL`, and a
   tab next to an `ADDRESSES` item, so it agrees with `cmail config check`
   instead of passing a config the binary refuses (#54).
+- `install.sh` now stops with its "download failed" message when a release
+  file is missing and curl still exits 0, as Apple curl 8.14.1 on macOS 27.3
+  does. Before, it went on and stopped with an unrelated `awk` error; nothing
+  was installed either way. The message for a missing `SHA256SUMS` now names
+  its URL (#58).
 
 ## v0.6.0 — 2026-12-14
 
