@@ -21,10 +21,10 @@
 - With `--config FILE`, the commands `cmail forward --destination` prints (to
   rerun it, or to set `DEST_EMAIL` after a failed save) now name that file, so
   they no longer act on the default configuration when pasted (#68).
-- With `--config FILE`, every `cmail forward` message that mentions
-  `cmail setup`, `cmail config` or `cmail forward` now names that file,
-  including the Cloudflare "zone not uniquely found" and rate-limit errors
-  (#70).
+- With `--config FILE`, `cmail forward` messages that tell you to run
+  `cmail setup` or another `cmail forward`, or to check `cmail config`, now
+  name that file, including the Cloudflare "zone not uniquely found" and
+  rate-limit errors (#70).
 - When `cmail forward` moves the last configured address to an inbox the
   configuration cannot hold, cmail now says so and what it means for
   `cmail setup`, instead of suggesting a `cmail config set` command that
