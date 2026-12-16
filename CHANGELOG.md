@@ -15,6 +15,13 @@
 - `cmail forward --destination` now reads an inbox's verified state the way
   `cmail list` does: if Cloudflare lists the inbox twice, the last entry
   counts (#61).
+- The command `cmail forward --destination` tells you to rerun now quotes the
+  inbox, so it can be pasted into a shell for every inbox the option accepts,
+  such as `o'brien@example.net` (#66).
+- When `cmail forward` moves the last configured address to an inbox the
+  configuration cannot hold, cmail now says so and what it means for
+  `cmail setup`, instead of suggesting a `cmail config set` command that
+  refuses the same inbox (#65).
 - The cmail-setup skill's `check_config.py` (and `set_config.py`, which
   reuses it) now refuses a trailing dot (`a.`) or consecutive dots (`a..b`)
   in `ADDRESSES`, `NOTIFY_FROM` and the local part of `DEST_EMAIL`, and a

@@ -1055,7 +1055,7 @@ esac''')
         self.assertEqual(self.config.read_bytes(), before)
         for text in ('Register new@example.org', 'new@example.org registered',
                      'click the Cloudflare verification link', 'check Spam',
-                     'rerun: cmail forward hello@example.com --destination new@example.org.',
+                     "rerun: cmail forward hello@example.com --destination 'new@example.org'.",
                      'hello@example.com is unchanged and still forwards to owner@example.net'):
             self.assertIn(text, result.stderr)
 
@@ -1074,7 +1074,7 @@ esac''')
         self.assertEqual(self.writes(), [])
         self.assertEqual(self.config.read_bytes(), before)
         for text in ('new@example.org is registered but not verified yet', 'Destination addresses',
-                     'rerun: cmail forward hello@example.com --destination new@example.org --domain example.com.',
+                     "rerun: cmail forward hello@example.com --destination 'new@example.org' --domain example.com.",
                      'hello@example.com is unchanged and still forwards to owner@example.net'):
             self.assertIn(text, result.stderr)
 
@@ -1214,7 +1214,7 @@ esac''')
              ('✗ error: new@example.org is registered but not verified yet — click the Cloudflare verification link '
              'in new@example.org\'s inbox (check Spam; resend it from Cloudflare > example.com > Email > Email '
              'Routing > Destination addresses), then rerun: cmail forward hello@example.com --destination '
-             'new@example.org --domain example.com. hello@example.com is unchanged and still forwards to '
+             '\'new@example.org\' --domain example.com. hello@example.com is unchanged and still forwards to '
              'owner@example.net\n')),
             'unregistered': (FIXTURE, {'registered': False}, ('hello', '--destination', self.NEW), 'y\n', checked + ['POST /accounts/'+account+'/email/routing/addresses'], 1,
              '',
@@ -1222,7 +1222,7 @@ esac''')
              'destinations\n'
              ' ? Register new@example.org and send Cloudflare\'s verification email to it? [y/N]  ▲ new@example.org '
              'registered — click the Cloudflare verification link in new@example.org\'s inbox (check Spam), then '
-             'rerun: cmail forward hello@example.com --destination new@example.org. hello@example.com is unchanged '
+             'rerun: cmail forward hello@example.com --destination \'new@example.org\'. hello@example.com is unchanged '
              'and still forwards to owner@example.net\n')),
             'declined': (FIXTURE, {}, ('hello', '--destination', self.NEW), 'n\n', checked, 1,
              '',
@@ -1266,6 +1266,55 @@ esac''')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('hello@example.com now forwards to '+inbox+' (was owner@example.net)', result.stdout)
                 self.assertEqual(self.sent()[-1]['body']['actions'], [{'type':'forward','value':[inbox]}])
+
+    def test_forward_rerun_hint_can_be_pasted_for_every_accepted_inbox(self):
+        for inbox in (self.NEW, "o'brien@example.net", '$a&b`c@example.net', '-x@example.net'):
+            with self.subTest(inbox=inbox):
+                self.forward_fixtures(registered=False)
+                self.destinations((inbox, None))
+                first = self.tty_forward('hello', '--destination='+inbox)
+                self.assertEqual(first.returncode, 1, first.stderr)
+                hint = first.stderr.split('then rerun: ')[1].split('. hello@example.com is unchanged')[0]
+                # A real shell parses the hint, as when it is pasted.
+                pasted = subprocess.run(['sh', '-c', 'cmail() { printf "%s\\n" "$@"; }\n'+hint],
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual((pasted.returncode, pasted.stderr), (0, ''), hint)
+                again = self.tty_run(*pasted.stdout.splitlines())
+                self.assertEqual(again.returncode, 1, again.stderr)
+                self.assertIn(inbox+' is registered but not verified yet', again.stderr)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_explains_a_dest_email_the_configuration_cannot_hold(self):
+        base = FIXTURE.replace('ADDRESSES=hello,contact', 'ADDRESSES=hello')
+        for config, shown in ((base, 'owner@example.net'), (base.replace('DEST_EMAIL=owner@example.net\n', ''), 'unset')):
+            with self.subTest(shown=shown):
+                self.forward_fixtures()
+                self.destinations(("o'brien@example.net", '2026-02-01T00:00:00Z'))
+                self.rule_forwards('owner@example.net', "o'brien@example.net")
+                self.config.write_text(config)
+                result = self.tty_forward('hello', '--destination', "o'brien@example.net")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("the configuration cannot hold o'brien@example.net, so DEST_EMAIL stays "+shown+'. '
+                              'cmail setup needs every configured address to forward to DEST_EMAIL, so it will stop '
+                              'until they forward to an inbox the configuration can hold\n', result.stderr)
+                self.assertNotIn('config set', result.stderr)
+                self.assertEqual(self.config.read_text(), config)
+
+    def test_forward_says_how_to_set_dest_email_after_a_failed_write(self):
+        self.forward_fixtures()
+        locked = self.directory / 'locked'
+        locked.mkdir()
+        config = locked / 'config.env'
+        config.write_text(FIXTURE.replace('ADDRESSES=hello,contact', 'ADDRESSES=hello'))
+        config.chmod(0o600)
+        before = config.read_bytes()
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        result = self.tty_forward('hello', '--destination', self.NEW, env={'ENV_FILE': str(config)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('could not save DEST_EMAIL=new@example.org; set it with '
+                      'cmail config set DEST_EMAIL new@example.org\n', result.stderr)
+        self.assertEqual(config.read_bytes(), before)
 
     def test_forward_and_list_agree_on_an_inbox_listed_twice(self):
         # Cloudflare lists new@example.org twice with different states: the last one counts.

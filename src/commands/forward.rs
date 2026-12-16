@@ -58,6 +58,12 @@ impl Hints<'_> {
         let on_domain = self.domain.map(|d| format!(" --domain {d}")).unwrap_or_default();
         format!("{} forward {}{option}{on_domain}", self.cmail, self.address)
     }
+
+    /// The `--destination` command, quoted for the shell. A leading `-` needs the `=` form.
+    fn destination(&self, inbox: &str) -> String {
+        let separator = if inbox.starts_with('-') { '=' } else { ' ' };
+        self.forward(&format!(" --destination{separator}{}", quoted(inbox)))
+    }
 }
 
 fn current_target(address: &str, old: &str, enabled: bool, unchanged: bool) -> String {
@@ -87,12 +93,9 @@ fn save_steps(config: &Config, hints: &Hints<'_>, inbox: &str) -> String {
     }
 }
 
-/// How to return to an inbox the configuration cannot hold, quoted for the shell.
+/// How to return to an inbox the configuration cannot hold.
 fn unsavable(inbox: &str, hints: &Hints<'_>) -> String {
-    format!(
-        "{inbox} cannot be saved. To return to it, run: {}",
-        hints.forward(&format!(" --destination {}", quoted(inbox)))
-    )
+    format!("{inbox} cannot be saved. To return to it, run: {}", hints.destination(inbox))
 }
 
 /// `--save`: keep `inbox` for this address, and `old` too, so switching back never
@@ -304,7 +307,7 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
         return save(&mut config, &destinations, &address, &old, enabled, inbox, &hints);
     }
     let (new, rerun) = match &args.destination {
-        Some(new) => (new.clone(), hints.forward(&format!(" --destination {new}"))),
+        Some(new) => (new.clone(), hints.destination(new)),
         None => (choose(&config, &destinations, &address, &old, enabled, &hints)?, hints.forward("")),
     };
     let still = current_target(&address, &old, enabled || !switched, false);
@@ -425,9 +428,9 @@ fn sync_config(
             !fine
         })
         .collect();
+    let shown = if file_dest.is_empty() { "unset" } else { &file_dest };
     if !pending.is_empty() {
         let list = pending.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
-        let shown = if file_dest.is_empty() { "unset" } else { &file_dest };
         if switched {
             ui::note(&format!(
                 "DEST_EMAIL stays {shown}; cmail setup stops until every configured address forwards to one inbox"
@@ -436,6 +439,10 @@ fn sync_config(
         }
         ui::warn(&format!(
             "DEST_EMAIL in the configuration stays {shown} because these configured addresses forward elsewhere: {list}. cmail setup checks every address against DEST_EMAIL, so it will report them as conflicting until all addresses forward to one inbox (use cmail forward for each)"
+        ));
+    } else if !config::field_valid("DEST_EMAIL", dest) {
+        ui::warn(&format!(
+            "the configuration cannot hold {dest}, so DEST_EMAIL stays {shown}. cmail setup needs every configured address to forward to DEST_EMAIL, so it will stop until they forward to an inbox the configuration can hold"
         ));
     } else if !file_dest.eq_ignore_ascii_case(dest) {
         config.put("DOMAIN", &file_domain);
