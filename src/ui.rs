@@ -256,6 +256,12 @@ pub fn confirm_payment(text: &str, phrase: &str) -> bool {
     term::read_line().as_deref() == Some(phrase)
 }
 
+/// Ask for a number from 1 to `count`; anything else is `None`.
+pub fn choose(text: &str, count: usize) -> Option<usize> {
+    question(&format!("{text} [1-{count}] "));
+    term::read_line()?.trim().parse().ok().filter(|n| (1..=count).contains(n))
+}
+
 /// Ask for one value; `None` when input ends.
 pub fn ask(text: &str, secret: bool) -> Option<String> {
     question(&format!("{text}: "));

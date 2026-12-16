@@ -25,9 +25,13 @@ By default you update nameservers at your registrar yourself; cmail prints them.
 Elapsed time includes user input, provider requests, and verification waits.";
 
 const FORWARD_ABOUT: &str = "\
-Change where an existing address forwards. Run in a terminal; asks before writing.
-ADDRESS is a local part (hello) or LOCAL@DOMAIN. The address and its rule are kept;
-only the forwarding destination changes.
+Change where an existing address forwards. Run in a terminal; asks before changing
+the rule. ADDRESS is a local part (hello) or LOCAL@DOMAIN. The address and its rule
+are kept; only the forwarding destination changes.
+
+  cmail forward hello --destination EMAIL   forward hello to EMAIL
+  cmail forward hello --save EMAIL          save EMAIL and the current inbox for hello
+  cmail forward hello                       show the saved inboxes and switch
 
 DEST_EMAIL in the configuration is updated only when every configured address
 on the configured domain then forwards to EMAIL.";
@@ -217,10 +221,14 @@ pub struct SetupArgs {
 pub struct ForwardArgs {
     /// Local part (hello) or LOCAL@DOMAIN
     pub address: String,
-    /// New receiving inbox (required). If Cloudflare has not verified it yet, nothing
+    /// New receiving inbox. If Cloudflare has not verified it yet, nothing
     /// changes: cmail offers to send the verification email; rerun after clicking it
-    #[arg(long, value_name = "EMAIL", required = true, value_parser = NonEmptyStringValueParser::new())]
-    pub destination: String,
+    #[arg(long, value_name = "EMAIL", value_parser = NonEmptyStringValueParser::new())]
+    pub destination: Option<String>,
+    /// Save EMAIL and the current inbox for ADDRESS, to switch between them without typing.
+    /// Changes no rule; EMAIL may still be unverified
+    #[arg(long, value_name = "EMAIL", conflicts_with = "destination", value_parser = NonEmptyStringValueParser::new())]
+    pub save: Option<String>,
     /// Domain of the address (default: DOMAIN setting)
     #[arg(long, value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
     pub domain: Option<String>,
