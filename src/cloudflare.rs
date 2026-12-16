@@ -16,6 +16,8 @@ pub struct Cf {
     other_secret: String,
     base: String,
     domain: String,
+    /// How hints name this program: `cmail`, plus `--config FILE` when the caller passes it on.
+    cmail: String,
 }
 
 /// A Cloudflare answer that was not a success: HTTP status, `errors[].code` values, redacted detail.
@@ -189,6 +191,7 @@ impl Cf {
             other_secret: config.get("CF_SENDING_TOKEN").to_string(),
             base: base_url()?,
             domain: config.get("DOMAIN").to_string(),
+            cmail: "cmail".to_string(),
         })
     }
 
@@ -199,11 +202,16 @@ impl Cf {
             other_secret: config.get("CLOUDFLARE_API_TOKEN").to_string(),
             base: base_url()?,
             domain: config.get("DOMAIN").to_string(),
+            cmail: "cmail".to_string(),
         })
     }
 
     pub fn set_token(&mut self, token: &str) {
         self.token = token.to_string();
+    }
+
+    pub fn set_cmail(&mut self, cmail: &str) {
+        self.cmail = cmail.to_string();
     }
 
     fn send(
@@ -361,7 +369,7 @@ impl Cf {
             ));
         }
         if status == 429 {
-            ui::warn("Cloudflare rate limit reached — wait before rerunning cmail setup");
+            ui::warn(&format!("Cloudflare rate limit reached — wait before rerunning {} setup", self.cmail));
         } else if (500..600).contains(&status) {
             ui::warn("Cloudflare service error — check https://www.cloudflarestatus.com/ and retry later; inspect the dashboard first if a write was attempted");
         }
@@ -473,6 +481,7 @@ impl Cf {
             return Ok(saved.to_string());
         }
         let domain = config.get("DOMAIN");
+        let cmail = &self.cmail;
         let response = self.get(&format!("/zones?name={domain}"))?;
         let found: Option<Vec<&Value>> = response
             .get("result")
@@ -482,10 +491,12 @@ impl Cf {
             Some([zone]) => match zone["id"].as_str() {
                 Some(id) => Ok(id.to_string()),
                 None => die(format!(
-                    "zone for {domain} not uniquely found; check Cloudflare token resources and cmail setup"
+                    "zone for {domain} not uniquely found; check Cloudflare token resources and {cmail} setup"
                 )),
             },
-            _ => die(format!("zone for {domain} not uniquely found; check Cloudflare token resources and cmail setup")),
+            _ => {
+                die(format!("zone for {domain} not uniquely found; check Cloudflare token resources and {cmail} setup"))
+            }
         }
     }
 
@@ -794,6 +805,7 @@ mod tests {
             other_secret: "other-secret-value".into(),
             base: String::new(),
             domain: String::new(),
+            cmail: String::new(),
         };
         // The token starts 10 characters before the 500-character cut, so a cut taken first would keep
         // its first 10 characters.
@@ -814,7 +826,7 @@ mod tests {
         let short = long[..20].to_string();
         // Either client may hold the shorter token; the longer one must still vanish whole.
         for (token, other_secret) in [(short.clone(), long.clone()), (long.clone(), short.clone())] {
-            let cf = Cf { token, other_secret, base: String::new(), domain: String::new() };
+            let cf = Cf { token, other_secret, base: String::new(), domain: String::new(), cmail: String::new() };
             let detail = cf.error_detail(&format!("echo {long} and {short}"), None);
             assert_eq!(detail, "non-JSON response: echo [redacted] and [redacted]");
         }
