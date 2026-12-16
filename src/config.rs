@@ -249,6 +249,23 @@ fn email_valid(value: &str) -> bool {
     value.split_once('@').is_some_and(|(local, domain)| local_valid(local) && domain_valid(domain))
 }
 
+/// Whether `value` looks like an email address at all. Looser than `email_valid`, which
+/// limits what the configuration can hold: a Cloudflare destination may also have other
+/// characters in the local part (o'brien@example.net) or an internationalized domain.
+pub fn email_shaped(value: &str) -> bool {
+    let local_char = |c: char| match c {
+        _ if c.is_ascii() => c.is_ascii_alphanumeric() || ".!#$%&'*+-/=?^_`{|}~".contains(c),
+        _ => !c.is_whitespace() && !c.is_control(),
+    };
+    let label_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || (!c.is_ascii() && local_char(c));
+    value.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && local.chars().all(local_char)
+            && domain.contains('.')
+            && domain.split('.').all(|label| !label.is_empty() && label.chars().all(label_char))
+    })
+}
+
 pub fn contains_email(list: &[String], email: &str) -> bool {
     list.iter().any(|item| item.eq_ignore_ascii_case(email))
 }
@@ -582,6 +599,40 @@ mod tests {
     fn literal_refuses_shell_syntax() {
         for raw in ["$(touch x)", "`id`", "\"$HOME\"", "a b", "a;b", "a|b", "~", "*", "'open", "end\\", "a\u{7f}"] {
             assert!(lit(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn email_shape_is_looser_than_the_configuration() {
+        for good in [
+            "o'brien@example.net",
+            "Me+tag@Example.org",
+            "a_b=c@sub.example.c0m",
+            "jürgen@exämple.de",
+            "a@xn--p1ai.xn--p1ai",
+        ] {
+            assert!(email_shaped(good), "{good}");
+        }
+        for bad in [
+            "",
+            "new",
+            "@example.net",
+            "new@",
+            "new@example",
+            "new@.net",
+            "new@example.",
+            "new@example..net",
+            "new@@example.net",
+            "a@example.net,b@example.net",
+            "new @example.net",
+            "new@exam ple.net",
+            "new@example.net\n",
+            "<new@example.net>",
+            "new@example,net.org",
+            "new\u{a0}@example.net",
+            "new@example.net/x",
+        ] {
+            assert!(!email_shaped(bad), "{bad}");
         }
     }
 

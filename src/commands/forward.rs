@@ -2,7 +2,7 @@
 //! (`--destination`) or to one saved for it earlier (`--save`).
 
 use crate::cli::ForwardArgs;
-use crate::cloudflare::{nonempty_str, rules_for, Cf};
+use crate::cloudflare::{destination, destination_state, nonempty_str, rules_for, Cf};
 use crate::config::{self, Config, Overrides};
 use crate::error::{config_error, die, usage, Error, Result};
 use crate::{output, term, ui};
@@ -40,20 +40,6 @@ fn editable<'a>(rules: &'a [Value], address: &str) -> RuleState<'a> {
             }
         }
         _ => RuleState::Unsupported,
-    }
-}
-
-/// The account's destination entry for `email`, if it is registered.
-fn registered<'a>(destinations: &'a [Value], email: &str) -> Option<&'a Value> {
-    destinations.iter().find(|d| d["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(email)))
-}
-
-/// The same words `cmail list` uses.
-fn state(destinations: &[Value], email: &str) -> &'static str {
-    match registered(destinations, email) {
-        None => "unregistered",
-        Some(d) if d["verified"].is_null() => "unverified",
-        Some(_) => "verified",
     }
 }
 
@@ -170,7 +156,7 @@ fn save(
         return Ok(());
     }
     if !inbox.eq_ignore_ascii_case(old) {
-        output::print(&match state(destinations, inbox) {
+        output::print(&match destination_state(destinations, inbox) {
             "verified" => format!("{inbox} is verified."),
             state if !enabled => {
                 format!("{inbox} is {state} in Cloudflare. Switching to it explains how to verify it.")
@@ -209,11 +195,13 @@ fn choose(
     }
     let unsaved = if config::contains_email(&saved, old) { "" } else { ", not saved" };
     let label = if enabled { "active" } else { "configured, rule disabled" };
-    let mut list =
-        format!("Saved inboxes for {address}:\n  *  {old} ({}), {label}{unsaved}\n", state(destinations, old));
+    let mut list = format!(
+        "Saved inboxes for {address}:\n  *  {old} ({}), {label}{unsaved}\n",
+        destination_state(destinations, old)
+    );
     for (index, inbox) in others.iter().enumerate() {
         let mark = if others.len() == 1 { "  ".to_string() } else { format!("{})", index + 1) };
-        list.push_str(&format!("  {mark} {inbox} ({})\n", state(destinations, inbox)));
+        list.push_str(&format!("  {mark} {inbox} ({})\n", destination_state(destinations, inbox)));
     }
     ui::always(&list);
     if let [only] = others.as_slice() {
@@ -260,6 +248,10 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
         address: &address,
         domain: args.domain.as_ref().map(|_| domain.as_str()),
     };
+    // Looser than --save: an inbox the configuration cannot hold still works here.
+    if args.destination.as_ref().is_some_and(|new| !config::email_shaped(new)) {
+        return usage("--destination must be an email address such as you@example.net");
+    }
     if let Some(inbox) = &args.save {
         if !config::field_valid("DEST_EMAIL", inbox) {
             return usage("--save must be an email address such as you@example.net");
@@ -304,12 +296,7 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
         return Ok(());
     }
 
-    let mut destinations = cf.addresses(&account, None)?;
-    // registered() takes the first match. Saved flows follow list and notify (last wins),
-    // while explicit --destination retains its original lookup order.
-    if switched {
-        destinations.reverse();
-    }
+    let destinations = cf.addresses(&account, None)?;
     if switched && !enabled {
         warn_disabled();
     }
@@ -322,7 +309,7 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
     };
     let still = current_target(&address, &old, enabled || !switched, false);
     let unchanged = current_target(&address, &old, enabled || !switched, true);
-    let Some(dest) = registered(&destinations, &new) else {
+    let Some(dest) = destination(&destinations, &new) else {
         ui::warn(&format!(
             "{new} is not a Cloudflare destination address yet; Cloudflare forwards only to verified destinations"
         ));

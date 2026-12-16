@@ -5,7 +5,7 @@
 //! the owning account and the destination list, and is never sent to `/email/sending/*`.
 
 use crate::cli::NotifyArgs;
-use crate::cloudflare::{codes_text, nonempty_str, send_hint, sending_hint, Cf, ListError};
+use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
 use crate::commands::sending::{failure_text, find, require_sending_token};
 use crate::config::{self, Config, Overrides};
 use crate::error::{config_error, die, usage, Error, Result};
@@ -175,16 +175,13 @@ fn read_body() -> Result<String> {
 }
 
 /// Refuse a recipient Cloudflare would not send to for free, before any send.
-/// The last entry wins when Cloudflare lists an address twice, as in `cmail list`.
 fn check_recipient(cf: &Cf, account: &str, to: &str) -> Result<()> {
     let destinations = cf.addresses(account, None)?;
-    let found =
-        destinations.iter().rev().find(|d| d["email"].as_str().is_some_and(|email| email.eq_ignore_ascii_case(to)));
-    match found {
+    match destination(&destinations, to) {
         None => config_error(format!(
             "{to} is not a Cloudflare destination address, so nothing was sent. {FREE_PLAN}: add and verify it with cmail forward or cmail setup, or in the dashboard (Email > Email Routing > Destination addresses), then rerun"
         )),
-        Some(destination) if destination["verified"].is_null() => config_error(format!(
+        Some(found) if found["verified"].is_null() => config_error(format!(
             "{to} is registered but not verified yet, so nothing was sent. {FREE_PLAN}: click the Cloudflare verification link in {to}'s inbox (check Spam; resend it from Email > Email Routing > Destination addresses), then rerun"
         )),
         Some(_) => Ok(()),
