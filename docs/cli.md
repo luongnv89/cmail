@@ -102,7 +102,9 @@ cmail forward hello --save work@example.org   # saves work@example.org and the c
 cmail forward hello                           # shows the saved inboxes and switches
 ```
 
-`--save` changes no rule and asks nothing. Repeat it to save more inboxes. An unverified inbox can be saved. If cmail cannot store the current inbox because its name has characters such as `'`, it saves only the new one and prints the `--destination` command that returns to the current one.
+If the rule is disabled, cmail shows its configured destination instead of marking it active. Switching changes that destination without enabling delivery.
+
+`--save` changes no rule and asks nothing. Repeat it to save more inboxes. Even if the requested inbox is already saved, cmail adds the current inbox if it is missing. An unverified inbox can be saved. If cmail cannot store the current inbox because its name has characters such as `'`, it saves only the new one and prints the `--destination` command that returns to the current one.
 
 `cmail forward hello` lists the saved inboxes as `verified`, `unverified` or `unregistered`, and marks the active one, read from the Cloudflare rule:
 

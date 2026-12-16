@@ -19,7 +19,7 @@ pub fn dispatch(invocation: &Invocation) -> Result<()> {
         Command::Setup(args) => setup::setup(path, args),
         Command::Status => status::status(path),
         Command::List { domain } => status::list(path, domain.clone()),
-        Command::Forward(args) => forward::forward(path, args),
+        Command::Forward(args) => forward::forward(path, args, invocation.cli.global.config.as_deref()),
         Command::Doctor { offline } => doctor::doctor(path, *offline),
         Command::SendAs => setup::send_as(path),
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(path, args),

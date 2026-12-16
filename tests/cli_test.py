@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -149,7 +150,8 @@ esac''')
                  ('notify','hi','--subject','a\nb')]
         for args in cases:
             with self.subTest(args=args):
-                result = self.invoke(*args)
+                # Bare forward is a usage error only when stdin is not a terminal.
+                result = self.invoke(*args, input='')
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, '')
                 self.assertIn('cmail:', result.stderr)
@@ -1155,7 +1157,7 @@ esac''')
 
     def test_forward_requires_terminal(self):
         self.forward_fixtures()
-        result = self.invoke('forward', 'hello', '--destination', self.NEW)
+        result = self.invoke('forward', 'hello', '--destination', self.NEW, input='')
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('requires terminal input', result.stderr)
         self.assertFalse(self.calls.exists())
@@ -1296,6 +1298,66 @@ esac''')
         self.assertEqual(result.stdout, 'OWNER@example.net is already saved for hello@example.com; nothing changed.\n')
         self.assertEqual(self.config.read_bytes(), before)
 
+    def test_forward_repeat_save_adds_missing_current_inbox(self):
+        self.forward_fixtures()
+        self.save_inboxes('hello@example.com:NEW@example.org contact@example.com:third@example.org')
+        result = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.saved_value(), ["SAVED_INBOXES='hello@example.com:NEW@example.org,owner@example.net contact@example.com:third@example.org'"])
+        self.assertIn('owner@example.net (active)', result.stdout)
+        before = self.config.read_bytes()
+        again = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertIn('nothing changed', again.stdout)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_hints_reuse_explicit_config(self):
+        self.forward_fixtures(verified=None)
+        other = self.directory / "Sam's work config.env"
+        other.write_text(FIXTURE)
+        other.chmod(0o600)
+        before = self.config.read_bytes()
+        save = self.tty_forward('hello', '--save', self.NEW, '-c', str(other), '--domain', 'example.com', answer='')
+        self.assertEqual(save.returncode, 0, save.stderr)
+        hint = save.stdout.split('Switch with: ')[1].strip()
+        command = shlex.split(hint)
+        self.assertEqual(command, ['cmail', '--config', str(other), 'forward', 'hello@example.com', '--domain', 'example.com'])
+        pending = self.tty_run(*command[1:])
+        self.assertEqual(pending.returncode, 1, pending.stderr)
+        self.assertIn('then rerun: '+hint+'.', pending.stderr)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_disabled_saved_destination_is_not_active(self):
+        self.forward_fixtures(verified=None)
+        self.rule['enabled'] = False
+        self.save_responses()
+        save = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertEqual(save.returncode, 0, save.stderr)
+        self.assertIn('owner@example.net (configured, rule disabled)', save.stdout)
+        self.assertNotIn('mail keeps going', save.stdout)
+        pending = self.tty_forward('hello')
+        self.assertEqual(pending.returncode, 1, pending.stderr)
+        self.assertIn('verification link', pending.stderr)
+        self.assertIn('configured, rule disabled', pending.stderr)
+        for result in (save, pending):
+            self.assertIn('is disabled and stays disabled', result.stderr)
+            self.assertNotIn('active', result.stdout + result.stderr)
+            self.assertNotIn('still forwards', result.stderr)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_saved_switch_keeps_disabled_rule_disabled(self):
+        self.forward_fixtures()
+        self.rule['enabled'] = False
+        self.rule_forwards('owner@example.net', self.NEW)
+        self.save_inboxes('hello@example.com:owner@example.net,new@example.org', FIXTURE.replace('hello,contact', 'hello'))
+        result = self.tty_forward('hello')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIs(self.sent()[0]['body']['enabled'], False)
+        self.assertIn('now points to new@example.org', result.stdout)
+        self.assertNotIn('now forwards', result.stdout + result.stderr)
+        self.assertNotIn('Test it:', result.stdout)
+
     def test_forward_save_keeps_other_entries_and_folds_the_address(self):
         self.forward_fixtures()
         self.save_inboxes('sales@example.org:a@example.net Hello@Example.com:owner@example.net')
@@ -1395,6 +1457,20 @@ esac''')
         self.assertEqual(self.writes(), [])
         self.assertEqual(self.config.read_bytes(), before)
         self.assertIn('cancelled — nothing was changed; hello@example.com still forwards to owner@example.net', result.stderr)
+
+    def test_forward_saved_inbox_uses_last_matching_verification(self):
+        self.forward_fixtures()
+        self.destinations(('NEW@Example.org', None))
+        saved = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertIn('new@example.org is unverified in Cloudflare', saved.stdout)
+        before = self.config.read_bytes()
+        result = self.tty_forward('hello')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('new@example.org (unverified)', result.stderr)
+        self.assertIn('verification link', result.stderr)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.config.read_bytes(), before)
 
     def test_forward_switch_to_unverified_inbox_keeps_the_rule(self):
         post = 'POST /accounts/'+'b'*32+'/email/routing/addresses'
