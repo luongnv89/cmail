@@ -143,11 +143,26 @@ fn view(ui: &mut egui::Ui, state: &State) -> bool {
             ui.heading(&listing.domain);
             ui.label(summary(listing));
             ui.separator();
-            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| table(ui, listing));
+            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                table(ui, listing);
+                scroll_with_keys(ui);
+            });
         }
     }
     ui.add_space(8.0);
     ui.button("Reload").clicked()
+}
+
+/// egui scrolls by wheel and drag only. A page keeps a little of the last one in view.
+fn scroll_with_keys(ui: &egui::Ui) {
+    let (page, all) = (ui.clip_rect().height() * 0.8, ui.min_rect().height());
+    let keys =
+        [(egui::Key::PageUp, page), (egui::Key::PageDown, -page), (egui::Key::Home, all), (egui::Key::End, -all)];
+    for (key, down) in keys {
+        if ui.input(|input| input.key_pressed(key)) {
+            ui.scroll_with_delta(egui::vec2(0.0, down));
+        }
+    }
 }
 
 fn table(ui: &mut egui::Ui, listing: &Listing) {
@@ -256,6 +271,28 @@ mod tests {
         }
         assert_eq!(window.query_all_by_label("enabled").count(), 3);
         assert_eq!(window.query_all_by_label("disabled").count(), 2);
+    }
+
+    #[test]
+    fn a_long_list_scrolls_from_the_keyboard() {
+        let mut listing = list::parse(list::tests::SAMPLE.as_bytes()).unwrap();
+        let row = |n| list::Row { address: format!("a{n}@example.com"), target: "drop".into(), enabled: true };
+        listing.rows = (0..60).map(row).collect();
+        let mut window = window(State::Loaded(listing));
+        window.set_size(egui::vec2(720.0, 420.0)).run();
+        let mut press = |key| {
+            window.key_press(key);
+            window.run();
+            let top = |label| window.get_by_label(label).rect().top();
+            (top("a0@example.com"), top("catch-all"), top("Reload"))
+        };
+        let (start, last, reload) = press(egui::Key::Home);
+        assert!(last > reload, "the list must not fit");
+        let (paged, ..) = press(egui::Key::PageDown);
+        assert!(paged < start - 100.0 && paged > start - reload, "Page Down moved {start} to {paged}");
+        assert_eq!(press(egui::Key::PageUp).0, start);
+        assert!(press(egui::Key::End).1 < reload, "End must show the last row");
+        assert_eq!(press(egui::Key::Home).0, start);
     }
 
     #[test]

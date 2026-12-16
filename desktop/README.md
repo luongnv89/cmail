@@ -74,7 +74,8 @@ What this means for the decision on egui (#76): a screen reader is given all the
 text in reading order, row by row, but not which address a status belongs to, and
 it cannot jump by heading or table cell. `egui::Grid`, used here, adds no table
 information, so a full app would have to add those roles itself. The addresses
-are not keyboard stops either; only Reload is a control.
+are not keyboard stops either; only Reload is a control. Page Up, Page Down, Home
+and End scroll the list.
 
 To finish the check, turn on VoiceOver (Command-F5) or Orca, open the window, move
 through it and press Reload, then replace the "Not verified" cells.
