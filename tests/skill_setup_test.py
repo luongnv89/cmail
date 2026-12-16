@@ -141,6 +141,20 @@ class ConfigTests(unittest.TestCase):
     ADDRESS_LIST_VERDICTS = (("a, b", True), ("a ,b", True), ("a,,b", False), ("a, ,b", False),
                              ("a,b,a", False), ("a,\tb", False), ("a\t,b", False), ("first.last,a.", False))
 
+    # SAVED_INBOXES entries follow `parse_saved` in src/config.rs.
+    SAVED_VERDICTS = (("hello@example.com:me@example.net", True),
+                      ("hello@example.com:me@example.net,work@example.org sales@example.org:me@example.net", True),
+                      ("hello@example.com", False), ("hello@example.com:", False), (":me@example.net", False),
+                      ("hello:me@example.net", False), ("hello@example.com:me@example.net,", False),
+                      ("hello@example.com:me@example.net, work@example.org", False),
+                      ("hello@example.com:me@example.net\twork@example.com:me@example.net", False),
+                      ("hello@example.com:me@example.net  work@example.com:me@example.net", False),
+                      (" hello@example.com:me@example.net", False), ("hello@example.com:me@example.net ", False),
+                      ("hello@example.com:me@example.net:work@example.org", False),
+                      ("hello@example.com:a..b@example.net", False),
+                      ("hello@example.com:me@example.net,ME@Example.net", False),
+                      ("hello@example.com:me@example.net Hello@Example.com:work@example.org", False))
+
     def field_cases(self):
         for local, ok in self.LOCAL_VERDICTS:
             yield "ADDRESSES", local, ok
@@ -148,6 +162,8 @@ class ConfigTests(unittest.TestCase):
             yield "DEST_EMAIL", local + "@gmail.com", ok
         for value, ok in self.ADDRESS_LIST_VERDICTS:
             yield "ADDRESSES", value, ok
+        for value, ok in self.SAVED_VERDICTS:
+            yield "SAVED_INBOXES", value, ok
 
     def test_local_parts_are_dot_atoms(self):
         for key, value, ok in self.field_cases():
@@ -162,7 +178,7 @@ class ConfigTests(unittest.TestCase):
     def test_local_parts_agree_with_cmail_config_check(self):
         # The binary lets the environment override the file, so drop every config key.
         env = {k: v for k, v in os.environ.items() if not k.startswith("CMAIL_") and k not in (
-            "DOMAIN", "DEST_EMAIL", "ADDRESSES", "NOTIFY_FROM", "CLOUDFLARE_API_TOKEN", "CF_SENDING_TOKEN",
+            "DOMAIN", "DEST_EMAIL", "ADDRESSES", "NOTIFY_FROM", "SAVED_INBOXES", "CLOUDFLARE_API_TOKEN", "CF_SENDING_TOKEN",
             "REGISTRAR", "GDDY_ENV", "GDDY_PAT", "CF_ZONE_ID", "CF_ACCOUNT_ID", "DRY_RUN", "ENV_FILE")}
         env.update(CMAIL_CF_API="http://127.0.0.1:9/client/v4", CMAIL_DOH_URL="http://127.0.0.1:9/dns-query")
         base = {line.split("=", 1)[0]: line for line in FIXTURE.splitlines()}
@@ -366,6 +382,17 @@ class HelperTests(unittest.TestCase):
             bad = self.run_script(SCRIPT, self.private(tmp, FIXTURE + "NOTIFY_FROM=alerts@example.com\n"))
             self.assertEqual(bad.returncode, 1)
             self.assertIn("NOTIFY_FROM:", bad.stderr)
+
+    def test_summary_shows_saved_inboxes_and_hides_token_like_values(self):
+        token = "testtoken" * 4
+        saved = "hello@example.com:me@example.net,work@example.org"
+        with tempfile.TemporaryDirectory() as tmp:
+            for value, line in ((saved, "SAVED_INBOXES=" + saved), ("hello:me", "SAVED_INBOXES=<invalid>"),
+                                ("hello@example.com:" + token + "@example.net", "SAVED_INBOXES=<invalid>")):
+                with self.subTest(value=value):
+                    result = self.run_script(SCRIPT, "--summary", self.private(tmp, FIXTURE + "SAVED_INBOXES=" + value + "\n"))
+                    self.assertIn(line + "\n", result.stdout)
+                    self.assertNotIn(token, result.stdout + result.stderr)
 
     def test_smart_quotes_and_non_ascii_rejected(self):
         for raw in ("\u2019abc\u2019", "caf\u00e9"):
@@ -661,13 +688,14 @@ class SkillContractTests(unittest.TestCase):
             path.write_text(FIXTURE)
             path.chmod(0o600)
             env = {k: v for k, v in os.environ.items() if not k.startswith("CMAIL_") and k not in (
-                "DOMAIN", "DEST_EMAIL", "ADDRESSES", "NOTIFY_FROM", "CLOUDFLARE_API_TOKEN", "CF_SENDING_TOKEN",
+                "DOMAIN", "DEST_EMAIL", "ADDRESSES", "NOTIFY_FROM", "SAVED_INBOXES", "CLOUDFLARE_API_TOKEN", "CF_SENDING_TOKEN",
                 "REGISTRAR", "GDDY_ENV", "GDDY_PAT", "CF_ZONE_ID", "CF_ACCOUNT_ID", "DRY_RUN", "ENV_FILE")}
             # Any provider or public DNS call would fail against a closed loopback port.
             env.update(ENV_FILE=str(path), CMAIL_CF_API="http://127.0.0.1:9/client/v4",
                        CMAIL_DOH_URL="http://127.0.0.1:9/dns-query")
             before = path.read_bytes()
             for args in (["setup"], ["forward", "hello", "--destination", "new@example.org"], ["send-as"],
+                         ["forward", "hello"], ["forward", "hello", "--save", "new@example.org"],
                          ["sending", "enable"], ["sending", "enable", "--dmarc", "none"]):
                 for stdin in ("", "y\n", "y\n\n"):
                     with self.subTest(args=args, stdin=stdin):
