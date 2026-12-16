@@ -99,23 +99,26 @@ open "$(brew --prefix cmail-trial)/cmail trial.app"    # macOS
 "$(brew --prefix cmail-trial)/bin/cmail-app"           # Linux
 
 # Remove
-brew uninstall cmail-trial
+HOMEBREW_NO_AUTOREMOVE=1 brew uninstall cmail-trial
 brew untap cmail-trial/local
 ```
 
-`brew uninstall` also removes every dependency nothing else needs, such as a Rust
-that came with the trial. Put `HOMEBREW_NO_AUTOREMOVE=1` in front to keep them.
+Without `HOMEBREW_NO_AUTOREMOVE=1`, `brew uninstall` also removes every formula on
+the machine that was installed as a dependency and is no longer needed. That includes
+a Rust that came with the trial.
 
-Both programs were installed this way on macOS 27.3 (Apple silicon) and in Ubuntu
-22.04 and 24.04 arm64 containers. On all three `brew test` passed, and the window
-opened and loaded the offline fixture. Not tried: x86_64.
+Both programs were installed this way on macOS 27.3 (Apple silicon, by hand on one
+Mac, not in CI) and in Ubuntu 22.04 and 24.04 arm64 containers. On all three
+`brew test` passed, and the window opened and loaded the offline fixture. Not tried:
+x86_64.
 
 ### Install time
 
 | Machine | Rust already installed | Homebrew installs Rust too |
 |---|---|---|
 | MacBook, M1 Max, macOS 27.3, busy with other work (load 25 to 63 on 10 cores) | 73 and 81 s; 62 and 72 s with the crates already downloaded | **Not measured**: Rust was in use there. Downloading (581 MB) and unpacking (2.2 GB) Rust and its dependencies alone took 24 s |
-| Ubuntu 24.04 container on the same Mac, new Homebrew | 154 s | 245 s in one command, graphics libraries included; 816 MB downloaded, 3.7 GB more on disk |
+| Ubuntu 24.04 container on the same Mac (10 CPUs, 8 GB), new Homebrew | 154 s, without the graphics libraries | 245 s in one command, graphics libraries included; 816 MB downloaded, 3.7 GB more on disk |
+| Ubuntu 22.04 container, same limits | 123 s, without the graphics libraries; 122 s with them in place and the crates downloaded | 219 s in two steps, without the graphics libraries (about 40 s more) |
 
 The connection was fast, about 34 MB/s. The window is about half of the build on
 macOS (28 to 35 s, the CLI 31 to 34 s) and two thirds on Linux (76 to 99 s, the CLI
@@ -154,6 +157,8 @@ starts; they were found by adding them one at a time to containers without any:
 - **The formula must depend on the Homebrew ones.** On Ubuntu 22.04 Homebrew installs
   its own glibc, and the window then searches Homebrew's directories only: with every
   Ubuntu package installed it still did not open. On 24.04 either column works.
+- The Wayland rows are a minimum: they come from headless Weston, which has no keyboard
+  or pointer. A Wayland desktop may need more, such as `libxkbcommon`.
 - Without them the CLI still works. The window prints an error and exits 1, except
   without `libxkbcommon-x11`, where it panics (exit 101).
 - All of this used software OpenGL. Homebrew's `mesa` with a real graphics card was
