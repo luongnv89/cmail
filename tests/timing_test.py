@@ -26,8 +26,9 @@ class Timing(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.directory = Path(self.tmp.name)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('CMAIL_') and k not in
-                    ('DOMAIN', 'DEST_EMAIL', 'ADDRESSES', 'CF_ZONE_ID', 'CF_ACCOUNT_ID', 'GDDY_PAT', 'REGISTRAR',
-                     'CLOUDFLARE_API_TOKEN', 'DRY_RUN', 'ENV_FILE', 'GDDY_ENV', 'NO_COLOR', 'FORCE_COLOR')}
+                    ('DOMAIN', 'DEST_EMAIL', 'ADDRESSES', 'NOTIFY_FROM', 'SAVED_INBOXES', 'CF_ZONE_ID', 'CF_ACCOUNT_ID',
+                     'GDDY_PAT', 'REGISTRAR', 'CLOUDFLARE_API_TOKEN', 'CF_SENDING_TOKEN', 'DRY_RUN',
+                     'ENV_FILE', 'GDDY_ENV', 'NO_COLOR', 'FORCE_COLOR')}
         self.config = self.directory / 'config'
         self.config.write_text('DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello,contact\n'
                                'CLOUDFLARE_API_TOKEN=synthetic-token\nGDDY_ENV=ote\n')

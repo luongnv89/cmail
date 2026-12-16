@@ -64,8 +64,9 @@ class Flow(unittest.TestCase):
             (bin_dir / opener).write_text('#!/bin/sh\nprintf "browser %s\\n" "$1" >> "$TEST_CALLS"\n')
             (bin_dir / opener).chmod(0o700)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('CMAIL_', 'GDDY_')) and k not in
-                    ('DOMAIN', 'DEST_EMAIL', 'ADDRESSES', 'CLOUDFLARE_API_TOKEN', 'REGISTRAR', 'CF_ZONE_ID',
-                     'CF_ACCOUNT_ID', 'DRY_RUN', 'ENV_FILE', 'NO_COLOR', 'FORCE_COLOR', 'BROWSER')}
+                    ('DOMAIN', 'DEST_EMAIL', 'ADDRESSES', 'NOTIFY_FROM', 'SAVED_INBOXES', 'CLOUDFLARE_API_TOKEN',
+                     'CF_SENDING_TOKEN', 'REGISTRAR', 'CF_ZONE_ID', 'CF_ACCOUNT_ID', 'DRY_RUN', 'ENV_FILE',
+                     'NO_COLOR', 'FORCE_COLOR', 'BROWSER')}
         self.env.update(PATH=str(bin_dir) + os.pathsep + self.env['PATH'], ENV_FILE=str(self.config),
                         TEST_CALLS=str(self.calls), CMAIL_TEST_SLEEP_LOG=str(self.calls))
         self.fixtures = {
