@@ -1439,6 +1439,56 @@ esac''')
                 self.assertEqual(shlex.split(hint), ['cmail', '--config', str(other), 'forward', 'hello@example.com',
                                                      '--destination', self.NEW])
 
+    def test_forward_names_an_explicit_config_in_every_message(self):
+        other = self.directory / "Sam's work config.env"
+        prefix = 'cmail --config '+"'"+str(other).replace("'", "'\\''")+"'"
+        alone = FIXTURE.replace('ADDRESSES=hello,contact', 'ADDRESSES=hello')
+        zones = '/zones?name=example.com'
+        rules = '/zones/'+'a'*32+'/email/routing/rules?per_page=50&page=1'
+        obrien = "o'brien@example.net"
+        to_new = ('--destination', self.NEW)
+        cases = {
+            'no domain': ('CLOUDFLARE_API_TOKEN=synthetic-token\n', {}, to_new, 3, 'are required; run cmail setup first\n'),
+            'wrong zone': (FIXTURE+'CF_ZONE_ID='+'a'*32+'\n', {'/zones/'+'a'*32: {'success':True,'result':{'name':'wrong.example'}}}, to_new, 1,
+                           'check CF_ZONE_ID in cmail config and the Cloudflare dashboard\n'),
+            'zone not found': (FIXTURE, {zones: {'success':True,'result':[]}}, to_new, 1,
+                               'zone for example.com not uniquely found; check Cloudflare token resources and cmail setup\n'),
+            'zone without id': (FIXTURE, {zones: {'success':True,'result':[{'name':'example.com'}]}}, to_new, 1,
+                                'zone for example.com not uniquely found; check Cloudflare token resources and cmail setup\n'),
+            'rate limit': (FIXTURE, {zones: {'success':False,'errors':[{'message':'slow down'}],'_status':429}}, to_new, 1,
+                           'Cloudflare rate limit reached — wait before rerunning cmail setup\n'),
+            'no rule': (FIXTURE, {rules: {'success':True,'result':[]}}, to_new, 1,
+                        'Create it first: add hello to ADDRESSES and run cmail setup\n'),
+            'others differ': (FIXTURE, {}, to_new, 0,
+                              'forward elsewhere: contact@example.com. cmail setup checks every address against DEST_EMAIL, so it will '
+                              'report them as conflicting until all addresses forward to one inbox (use cmail forward for each)\n'),
+            'others differ after a switch': (
+                FIXTURE+"SAVED_INBOXES='hello@example.com:owner@example.net,new@example.org'\n", {}, (), 0,
+                'DEST_EMAIL stays owner@example.net; cmail setup stops until every configured address forwards to one inbox\n'),
+            'inbox config cannot hold': (alone, {}, ('--destination', obrien), 0,
+                                         'so DEST_EMAIL stays owner@example.net. cmail setup needs every configured address to forward to '
+                                         'DEST_EMAIL, so it will stop until they forward to an inbox the configuration can hold\n'),
+        }
+        for name, (config, responses, args, code, message) in cases.items():
+            with self.subTest(case=name):
+                self.forward_fixtures()
+                if obrien in args:
+                    self.destinations((obrien, '2026-02-01T00:00:00Z'))
+                    self.rule_forwards('owner@example.net', obrien)
+                self.fixtures.update(responses)
+                self.save_responses()
+                for path in (self.config, other):
+                    path.write_text(config)
+                    path.chmod(0o600)
+                default = self.tty_forward('hello', *args)
+                self.assertEqual(default.returncode, code, default.stderr)
+                self.assertIn(message, default.stderr)
+                self.assertNotIn('--config', default.stderr)
+                explicit = self.tty_forward('hello', *args, '-c', str(other))
+                self.assertEqual(explicit.returncode, code, explicit.stderr)
+                self.assertIn(message.replace('cmail ', prefix+' '), explicit.stderr)
+                self.assertNotRegex(explicit.stderr, 'cmail (setup|forward)')
+
     def test_forward_disabled_saved_destination_is_not_active(self):
         self.forward_fixtures(verified=None)
         self.rule['enabled'] = False

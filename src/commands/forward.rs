@@ -220,13 +220,17 @@ fn choose(
 }
 
 pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> Result<()> {
+    let cmail = match config_arg {
+        Some(path) => format!("cmail --config {}", quoted(path)),
+        None => "cmail".to_string(),
+    };
     let overrides = Overrides { domain: args.domain.clone(), ..Overrides::default() };
     let mut config = Config::load(path, &overrides)?;
     let domain = config.get("DOMAIN").to_string();
     if domain.is_empty() || config.get("CLOUDFLARE_API_TOKEN").is_empty() {
-        return config_error(
-            "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN are required; run cmail setup first",
-        );
+        return config_error(format!(
+            "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN are required; run {cmail} setup first"
+        ));
     }
     if !term::stdin_is_tty() {
         return usage("forward requires terminal input to confirm the change; run it interactively");
@@ -243,14 +247,8 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
     }
     let address = format!("{local}@{domain}");
     let switched = args.destination.is_none();
-    let hints = Hints {
-        cmail: match config_arg {
-            Some(path) => format!("cmail --config {}", quoted(path)),
-            None => "cmail".to_string(),
-        },
-        address: &address,
-        domain: args.domain.as_ref().map(|_| domain.as_str()),
-    };
+    let hints =
+        Hints { cmail: cmail.clone(), address: &address, domain: args.domain.as_ref().map(|_| domain.as_str()) };
     // Looser than --save: an inbox the configuration cannot hold still works here.
     if args.destination.as_ref().is_some_and(|new| !config::email_shaped(new)) {
         return usage("--destination must be an email address such as you@example.net");
@@ -264,14 +262,15 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
         }
     }
 
-    let cf = Cf::new(&config)?;
+    let mut cf = Cf::new(&config)?;
+    cf.set_cmail(&cmail);
     let zone_id = cf.zone_id_for_domain(&config)?;
     let zone = cf.get(&format!("/zones/{zone_id}"))?;
     let account = match (&zone["result"]["name"].as_str(), nonempty_str(&zone["result"]["account"]["id"])) {
         (Some(name), Some(account)) if *name == domain => account.to_string(),
         _ => {
             return die(format!(
-                "zone {zone_id} is not {domain} or returned malformed data — nothing was changed; check CF_ZONE_ID in cmail config and the Cloudflare dashboard"
+                "zone {zone_id} is not {domain} or returned malformed data — nothing was changed; check CF_ZONE_ID in {cmail} config and the Cloudflare dashboard"
             ))
         }
     };
@@ -279,7 +278,7 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
     let (rule, old, enabled) = match editable(&rules, &address) {
         RuleState::Missing => {
             return die(format!(
-                "{address} has no forwarding rule on {domain} — nothing was changed. Create it first: add {local} to ADDRESSES and run cmail setup"
+                "{address} has no forwarding rule on {domain} — nothing was changed. Create it first: add {local} to ADDRESSES and run {cmail} setup"
             ))
         }
         RuleState::Unsupported => {
@@ -350,7 +349,7 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
         return die(format!("cancelled — nothing was changed; {still}"));
     }
     cf.update_rule_forward(&zone_id, &rule, &new)?;
-    sync_config(&mut config, &rules, &rule, &address, &new, switched, &hints.cmail);
+    sync_config(&mut config, &rules, &rule, &address, &new, switched, &cmail);
     if switched && !enabled {
         output::print(&format!(
             "The disabled rule for {address} now points to {new} (was {old}); it remains disabled."
@@ -433,16 +432,16 @@ fn sync_config(
         let list = pending.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
         if switched {
             ui::note(&format!(
-                "DEST_EMAIL stays {shown}; cmail setup stops until every configured address forwards to one inbox"
+                "DEST_EMAIL stays {shown}; {cmail} setup stops until every configured address forwards to one inbox"
             ));
             return;
         }
         ui::warn(&format!(
-            "DEST_EMAIL in the configuration stays {shown} because these configured addresses forward elsewhere: {list}. cmail setup checks every address against DEST_EMAIL, so it will report them as conflicting until all addresses forward to one inbox (use cmail forward for each)"
+            "DEST_EMAIL in the configuration stays {shown} because these configured addresses forward elsewhere: {list}. {cmail} setup checks every address against DEST_EMAIL, so it will report them as conflicting until all addresses forward to one inbox (use {cmail} forward for each)"
         ));
     } else if !config::field_valid("DEST_EMAIL", dest) {
         ui::warn(&format!(
-            "the configuration cannot hold {dest}, so DEST_EMAIL stays {shown}. cmail setup needs every configured address to forward to DEST_EMAIL, so it will stop until they forward to an inbox the configuration can hold"
+            "the configuration cannot hold {dest}, so DEST_EMAIL stays {shown}. {cmail} setup needs every configured address to forward to DEST_EMAIL, so it will stop until they forward to an inbox the configuration can hold"
         ));
     } else if !file_dest.eq_ignore_ascii_case(dest) {
         config.put("DOMAIN", &file_domain);
