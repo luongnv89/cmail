@@ -166,6 +166,13 @@ fn scroll_with_keys(ui: &egui::Ui) {
 }
 
 fn table(ui: &mut egui::Ui, listing: &Listing) {
+    // Grid cells do not wrap; destinations get the width the other columns leave, so Status stays in view.
+    let wrapped = |ui: &egui::Ui, text: &str, width: f32| {
+        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
+    };
+    let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
+    let addresses = listing.rows.iter().map(|row| width(&row.address)).fold(width("catch-all"), f32::max);
+    let target_width = (ui.available_width() - addresses - width("not configured") - 2.0 * 24.0).max(120.0);
     egui::Grid::new("addresses").num_columns(3).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
         for title in ["Address", "Forwards to", "Status"] {
             ui.strong(title);
@@ -173,7 +180,7 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
         ui.end_row();
         for row in listing.rows.iter().chain(&listing.catch_all) {
             ui.label(&row.address);
-            ui.label(&row.target);
+            ui.label(wrapped(ui, &row.target, target_width));
             ui.label(if row.enabled { "enabled" } else { "disabled" });
             ui.end_row();
         }
@@ -293,6 +300,22 @@ mod tests {
         assert_eq!(press(egui::Key::PageUp).0, start);
         assert!(press(egui::Key::End).1 < reload, "End must show the last row");
         assert_eq!(press(egui::Key::Home).0, start);
+    }
+
+    #[test]
+    fn long_destinations_wrap_so_the_status_stays_in_the_window() {
+        let mut listing = list::parse(list::tests::SAMPLE.as_bytes()).unwrap();
+        let long = "firstname.lastname@example.net (unregistered), other.lastname@example.net (unregistered)";
+        listing.rows[0].target = long.into();
+        let mut window = window(State::Loaded(listing));
+        window.set_size(egui::vec2(720.0, 420.0)).run();
+        for (text, count) in [("Status", 1), ("enabled", 3), ("disabled", 2)] {
+            let cells: Vec<_> = window.query_all_by_label(text).map(|cell| cell.rect()).collect();
+            assert_eq!(cells.len(), count);
+            assert!(cells.iter().all(|cell| cell.right() <= 712.0), "{text} is cut off: {cells:?}");
+        }
+        let height = |text| window.get_by_label(text).rect().height();
+        assert!(height(long) > 1.5 * height("owner@example.net (verified)"), "the destinations must wrap");
     }
 
     #[test]
