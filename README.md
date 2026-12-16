@@ -149,6 +149,8 @@ first if you also send as `@your-domain` from Gmail or another service.
 | `cmail` | With no command: the configured domain's addresses, same as `cmail list` (shows help until `DOMAIN` and the token are set) |
 | `cmail list [--domain DOMAIN]` | Every address on a domain, where it forwards, destination verification, and the catch-all |
 | `cmail forward ADDRESS --destination EMAIL` | Change where an existing address forwards; asks before writing. The new inbox must be verified first (cmail offers to send the verification email, then you rerun) |
+| `cmail forward ADDRESS --save EMAIL` | Save an inbox for an address, together with its current one; changes no rule |
+| `cmail forward ADDRESS` | Show the address's saved inboxes and which one is active, then switch to another; asks before writing |
 | `cmail doctor [--offline]` | Read-only configuration, registrar tool, and authentication checks |
 | `cmail send-as` | Optional guided Gmail "Send mail as" |
 | `cmail sending enable [--dmarc auto\|none\|reject] [--dry-run]` | Onboard the domain to free Cloudflare Email Sending with a separate sending-only token; shows the DNS records and DMARC outcome and asks before writing. Never edits DNS: with `--dmarc none` you add `_dmarc` by hand first |
@@ -170,6 +172,8 @@ prefer `--format json` (`{schema_version, command, data}`), which is stable.
 cmail list --format json | jq -r '.data.addresses[].address'
 cmail doctor --offline
 cmail forward hello --destination new@outlook.com
+cmail forward hello --save work@outlook.com   # remember this inbox and the current one
+cmail forward hello                           # switch between them
 ```
 
 **Exit codes:** `0` success, `1` provider or runtime failure, `2` invalid
@@ -193,6 +197,7 @@ atomically; secrets require `--stdin` so they never appear in shell history.
 | `DEST_EMAIL` | Any email address you own that receives forwarded mail; must be a Gmail/Google account only for `send-as` |
 | `ADDRESSES` | Comma-separated local parts, e.g. `hello,contact,me` (default `hello`). Dots only between characters: `first.last` works; `.a`, `a.` and `a..b` are refused |
 | `NOTIFY_FROM` | Optional local part `cmail notify` sends from, as `NOTIFY_FROM@DOMAIN` (default: the first `ADDRESSES` entry) |
+| `SAVED_INBOXES` | Optional, written by `cmail forward ADDRESS --save EMAIL`: the inboxes each address can switch between, as `address:inbox,inbox` entries separated by a space. cmail 0.6.0 and older refuse a config with this key |
 | `CLOUDFLARE_API_TOKEN` | Zone:Read (Zone:Edit only if cmail adds the domain), Zone Settings:Edit, Email Routing Rules:Edit, Account Email Routing Addresses:Edit. Account Resources: only the account that owns the domain; Zone Resources: that domain (or all zones from that account when cmail adds it). Never All accounts. See [step 3 of the setup guide](docs/setup.md#3-create-a-cloudflare-api-token) |
 | `CF_SENDING_TOKEN` | Optional secret used by `cmail sending enable` and `cmail notify`: a separate token with only Email Sending · Edit (Account Resources: the owning account; Zone Resources: the domain). Never the same as `CLOUDFLARE_API_TOKEN` |
 | `REGISTRAR` | `manual` (default, any registrar) or `godaddy` (opt-in `gddy` automation) |
@@ -237,7 +242,7 @@ saved Cloudflare state.
 | Zone stays pending | Compare the nameservers at your registrar with Cloudflare Overview. Propagation can take 24–48 hours; rerun once Cloudflare shows Active. |
 | Email Routing activation fails | Needs **Zone → Zone Settings → Edit**. Check conflicting MX/TXT records; do not delete an existing mail provider's records without planning a migration. |
 | Destination verification times out | Check Inbox/Spam of the right mailbox and click the link. Resend from Email Routing → Destination addresses; the pending entry is kept. |
-| Existing forwarding rule conflicts | Enable/correct it in Email Routing → Routing rules, or change its destination with `cmail forward`. Setup never overwrites it. |
+| Existing forwarding rule conflicts | Enable/correct it in Email Routing → Routing rules, or change its destination with `cmail forward`. If you switched the address to a saved inbox on purpose, switch it back with `cmail forward ADDRESS` before running setup. Setup never overwrites it. |
 | GoDaddy authentication/domain access | Use the right account and `GDDY_ENV`; run `gddy auth login --env prod` (or `ote`), or replace an expired PAT. |
 | Gmail send-as blocked | Enable 2-Step Verification and use an App Password (smtp.gmail.com, port 587, TLS). Receiving is unaffected. |
 

@@ -140,6 +140,8 @@ machine-read checks use `--format json` (piped text is tab-separated records).
     runtime without `--format json` prints `<local>@<domain> -> DEST_EMAIL [true]`).
     Inspect all entries for each requested alias: a duplicate with another target
     or disabled flag still fails. Unrelated aliases may exist.
+    An alias the user switched to another saved inbox also fails: they switch it
+    back with `cmail forward ADDRESS` in a terminal before the gate can pass.
 - Failure: missing, incomplete, conflicting, disabled, duplicate or wrong-target
   rule; untrusted runtime, missing completion evidence, or any failure before
   the checkpoint is not success. A Gmail mention or missing `send-as` alone is

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -16,7 +17,7 @@ from fixture_server import FixtureServer  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 # The binary under test; scripts/test.sh builds it and exports CMAIL_BIN.
 BIN = Path(os.environ.get('CMAIL_BIN', ROOT / 'target' / 'debug' / 'cmail'))
-KEYS = ('DOMAIN', 'DEST_EMAIL', 'ADDRESSES', 'NOTIFY_FROM', 'CLOUDFLARE_API_TOKEN', 'CF_SENDING_TOKEN', 'REGISTRAR', 'GDDY_ENV', 'GDDY_PAT',
+KEYS = ('DOMAIN', 'DEST_EMAIL', 'ADDRESSES', 'NOTIFY_FROM', 'SAVED_INBOXES', 'CLOUDFLARE_API_TOKEN', 'CF_SENDING_TOKEN', 'REGISTRAR', 'GDDY_ENV', 'GDDY_PAT',
         'CF_ZONE_ID', 'CF_ACCOUNT_ID', 'DRY_RUN', 'ENV_FILE', 'NO_COLOR', 'FORCE_COLOR', 'CLICOLOR_FORCE',
         'COLORTERM', 'COLUMNS', 'LC_ALL', 'LC_CTYPE', 'XDG_CONFIG_HOME')
 FIXTURE = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello,contact\nCLOUDFLARE_API_TOKEN=synthetic-token\nGDDY_ENV=ote\n"
@@ -139,6 +140,8 @@ esac''')
                  ('forward','hello','--destination','a@example.net','--addresses','hello'),
                  ('forward','hello','--destination','a@example.net','--wait-timeout','5'),
                  ('forward','hello','--destination','a@example.net','--registrar','manual'),
+                 ('forward','hello','--destination','a@example.net','--save','b@example.net'), ('forward','hello','--save'),
+                 ('forward','hello','--save','a@example.net','--format','json'),
                  ('sending','wat'), ('sending','enable','--dmarc','quarantine'), ('sending','enable','--dmarc'),
                  ('sending','enable','extra'), ('sending','enable','--wait-timeout','0'),
                  ('sending','enable','--destination','a@example.net'), ('--format','json','sending','enable'),
@@ -147,7 +150,8 @@ esac''')
                  ('notify','hi','--subject','a\nb')]
         for args in cases:
             with self.subTest(args=args):
-                result = self.invoke(*args)
+                # Bare forward is a usage error only when stdin is not a terminal.
+                result = self.invoke(*args, input='')
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, '')
                 self.assertIn('cmail:', result.stderr)
@@ -1153,7 +1157,7 @@ esac''')
 
     def test_forward_requires_terminal(self):
         self.forward_fixtures()
-        result = self.invoke('forward', 'hello', '--destination', self.NEW)
+        result = self.invoke('forward', 'hello', '--destination', self.NEW, input='')
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('requires terminal input', result.stderr)
         self.assertFalse(self.calls.exists())
@@ -1179,12 +1183,405 @@ esac''')
         self.assertIs(self.sent()[0]['body']['enabled'], False)
         self.assertIn('is disabled and stays disabled', result.stderr)
 
+    def test_forward_destination_output_matches_v0_6_0(self):
+        # Captured from the released v0.6.0 binary: --destination must not change when
+        # saved inboxes do. Run with CMAIL_BIN set to that binary to check the capture.
+        ONE = FIXTURE.replace('ADDRESSES=hello,contact', 'ADDRESSES=hello')
+        zone, account = 'a'*32, 'b'*32
+        rules = '/zones/'+zone+'/email/routing/rules'
+        checked = ['GET /zones?name=example.com', 'GET /zones/'+zone, 'GET '+rules+'?per_page=50&page=1',
+                   'GET /accounts/'+account+'/email/routing/addresses?per_page=50&page=1']
+        changed = checked + ['PUT '+rules+'/r1', 'GET '+rules+'/r1']
+        cases = {
+            'success': (ONE, {}, ('hello', '--destination', self.NEW), 'y\n', changed, 0,
+             ('hello@example.com now forwards to new@example.org (was owner@example.net)\n'
+             'Test it: from a DIFFERENT mailbox (not new@example.org), send to hello@example.com and check '
+             'delivery (including Spam).\n'),
+             ('hello@example.com: owner@example.net -> new@example.org\n'
+             ' ? Change where hello@example.com forwards? [y/N]  ● saved DEST_EMAIL=new@example.org: every '
+             'configured address now forwards there\n')),
+            'several': (FIXTURE, {}, ('Hello', '--destination', self.NEW), 'y\n', changed, 0,
+             ('Hello@example.com now forwards to new@example.org (was owner@example.net)\n'
+             'Test it: from a DIFFERENT mailbox (not new@example.org), send to Hello@example.com and check '
+             'delivery (including Spam).\n'),
+             ('Hello@example.com: owner@example.net -> new@example.org\n'
+             ' ? Change where Hello@example.com forwards? [y/N]  ▲ DEST_EMAIL in the configuration stays '
+             'owner@example.net because these configured addresses forward elsewhere: contact@example.com. cmail '
+             'setup checks every address against DEST_EMAIL, so it will report them as conflicting until all '
+             'addresses forward to one inbox (use cmail forward for each)\n')),
+            'pending': (FIXTURE, {'verified': None}, ('hello', '--destination', self.NEW, '--domain', 'example.com'), 'y\n', checked, 1,
+             '',
+             ('✗ error: new@example.org is registered but not verified yet — click the Cloudflare verification link '
+             'in new@example.org\'s inbox (check Spam; resend it from Cloudflare > example.com > Email > Email '
+             'Routing > Destination addresses), then rerun: cmail forward hello@example.com --destination '
+             'new@example.org --domain example.com. hello@example.com is unchanged and still forwards to '
+             'owner@example.net\n')),
+            'unregistered': (FIXTURE, {'registered': False}, ('hello', '--destination', self.NEW), 'y\n', checked + ['POST /accounts/'+account+'/email/routing/addresses'], 1,
+             '',
+             (' ▲ new@example.org is not a Cloudflare destination address yet; Cloudflare forwards only to verified '
+             'destinations\n'
+             ' ? Register new@example.org and send Cloudflare\'s verification email to it? [y/N]  ▲ new@example.org '
+             'registered — click the Cloudflare verification link in new@example.org\'s inbox (check Spam), then '
+             'rerun: cmail forward hello@example.com --destination new@example.org. hello@example.com is unchanged '
+             'and still forwards to owner@example.net\n')),
+            'declined': (FIXTURE, {}, ('hello', '--destination', self.NEW), 'n\n', checked, 1,
+             '',
+             ('hello@example.com: owner@example.net -> new@example.org\n'
+             ' ? Change where hello@example.com forwards? [y/N] ✗ error: cancelled — nothing was changed; '
+             'hello@example.com still forwards to owner@example.net\n')),
+            'noop': (FIXTURE, {}, ('hello', '--destination', 'OWNER@example.net'), 'y\n', checked[:3], 0,
+             ('hello@example.com already forwards to owner@example.net; nothing changed.\n'),
+             ''),
+        }
+        for name, (config, fixtures, args, answer, calls, code, out, err) in cases.items():
+            with self.subTest(case=name):
+                self.forward_fixtures(**fixtures)
+                self.config.write_text(config)
+                self.calls.unlink(missing_ok=True)
+                result = self.tty_forward(*args, answer=answer)
+                self.assertEqual(result.stdout, out)
+                self.assertEqual(result.stderr, err)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual([line.strip() for line in self.calls.read_text().splitlines()], calls)
+
+    THIRD = 'third@example.org'
+
+    def save_inboxes(self, value, config=FIXTURE):
+        self.config.write_text(config+"SAVED_INBOXES='"+value+"'\n")
+
+    def saved_value(self):
+        return [line for line in self.config.read_text().splitlines() if line.startswith('SAVED_INBOXES=')]
+
+    def rule_forwards(self, old, new):
+        """The rule lists as forwarding to `old`; a PUT to `new` is accepted and reads back."""
+        self.fixtures[self.rules_path+'?per_page=50&page=1']['result'][0]['actions'] = [{'type':'forward','value':[old]}]
+        updated = {'success':True,'result':dict(self.rule, actions=[{'type':'forward','value':[new]}])}
+        self.fixtures['PUT '+self.rules_path+'/r1'] = self.fixtures[self.rules_path+'/r1'] = updated
+        self.save_responses()
+
+    def destinations(self, *more):
+        self.fixtures['/accounts/'+self.account+'/email/routing/addresses?per_page=50&page=1']['result'].extend(
+            {'email':email,'verified':verified} for email, verified in more)
+        self.save_responses()
+
+    def test_forward_save_keeps_every_inbox_and_changes_no_rule(self):
+        self.forward_fixtures()
+        result = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'Saved inboxes for hello@example.com: owner@example.net (active), new@example.org\n'
+                                        'new@example.org is verified.\n'
+                                        'Switch with: cmail forward hello@example.com\n')
+        self.assertEqual(result.stderr, '')
+        result = self.tty_forward('hello', '--save', self.THIRD, answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('third@example.org is unregistered in Cloudflare.', result.stdout)
+        self.assertIn('until then mail keeps going to owner@example.net.', result.stdout)
+        self.assertEqual(self.config.read_text(),
+                         FIXTURE+"SAVED_INBOXES='hello@example.com:owner@example.net,new@example.org,third@example.org'\n")
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        result = self.tty_forward('hello', answer='\n')
+        self.assertIn('Saved inboxes for hello@example.com:\n'
+                      '  *  owner@example.net (verified), active\n'
+                      '  1) new@example.org (verified)\n'
+                      '  2) third@example.org (unregistered)\n', result.stderr)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_save_current_or_already_saved_inbox(self):
+        self.forward_fixtures()
+        result = self.tty_forward('hello', '--save', 'owner@example.net', answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'Saved inboxes for hello@example.com: owner@example.net (active)\n'
+                                        'Save another inbox to switch to: cmail forward hello@example.com --save EMAIL\n')
+        before = self.config.read_bytes()
+        result = self.tty_forward('hello', '--save', 'OWNER@example.net', answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'OWNER@example.net is already saved for hello@example.com; nothing changed.\n')
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_forward_repeat_save_adds_missing_current_inbox(self):
+        self.forward_fixtures()
+        self.save_inboxes('hello@example.com:NEW@example.org contact@example.com:third@example.org')
+        result = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.saved_value(), ["SAVED_INBOXES='hello@example.com:NEW@example.org,owner@example.net contact@example.com:third@example.org'"])
+        self.assertIn('owner@example.net (active)', result.stdout)
+        before = self.config.read_bytes()
+        again = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertIn('nothing changed', again.stdout)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_hints_reuse_explicit_config(self):
+        self.forward_fixtures(verified=None)
+        other = self.directory / "Sam's work config.env"
+        other.write_text(FIXTURE)
+        other.chmod(0o600)
+        before = self.config.read_bytes()
+        save = self.tty_forward('hello', '--save', self.NEW, '-c', str(other), '--domain', 'example.com', answer='')
+        self.assertEqual(save.returncode, 0, save.stderr)
+        hint = save.stdout.split('Switch with: ')[1].strip()
+        command = shlex.split(hint)
+        self.assertEqual(command, ['cmail', '--config', str(other), 'forward', 'hello@example.com', '--domain', 'example.com'])
+        pending = self.tty_run(*command[1:])
+        self.assertEqual(pending.returncode, 1, pending.stderr)
+        self.assertIn('then rerun: '+hint+'.', pending.stderr)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_disabled_saved_destination_is_not_active(self):
+        self.forward_fixtures(verified=None)
+        self.rule['enabled'] = False
+        self.save_responses()
+        save = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertEqual(save.returncode, 0, save.stderr)
+        self.assertIn('owner@example.net (configured, rule disabled)', save.stdout)
+        self.assertNotIn('mail keeps going', save.stdout)
+        pending = self.tty_forward('hello')
+        self.assertEqual(pending.returncode, 1, pending.stderr)
+        self.assertIn('verification link', pending.stderr)
+        self.assertIn('configured, rule disabled', pending.stderr)
+        for result in (save, pending):
+            self.assertIn('is disabled and stays disabled', result.stderr)
+            self.assertNotIn('active', result.stdout + result.stderr)
+            self.assertNotIn('still forwards', result.stderr)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_saved_switch_keeps_disabled_rule_disabled(self):
+        self.forward_fixtures()
+        self.rule['enabled'] = False
+        self.rule_forwards('owner@example.net', self.NEW)
+        self.save_inboxes('hello@example.com:owner@example.net,new@example.org', FIXTURE.replace('hello,contact', 'hello'))
+        result = self.tty_forward('hello')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIs(self.sent()[0]['body']['enabled'], False)
+        self.assertIn('now points to new@example.org', result.stdout)
+        self.assertNotIn('now forwards', result.stdout + result.stderr)
+        self.assertNotIn('Test it:', result.stdout)
+
+    def test_forward_save_keeps_other_entries_and_folds_the_address(self):
+        self.forward_fixtures()
+        self.save_inboxes('sales@example.org:a@example.net Hello@Example.com:owner@example.net')
+        result = self.tty_forward('HELLO', '--save', self.NEW, answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.saved_value(), ["SAVED_INBOXES='sales@example.org:a@example.net "
+                                              "hello@example.com:owner@example.net,new@example.org'"])
+
+    def test_forward_save_refusals_come_before_any_request(self):
+        self.forward_fixtures()
+        missing = {'ENV_FILE': str(self.directory / 'missing.env'), 'DOMAIN': 'example.com',
+                   'CLOUDFLARE_API_TOKEN': 'synthetic-token'}
+        before = self.config.read_bytes()
+        for inbox, env, code, message in (
+                ("o'brien@example.net", {}, 2, '--save must be an email address'),
+                ('not-an-email', {}, 2, '--save must be an email address'),
+                (self.NEW, {'SAVED_INBOXES': ''}, 3, 'unset SAVED_INBOXES in the environment'),
+                (self.NEW, {'SAVED_INBOXES': 'hello@example.com:a@example.net'}, 3, 'unset SAVED_INBOXES in the environment'),
+                (self.NEW, missing, 3, 'missing.env with cmail config init')):
+            with self.subTest(inbox=inbox, env=env):
+                result = self.tty_forward('hello', '--save', inbox, env=env)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(message, result.stderr)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse((self.directory / 'missing.env').exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_forward_save_skips_a_current_inbox_it_cannot_store(self):
+        self.forward_fixtures()
+        self.rule_forwards("o'brien@example.net", self.NEW)
+        result = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.saved_value(), ["SAVED_INBOXES='hello@example.com:new@example.org'"])
+        self.assertIn("o'brien@example.net cannot be saved. To return to it, run: "
+                      "cmail forward hello@example.com --destination 'o'\\''brien@example.net'\n", result.stderr)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_switches_to_the_other_saved_inbox(self):
+        self.forward_fixtures()
+        self.save_inboxes('hello@example.com:owner@example.net,new@example.org')
+        before = self.config.read_bytes()
+        result = self.tty_forward('hello')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.writes(), ['PUT '+self.rules_path+'/r1'])
+        self.assertEqual(self.sent()[0]['body']['actions'], [{'type':'forward','value':[self.NEW]}])
+        self.assertIn('hello@example.com now forwards to new@example.org (was owner@example.net)', result.stdout)
+        self.assertEqual(result.stderr, 'Saved inboxes for hello@example.com:\n'
+                                        '  *  owner@example.net (verified), active\n'
+                                        '     new@example.org (verified)\n'
+                                        'hello@example.com: owner@example.net -> new@example.org\n'
+                                        ' ? Change where hello@example.com forwards? [y/N] '
+                                        '    DEST_EMAIL stays owner@example.net; cmail setup stops until every configured '
+                                        'address forwards to one inbox\n')
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_forward_switch_picks_among_several_by_number(self):
+        self.forward_fixtures()
+        self.destinations((self.THIRD, '2026-02-01T00:00:00Z'))
+        self.rule_forwards('owner@example.net', self.THIRD)
+        self.save_inboxes('hello@example.com:owner@example.net,new@example.org,third@example.org')
+        for answer in ('\n', '0\n', '3\n', 'new@example.org\n', '2\nn\n'):
+            with self.subTest(answer=answer):
+                result = self.tty_forward('hello', answer=answer)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('nothing was changed; hello@example.com still forwards to owner@example.net', result.stderr)
+                self.assertEqual(self.writes(), [])
+        result = self.tty_forward('hello', '--quiet', answer='2\ny\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('  2) third@example.org (verified)\n', result.stderr)
+        self.assertEqual(self.sent()[0]['body']['actions'], [{'type':'forward','value':[self.THIRD]}])
+
+    def test_forward_switch_and_back_follows_the_active_inbox(self):
+        self.forward_fixtures()
+        saved = 'hello@example.com:owner@example.net,new@example.org'
+        self.save_inboxes(saved, FIXTURE.replace('ADDRESSES=hello,contact', 'ADDRESSES=hello'))
+        # The rule spells the inbox in another case: it is still the saved, active one.
+        for old, new in (('Owner@Example.net', self.NEW), (self.NEW, 'owner@example.net')):
+            with self.subTest(old=old):
+                self.rule_forwards(old, new)
+                result = self.tty_forward('hello')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('  *  '+old+' (verified), active\n     '+new+' (verified)\n', result.stderr)
+                self.assertNotIn('not saved', result.stderr)
+                self.assertEqual(self.sent()[-1]['body']['actions'], [{'type':'forward','value':[new]}])
+                # With one configured address, DEST_EMAIL follows the switch.
+                self.assertIn("DEST_EMAIL='"+new+"'\n", self.config.read_text())
+        self.assertEqual(len(self.writes()), 2)
+        self.assertEqual(self.saved_value(), ["SAVED_INBOXES='"+saved+"'"])
+
+    def test_forward_switch_declined_writes_nothing(self):
+        self.forward_fixtures()
+        self.save_inboxes('hello@example.com:owner@example.net,new@example.org')
+        before = self.config.read_bytes()
+        result = self.tty_forward('hello', answer='n\n')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertIn('cancelled — nothing was changed; hello@example.com still forwards to owner@example.net', result.stderr)
+
+    def test_forward_saved_inbox_uses_last_matching_verification(self):
+        self.forward_fixtures()
+        self.destinations(('NEW@Example.org', None))
+        saved = self.tty_forward('hello', '--save', self.NEW, answer='')
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertIn('new@example.org is unverified in Cloudflare', saved.stdout)
+        before = self.config.read_bytes()
+        result = self.tty_forward('hello')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('new@example.org (unverified)', result.stderr)
+        self.assertIn('verification link', result.stderr)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_forward_switch_to_unverified_inbox_keeps_the_rule(self):
+        post = 'POST /accounts/'+'b'*32+'/email/routing/addresses'
+        domain = ('--domain', 'example.com')
+        for name, fixtures, args, answer, writes, texts in (
+                ('pending', {'verified': None}, (), 'y\n', [],
+                 ('new@example.org (unverified)', 'is registered but not verified yet', 'check Spam',
+                  'then rerun: cmail forward hello@example.com. hello@example.com is unchanged and still forwards to owner@example.net')),
+                ('pending with --domain', {'verified': None}, domain, 'y\n', [],
+                 ('then rerun: cmail forward hello@example.com --domain example.com. hello@example.com is unchanged',)),
+                ('unregistered', {'registered': False}, (), 'y\n', [post],
+                 ('new@example.org (unregistered)', 'new@example.org registered', 'click the Cloudflare verification link',
+                  'then rerun: cmail forward hello@example.com. hello@example.com is unchanged and still forwards to owner@example.net')),
+                ('unregistered, declined', {'registered': False}, (), 'n\n', [],
+                 ('nothing was changed; hello@example.com still forwards to owner@example.net',))):
+            with self.subTest(case=name):
+                self.forward_fixtures(**fixtures)
+                self.save_inboxes('hello@example.com:owner@example.net,new@example.org')
+                self.calls.unlink(missing_ok=True)
+                before = self.config.read_bytes()
+                result = self.tty_forward('hello', *args, answer=answer)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(self.writes(), writes)
+                self.assertEqual(self.config.read_bytes(), before)
+                for text in texts:
+                    self.assertIn(text, result.stderr)
+
+    def test_forward_switch_needs_another_saved_inbox(self):
+        self.forward_fixtures()
+        hint = 'run: cmail forward hello@example.com --save EMAIL'
+        for saved, env, message in (
+                ('contact@example.com:new@example.org', {}, 'To save one, '+hint),
+                ('hello@example.com:OWNER@example.net', {}, 'To save one, '+hint),
+                ('hello@example.com:new@example.org', {'SAVED_INBOXES': ''},
+                 'To save one, unset SAVED_INBOXES in the environment (it overrides the configuration file), then '+hint)):
+            with self.subTest(saved=saved, env=env):
+                self.save_inboxes(saved)
+                result = self.tty_forward('hello', env=env)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('hello@example.com forwards to owner@example.net and has no other saved inbox. '+message,
+                              result.stderr)
+        self.assertEqual(self.writes(), [])
+
+    def test_forward_switch_says_how_to_return_to_an_unsaved_inbox(self):
+        saved = 'hello@example.com:new@example.org'
+        save = 'run: cmail forward hello@example.com --save owner@example.net\n'
+        unsaved = 'owner@example.net is not saved for hello@example.com. To switch back without typing it again, '
+        for old, env, note, absent in (
+                ('owner@example.net', {}, unsaved+save, 'unset'),
+                ('owner@example.net', {'SAVED_INBOXES': saved},
+                 unsaved+'unset SAVED_INBOXES in the environment (it overrides the configuration file), then '+save, '--destination'),
+                ("o'brien@example.net", {}, "o'brien@example.net cannot be saved. To return to it, run: cmail forward "
+                                            "hello@example.com --destination 'o'\\''brien@example.net'\n", '--save')):
+            with self.subTest(old=old, env=env):
+                self.forward_fixtures()
+                self.rule_forwards(old, self.NEW)
+                # The environment wins over the file, which holds no usable inbox in that case.
+                self.save_inboxes('hello@example.com:'+old if env else saved)
+                before = self.config.read_bytes()
+                result = self.tty_forward('hello', env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(', active, not saved\n', result.stderr)
+                self.assertTrue(result.stderr.endswith(note), result.stderr)
+                self.assertNotIn(absent, result.stderr)
+                self.assertEqual(self.config.read_bytes(), before)
+
+    def test_forward_save_and_switch_on_another_domain(self):
+        self.forward_fixtures()
+        # The configured domain is another one, so the fixture zone is reached by --domain.
+        self.config.write_text(FIXTURE.replace('DOMAIN=example.com', 'DOMAIN=example.org'))
+        result = self.tty_forward('hello', '--save', self.NEW, '--domain', 'example.com', answer='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Switch with: cmail forward hello@example.com --domain example.com\n', result.stdout)
+        self.assertEqual(self.saved_value(), ["SAVED_INBOXES='hello@example.com:owner@example.net,new@example.org'"])
+        before = self.config.read_bytes()
+        result = self.tty_forward('hello', '--domain', 'example.com')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.writes(), ['PUT '+self.rules_path+'/r1'])
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_forward_save_and_switch_require_terminal(self):
+        self.forward_fixtures()
+        self.save_inboxes('hello@example.com:owner@example.net,new@example.org')
+        before = self.config.read_bytes()
+        for args in (('hello',), ('hello', '--save', 'x@example.org')):
+            with self.subTest(args=args):
+                result = self.invoke('forward', *args, input='y\n')
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('requires terminal input', result.stderr)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse(self.calls.exists())
+
+    def test_saved_inboxes_are_edited_and_cleared_with_config_set(self):
+        self.save_inboxes('hello@example.com:owner@example.net,new@example.org')
+        for value, code, saved in (('hello@example.com:owner@example.net', 0, 'hello@example.com:owner@example.net'),
+                                   ('hello@example.com:', 3, 'hello@example.com:owner@example.net'), ('', 0, '')):
+            with self.subTest(value=value):
+                self.assertEqual(self.invoke('config', 'set', 'SAVED_INBOXES', value).returncode, code)
+                result = self.invoke('config', 'show', '--format=json')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['data']['settings']['SAVED_INBOXES'], saved)
+
     CONTEXTS=[(('',),'setup'),(('config',''),'set'),(('config','set',''),'DOMAIN'),
               (('config','set',''),'REGISTRAR'),(('setup','--'),'--registrar'),
               (('setup','--registrar',''),'godaddy'),(('setup','--registrar','godaddy','--'),'--dry-run'),
               (('--config','somepath','doctor','--'),'--offline'),
               (('status','--format',''),'json'),(('',),'list'),(('list','--'),'--domain'),
-              (('',),'forward'),(('forward','--'),'--destination'),(('forward','hello','--'),'--domain')]
+              (('',),'forward'),(('forward','--'),'--destination'),(('forward','--'),'--save'),(('forward','hello','--'),'--domain')]
 
     def completion(self, shell):
         result=self.invoke('completion',shell)

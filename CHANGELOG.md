@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `cmail forward` can switch an address back and forth between saved inboxes
+  (#56). `cmail forward ADDRESS --save EMAIL` saves an inbox together with
+  the current one, without changing the rule; `cmail forward ADDRESS` then
+  lists the saved inboxes, marks the active one and switches after you
+  confirm. `--destination` works as before. The inboxes are stored in the
+  new optional key `SAVED_INBOXES`. cmail 0.6.0 and older, and older copies
+  of the cmail-setup skill, refuse a config that contains this key.
 - The cmail-setup skill's `check_config.py` (and `set_config.py`, which
   reuses it) now refuses a trailing dot (`a.`) or consecutive dots (`a..b`)
   in `ADDRESSES`, `NOTIFY_FROM` and the local part of `DEST_EMAIL`, and a

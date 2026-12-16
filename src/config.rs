@@ -12,11 +12,12 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-pub const KEYS: [&str; 12] = [
+pub const KEYS: [&str; 13] = [
     "DOMAIN",
     "DEST_EMAIL",
     "ADDRESSES",
     "NOTIFY_FROM",
+    "SAVED_INBOXES",
     "CLOUDFLARE_API_TOKEN",
     "CF_SENDING_TOKEN",
     "REGISTRAR",
@@ -244,10 +245,46 @@ pub fn address_list(value: &str) -> Vec<String> {
     value.split(',').map(|item| item.trim_matches(' ').to_string()).filter(|item| !item.is_empty()).collect()
 }
 
+fn email_valid(value: &str) -> bool {
+    value.split_once('@').is_some_and(|(local, domain)| local_valid(local) && domain_valid(domain))
+}
+
+pub fn contains_email(list: &[String], email: &str) -> bool {
+    list.iter().any(|item| item.eq_ignore_ascii_case(email))
+}
+
+/// Split SAVED_INBOXES (`address:inbox,inbox` entries separated by one space) into each
+/// address and its inboxes; `None` when malformed. No email can hold a separator.
+pub fn parse_saved(value: &str) -> Option<Vec<(String, Vec<String>)>> {
+    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    if value.is_empty() {
+        return Some(entries);
+    }
+    for entry in value.split(' ') {
+        let (address, list) = entry.split_once(':')?;
+        if !email_valid(address) || entries.iter().any(|(a, _)| a.eq_ignore_ascii_case(address)) {
+            return None;
+        }
+        let mut inboxes: Vec<String> = Vec::new();
+        for inbox in list.split(',') {
+            if !email_valid(inbox) || contains_email(&inboxes, inbox) {
+                return None;
+            }
+            inboxes.push(inbox.to_string());
+        }
+        entries.push((address.to_string(), inboxes));
+    }
+    Some(entries)
+}
+
+pub fn format_saved(entries: &[(String, Vec<String>)]) -> String {
+    entries.iter().map(|(address, inboxes)| format!("{address}:{}", inboxes.join(","))).collect::<Vec<_>>().join(" ")
+}
+
 pub fn field_valid(key: &str, value: &str) -> bool {
     match key {
         "DOMAIN" => domain_valid(value),
-        "DEST_EMAIL" => value.split_once('@').is_some_and(|(local, domain)| local_valid(local) && domain_valid(domain)),
+        "DEST_EMAIL" => email_valid(value),
         "ADDRESSES" => {
             if value.starts_with(',') || value.ends_with(',') || value.contains(",,") {
                 return false;
@@ -263,6 +300,7 @@ pub fn field_valid(key: &str, value: &str) -> bool {
             !items.is_empty()
         }
         "NOTIFY_FROM" => local_valid(value),
+        "SAVED_INBOXES" => !value.is_empty() && parse_saved(value).is_some(),
         "REGISTRAR" => matches!(value, "manual" | "godaddy"),
         "GDDY_ENV" => matches!(value, "prod" | "ote"),
         "CF_ACCOUNT_ID" | "CF_ZONE_ID" => value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -355,6 +393,16 @@ impl Config {
 
     pub fn addresses(&self) -> Vec<String> {
         address_list(self.get("ADDRESSES"))
+    }
+
+    /// Inboxes saved for one full address, in saved order.
+    pub fn saved_inboxes(&self, address: &str) -> Vec<String> {
+        let entries = parse_saved(self.get("SAVED_INBOXES")).unwrap_or_default();
+        entries
+            .into_iter()
+            .find(|(a, _)| a.eq_ignore_ascii_case(address))
+            .map(|(_, inboxes)| inboxes)
+            .unwrap_or_default()
     }
 
     /// Empty fields are allowed while setup collects input.
@@ -487,11 +535,11 @@ pub fn ensure_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Display value of a public setting: long opaque aliases and anything that
+/// Display value of a public setting: long opaque names and anything that
 /// contains a secret are shown only as redacted.
 pub fn public_value(config: &Config, key: &str) -> String {
     let value = config.get(key);
-    let opaque = (key == "ADDRESSES" || key == "NOTIFY_FROM") && {
+    let opaque = matches!(key, "ADDRESSES" | "NOTIFY_FROM" | "SAVED_INBOXES") && {
         let mut run = 0;
         value.bytes().any(|b| {
             run = if b.is_ascii_alphanumeric() || b"_+-".contains(&b) { run + 1 } else { 0 };
@@ -573,6 +621,39 @@ mod tests {
     }
 
     #[test]
+    fn saved_inboxes_format() {
+        let value = "hello@example.com:me@example.net,work@example.org sales@example.org:me@example.net";
+        let entries = parse_saved(value).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                ("hello@example.com".into(), vec!["me@example.net".into(), "work@example.org".into()]),
+                ("sales@example.org".into(), vec!["me@example.net".into()]),
+            ]
+        );
+        assert_eq!(format_saved(&entries), value);
+        assert_eq!(parse_saved(""), Some(vec![]));
+        assert!(field_valid("SAVED_INBOXES", value) && !field_valid("SAVED_INBOXES", ""));
+        for bad in [
+            "hello@example.com",
+            "hello@example.com:",
+            ":me@example.net",
+            "hello:me@example.net",
+            "hello@example.com:me@example.net,",
+            "hello@example.com:me@example.net,,work@example.org",
+            "hello@example.com:me@example.net, work@example.org",
+            "hello@example.com:o'brien@example.net",
+            "hello@example.com:me@example.net  sales@example.com:me@example.net",
+            "hello@example.com:me@example.net ",
+            "hello@example.com:me@example.net,ME@Example.net",
+            "hello@example.com:me@example.net Hello@example.com:work@example.org",
+        ] {
+            assert!(!field_valid("SAVED_INBOXES", bad), "{bad}");
+        }
+        assert!(key_valid("SAVED_INBOXES") && !is_secret("SAVED_INBOXES"));
+    }
+
+    #[test]
     fn local_part_is_a_dot_atom() {
         assert!(!local_valid(".hello"), "leading dot");
         assert!(!local_valid("hello."), "trailing dot");
@@ -640,6 +721,10 @@ mod tests {
         assert_eq!(public_value(&config, "NOTIFY_FROM"), "<redacted>");
         config.put("NOTIFY_FROM", "alerts");
         assert_eq!(public_value(&config, "NOTIFY_FROM"), "alerts");
+        config.put("SAVED_INBOXES", "hello@example.com:me@example.net");
+        assert_eq!(public_value(&config, "SAVED_INBOXES"), "hello@example.com:me@example.net");
+        config.put("SAVED_INBOXES", &format!("hello@example.com:{}@example.net", "x9".repeat(20)));
+        assert_eq!(public_value(&config, "SAVED_INBOXES"), "<redacted>");
         config.put("CLOUDFLARE_API_TOKEN", "tok123");
         config.put("DOMAIN", "tok123.example.com");
         assert_eq!(public_value(&config, "DOMAIN"), "<redacted>");
