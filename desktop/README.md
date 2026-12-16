@@ -124,6 +124,28 @@ The connection was fast, about 34 MB/s. The window is about half of the build on
 macOS (28 to 35 s, the CLI 31 to 34 s) and two thirds on Linux (76 to 99 s, the CLI
 42 to 51 s). Homebrew provides Rust 1.100.1; the window needs 1.95.
 
+### What takes the space
+
+Not the app: the window is 7.7 MB and the CLI 3 MB. The 3.7 GB above is what Homebrew
+installs to build and run them. These are the installed sizes Homebrew publishes for
+its arm64 Linux packages (2026-12-17); they add up to the measured total:
+
+| Homebrew packages on Linux | Installed | After the build |
+|---|---|---|
+| `llvm` | 2.8 GB | **Stays**: `mesa` needs it to run, and `rust` to build |
+| `mesa` and the other graphics libraries | 0.45 GB | Stays |
+| `rust` and what only it needs | 0.5 GB | Can be removed |
+
+- **On Linux about 3.2 GB stays** for as long as the app is installed, because the
+  formula depends on Homebrew's `mesa`. A prebuilt app would save only the Rust part;
+  saving the rest means not depending on that `mesa`.
+- **On macOS** there are no graphics libraries to install. `rust` and `llvm` (2.2 GB
+  with their dependencies) are used only for the build and can be removed. A prebuilt
+  app would not need them at all.
+- The released `cmail` formula also builds with `rust`, so the CLI alone already
+  brings in `rust` and `llvm` on a machine without them.
+- This comes from building with Homebrew, not from egui: Slint is written in Rust too.
+
 ### Does macOS warn about or block it?
 
 No. It opened without a warning every time, from the terminal and with `open`.
@@ -170,7 +192,7 @@ Open; Luong decides. What there is to judge by:
 
 - **Look:** the window on macOS, with made-up addresses.
   ![The trial window: a dark table with the columns Address, Forwards to and Status, and a Reload button](trial-window.png)
-- **Install:** [time](#install-time), [macOS](#does-macos-warn-about-or-block-it) and
+- **Install:** [time](#install-time), [disk space](#what-takes-the-space), [macOS](#does-macos-warn-about-or-block-it) and
   [Linux libraries](#linux-libraries) above.
 - **Screen readers:** [all text is exposed, headings and table structure are not](#screen-reader-support-checked-2026-12-16),
   and nobody has listened to it yet.
