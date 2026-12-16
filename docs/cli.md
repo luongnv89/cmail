@@ -44,6 +44,8 @@ Configuration defaults to `~/.config/cmail/.env` (`$XDG_CONFIG_HOME/cmail/.env` 
 | `cmail` | With no command: same as `cmail list` for the configured domain; help until `DOMAIN` and the token are set |
 | `cmail list [--domain DOMAIN]` | Every address on a domain, where it forwards, and the catch-all rule |
 | `cmail forward ADDRESS --destination EMAIL` | Change where an existing address forwards, in a terminal |
+| `cmail forward ADDRESS --save EMAIL` | Save an inbox for an address, together with its current one; changes no rule |
+| `cmail forward ADDRESS` | Show an address's saved inboxes and switch to another, in a terminal |
 | `cmail doctor` | Read-only dependency/config/authentication checks |
 | `cmail doctor --offline` | Local checks without provider requests |
 | `cmail send-as` | Optional manual Gmail sending guide |
@@ -91,6 +93,40 @@ Cloudflare forwards only to verified destination addresses, so the new inbox mus
 
 cmail refuses, without changing anything, when the address has no rule (create it with `cmail setup`). It also refuses when the address has more than one rule, a custom matcher, a Worker-managed rule, or an action other than a single forward. Change those in Cloudflare > Email > Email Routing > Routing rules. A disabled rule stays disabled, with a warning. If the address already forwards to the new inbox, nothing is written. `forward` has no `--dry-run` or JSON output; `cmail list` shows the current destinations.
 
+### Switch between saved inboxes
+
+When an address should go sometimes to one inbox and sometimes to another, save both once and then switch without typing them:
+
+```bash
+cmail forward hello --save work@example.org   # saves work@example.org and the current inbox
+cmail forward hello                           # shows the saved inboxes and switches
+```
+
+`--save` changes no rule and asks nothing. Repeat it to save more inboxes. An unverified inbox can be saved. If cmail cannot store the current inbox because its name has characters such as `'`, it saves only the new one and prints the `--destination` command that returns to the current one.
+
+`cmail forward hello` lists the saved inboxes as `verified`, `unverified` or `unregistered`, and marks the active one, read from the Cloudflare rule:
+
+```text
+Saved inboxes for hello@example.com:
+  *  owner@example.net (verified), active
+     work@example.org (verified)
+hello@example.com: owner@example.net -> work@example.org
+ ? Change where hello@example.com forwards? [y/N]
+```
+
+With several other inboxes it asks for a number first. An empty or invalid answer, or `n`, changes nothing and exits 1. With no other saved inbox it exits 2 and prints the `--save` command. Run the same command again to switch back. Choosing an inbox that is not verified follows the steps above, and the address keeps forwarding to the current inbox.
+
+Switching affects `DEST_EMAIL` as described above. With one configured address, `DEST_EMAIL` follows each switch, and so does the default recipient of `cmail notify`. With several, `DEST_EMAIL` stays, and `cmail setup` stops on the switched address until you switch it back.
+
+The inboxes are kept in `SAVED_INBOXES`, as `address:inbox,inbox` entries separated by one space. To remove an inbox, set the value without it; this replaces the whole value, so include every entry you want to keep (`cmail config show` prints the current one). An empty value removes them all:
+
+```bash
+cmail config set SAVED_INBOXES 'hello@example.com:owner@example.net,work@example.org sales@example.com:owner@example.net'
+cmail config set SAVED_INBOXES ''
+```
+
+`--save` needs a configuration file and is refused (exit 3) while `SAVED_INBOXES` is set in the environment, even if empty. cmail 0.6.0 and older refuse a configuration file that contains this key, even with an empty value: delete the `SAVED_INBOXES` line before going back to one.
+
 ## Email Sending and notifications
 
 `cmail sending enable` onboards DOMAIN to Cloudflare Email Sending. Run it in a terminal after `cmail setup`: it needs `DOMAIN` and `CF_ZONE_ID`. It uses a separate sending-only token, `CF_SENDING_TOKEN`, with one permission (Email Sending · Edit; Account Resources: the account that owns the domain; Zone Resources: the domain). If the token is not set, cmail lists the steps and reads it with hidden input; `cmail config set CF_SENDING_TOKEN --stdin` works too. It must not be `CLOUDFLARE_API_TOKEN`, which keeps its four permissions and is never sent to Email Sending. cmail shows the DNS records Cloudflare adds and the DMARC outcome, then asks before writing.
@@ -133,9 +169,9 @@ cmail config set REGISTRAR godaddy               # make the opt-in persistent
 
 ## Configuration files
 
-Configuration contains documented literal `KEY=value` assignments. Single/double quotes and literal backslash escapes are supported; shell commands and expansions are rejected. Files must be user-owned regular files with mode 600. Read-only commands do not repair permissions or create missing files. Use `config init` to create one; fix an existing file's permissions locally when instructed. Local parts (`ADDRESSES` entries, `NOTIFY_FROM`, the part of `DEST_EMAIL` before `@`, and the addresses given to `forward` and `notify --from`/`--to`) start with a letter or digit, use letters, digits and `. _ + -`, are at most 64 characters, and have dots only between other characters: `first.last` works, while `.hello`, `hello.` and `first..last` are refused. A saved value with misplaced dots fails `config check`.
+Configuration contains documented literal `KEY=value` assignments. Single/double quotes and literal backslash escapes are supported; shell commands and expansions are rejected. Files must be user-owned regular files with mode 600. Read-only commands do not repair permissions or create missing files. Use `config init` to create one; fix an existing file's permissions locally when instructed. Local parts (`ADDRESSES` entries, `NOTIFY_FROM`, the part of `DEST_EMAIL` and of each `SAVED_INBOXES` email before `@`, and the addresses given to `forward` and `notify --from`/`--to`) start with a letter or digit, use letters, digits and `. _ + -`, are at most 64 characters, and have dots only between other characters: `first.last` works, while `.hello`, `hello.` and `first..last` are refused. A saved value with misplaced dots fails `config check`.
 
-Precedence: explicit command options → environment values → configuration file → defaults. An explicit empty environment value overrides a saved value. Operational environment names are `DOMAIN`, `DEST_EMAIL`, `ADDRESSES`, `NOTIFY_FROM`, `REGISTRAR`, `GDDY_ENV`, `GDDY_PAT`, `CLOUDFLARE_API_TOKEN`, `CF_SENDING_TOKEN`, `CF_ACCOUNT_ID`, `CF_ZONE_ID`, and `DRY_RUN`.
+Precedence: explicit command options → environment values → configuration file → defaults. An explicit empty environment value overrides a saved value. Operational environment names are `DOMAIN`, `DEST_EMAIL`, `ADDRESSES`, `NOTIFY_FROM`, `SAVED_INBOXES`, `REGISTRAR`, `GDDY_ENV`, `GDDY_PAT`, `CLOUDFLARE_API_TOKEN`, `CF_SENDING_TOKEN`, `CF_ACCOUNT_ID`, `CF_ZONE_ID`, and `DRY_RUN`.
 
 Select a config with `--config PATH`; otherwise `CMAIL_CONFIG`, legacy `ENV_FILE`, and `${XDG_CONFIG_HOME:-~/.config}/cmail/.env` are tried in order. Global environment settings are `CMAIL_FORMAT`, `CMAIL_TIMEOUT`, `CMAIL_VERBOSE`, and `CMAIL_QUIET` (boolean settings use 0 or 1). Explicit global flags override those settings.
 
