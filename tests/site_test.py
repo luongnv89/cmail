@@ -317,6 +317,20 @@ class SiteTests(unittest.TestCase):
         self.assertNotIn('color: var(--accent)', css)  # green is border-only, never low-contrast text
         self.assertIn('@media (max-width: 800px)', css)
 
+        def hex_luminance(value):
+            return luminance([int(value[i:i + 2], 16) for i in (0, 2, 4)])
+        soft = hex_luminance(re.search(r'--soft: #([0-9A-F]{6});', css).group(1))
+        code = re.search(r'^\.meta code, \.term-caption code \{ color: #([0-9A-F]{6}); \}$', css, re.M)
+        self.assertIsNotNone(code, 'code in small grey text needs its own colour')
+        self.assertGreaterEqual((soft + .05) / (hex_luminance(code.group(1)) + .05), 4.5)
+
+    def test_issue60_setting_names_do_not_wrap_above_phone_width(self):
+        docs = (ROOT / 'docs/docs.html').read_text()
+        config = docs.split('<section id="config"', 1)[1].split('</section>', 1)[0]
+        self.assertIn('<table class="key-table">', config)
+        css = (ROOT / 'docs/assets/styles.css').read_text()
+        self.assertRegex(css, r'(?m)^\.cmd-table td:first-child, \.key-table td:first-child \{ white-space: nowrap; \}$')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
