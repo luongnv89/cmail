@@ -48,7 +48,10 @@ same check on Linux only; the packages it needs are in
 | macOS 27.3, Apple silicon (launched by hand on one Mac, not in CI) | Opens, loads and exits; 1440×840 pixel window |
 | Debian 13 arm64 container, Xvfb, Mesa software OpenGL | Opens, loads and exits; 720×420 pixel window |
 
-Not tried: a Linux desktop session with a real screen, Wayland, an Intel Mac.
+| Ubuntu 22.04 and 24.04 arm64 containers, headless Wayland (Weston) | Opens, loads and exits |
+
+Not tried: a Linux desktop session with a real screen, a Wayland desktop, an
+Intel Mac, a graphics card on Linux.
 
 ## Screen reader support (checked 2026-12-16)
 
@@ -79,3 +82,91 @@ and End scroll the list.
 
 To finish the check, turn on VoiceOver (Command-F5) or Orca, open the window, move
 through it and press Reload, then replace the "Not verified" cells.
+
+## Homebrew trial (checked 2026-12-16)
+
+[`packaging/homebrew/cmail-trial.rb`](../packaging/homebrew/cmail-trial.rb) builds
+and installs the CLI and this window together. It is never published, and it is
+keg-only, so an installed `cmail` stays as it is. From the repository root:
+
+```bash
+# Install
+brew tap-new --no-git cmail-trial/local
+cp packaging/homebrew/cmail-trial.rb "$(brew --repository cmail-trial/local)/Formula/"
+brew install cmail-trial/local/cmail-trial
+
+# Open: uses your own config and makes read-only Cloudflare requests
+open "$(brew --prefix cmail-trial)/cmail trial.app"    # macOS
+"$(brew --prefix cmail-trial)/bin/cmail-app"           # Linux
+
+# Remove
+brew uninstall cmail-trial
+brew untap cmail-trial/local
+```
+
+`brew uninstall` also removes every dependency nothing else needs, such as a Rust
+that came with the trial. Put `HOMEBREW_NO_AUTOREMOVE=1` in front to keep them.
+
+Both programs were installed this way on macOS 27.3 (Apple silicon) and in Ubuntu
+22.04 and 24.04 arm64 containers. On each, `brew test` passed on the first and last,
+and the window opened and loaded the offline fixture. Not tried: x86_64.
+
+### Install time
+
+| Machine | Rust already installed | Homebrew installs Rust too |
+|---|---|---|
+| MacBook, M1 Max, macOS 27.3, busy with other work (load 25 to 63 on 10 cores) | 73 and 81 s; 62 and 72 s with the crates already downloaded | **Not measured**: Rust was in use there. Downloading (581 MB) and unpacking (2.2 GB) Rust and its dependencies alone took 24 s |
+| Ubuntu 24.04 container on the same Mac, new Homebrew | 154 s | 245 s in one command, graphics libraries included; 816 MB downloaded, 3.7 GB more on disk |
+
+The connection was fast, about 34 MB/s. The window is about half of the build on
+macOS (28 to 35 s, the CLI 31 to 34 s) and two thirds on Linux (76 to 99 s, the CLI
+42 to 51 s). Homebrew provides Rust 1.100.1; the window needs 1.95.
+
+### Does macOS warn about or block it?
+
+No. It opened without a warning every time, from the terminal and with `open`.
+
+| Check | Result |
+|---|---|
+| Quarantine attribute (`xattr -lr`) | None. macOS marks downloads with it, not programs built on the Mac |
+| Signature (`codesign`) | Ad hoc, no developer named; valid, because the formula signs the bundle. Unsigned, the bundle fails `codesign --verify` but opened all the same |
+| Gatekeeper (`spctl --assess`) | Rejected: the app is not notarized. This did not stop it from opening |
+| Started from the terminal, and with `open` | Opens; with `open`, the window list was also checked and had no system dialog |
+| Double-clicked in Finder by a person | **Not verified**. `open -R` instead of `open` above shows it in Finder |
+
+`open` and Finder start a bare program in a terminal, so the formula also makes a
+small app bundle. A prebuilt app downloaded with a browser would carry the quarantine
+attribute; that was not tried.
+
+### Linux libraries
+
+The build needs a C compiler and no extra libraries. The window loads these when it
+starts; they were found by adding them one at a time to containers without any:
+
+| Library | Ubuntu 24.04 package | Homebrew formula |
+|---|---|---|
+| `libX11`, `libX11-xcb` | `libx11-6`, `libx11-xcb1` | `libx11` |
+| `libXcursor` | `libxcursor1` | `libxcursor` |
+| `libXi` | `libxi6` | `libxi` |
+| `libxkbcommon`, `libxkbcommon-x11` | `libxkbcommon-x11-0` | `libxkbcommon` |
+| `libGL` on X11, `libEGL` on Wayland | `libgl1`, `libegl1` | `mesa` |
+| `libwayland-client`, `libwayland-egl`, on Wayland only | `libwayland-client0`, `libwayland-egl1` | `wayland` |
+
+- **The formula must depend on the Homebrew ones.** On Ubuntu 22.04 Homebrew installs
+  its own glibc, and the window then searches Homebrew's directories only: with every
+  Ubuntu package installed it still did not open. On 24.04 either column works.
+- Without them the CLI still works. The window prints an error and exits 1, except
+  without `libxkbcommon-x11`, where it panics (exit 101).
+- All of this used software OpenGL. Homebrew's `mesa` with a real graphics card was
+  not tried.
+
+### To decide: egui or Slint (#76)
+
+Open; Luong decides. What there is to judge by:
+
+- **Look:** the window on macOS, with made-up addresses.
+  ![The trial window: a dark table with the columns Address, Forwards to and Status, and a Reload button](trial-window.png)
+- **Install:** [time](#install-time), [macOS](#does-macos-warn-about-or-block-it) and
+  [Linux libraries](#linux-libraries) above.
+- **Screen readers:** [all text is exposed, headings and table structure are not](#screen-reader-support-checked-2026-12-16),
+  and nobody has listened to it yet.
