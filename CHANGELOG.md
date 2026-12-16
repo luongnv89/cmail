@@ -18,6 +18,9 @@
 - The command `cmail forward --destination` tells you to rerun now quotes the
   inbox, so it can be pasted into a shell for every inbox the option accepts,
   such as `o'brien@example.net` (#66).
+- With `--config FILE`, the commands `cmail forward --destination` prints (to
+  rerun it, or to set `DEST_EMAIL` after a failed save) now name that file, so
+  they no longer act on the default configuration when pasted (#68).
 - When `cmail forward` moves the last configured address to an inbox the
   configuration cannot hold, cmail now says so and what it means for
   `cmail setup`, instead of suggesting a `cmail config set` command that

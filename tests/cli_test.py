@@ -1314,6 +1314,10 @@ esac''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('could not save DEST_EMAIL=new@example.org; set it with '
                       'cmail config set DEST_EMAIL new@example.org\n', result.stderr)
+        result = self.tty_forward('hello', '--destination', self.NEW, '-c', str(config))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hint = result.stderr.split('could not save DEST_EMAIL=new@example.org; set it with ')[1].splitlines()[0]
+        self.assertEqual(shlex.split(hint), ['cmail', '--config', str(config), 'config', 'set', 'DEST_EMAIL', self.NEW])
         self.assertEqual(config.read_bytes(), before)
 
     def test_forward_and_list_agree_on_an_inbox_listed_twice(self):
@@ -1421,6 +1425,19 @@ esac''')
         self.assertIn('then rerun: '+hint+'.', pending.stderr)
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual(self.writes(), [])
+
+    def test_forward_destination_rerun_hint_reuses_explicit_config(self):
+        other = self.directory / "Sam's work config.env"
+        other.write_text(FIXTURE)
+        other.chmod(0o600)
+        for registered in (False, True):
+            with self.subTest(registered=registered):
+                self.forward_fixtures(verified=None, registered=registered)
+                result = self.tty_forward('hello', '--destination', self.NEW, '-c', str(other))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                hint = result.stderr.split('then rerun: ')[1].split('. hello@example.com is unchanged')[0]
+                self.assertEqual(shlex.split(hint), ['cmail', '--config', str(other), 'forward', 'hello@example.com',
+                                                     '--destination', self.NEW])
 
     def test_forward_disabled_saved_destination_is_not_active(self):
         self.forward_fixtures(verified=None)
