@@ -47,7 +47,6 @@ same check on Linux only; the packages it needs are in
 |---|---|
 | macOS 27.3, Apple silicon (launched by hand on one Mac, not in CI) | Opens, loads and exits; 1440×840 pixel window |
 | Debian 13 arm64 container, Xvfb, Mesa software OpenGL | Opens, loads and exits; 720×420 pixel window |
-
 | Ubuntu 22.04 and 24.04 arm64 containers, headless Wayland (Weston) | Opens, loads and exits |
 
 Not tried: a Linux desktop session with a real screen, a Wayland desktop, an
@@ -108,8 +107,8 @@ brew untap cmail-trial/local
 that came with the trial. Put `HOMEBREW_NO_AUTOREMOVE=1` in front to keep them.
 
 Both programs were installed this way on macOS 27.3 (Apple silicon) and in Ubuntu
-22.04 and 24.04 arm64 containers. On each, `brew test` passed on the first and last,
-and the window opened and loaded the offline fixture. Not tried: x86_64.
+22.04 and 24.04 arm64 containers. On all three `brew test` passed, and the window
+opened and loaded the offline fixture. Not tried: x86_64.
 
 ### Install time
 
