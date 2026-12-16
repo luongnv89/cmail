@@ -1244,6 +1244,51 @@ esac''')
                 self.assertEqual(result.returncode, code)
                 self.assertEqual([line.strip() for line in self.calls.read_text().splitlines()], calls)
 
+    def test_forward_refuses_a_destination_that_is_not_an_email(self):
+        self.forward_fixtures()
+        before = self.config.read_bytes()
+        for inbox in ('new', 'new@example', '@example.org', 'new@@example.org', 'new @example.org', '<new@example.org>'):
+            with self.subTest(inbox=inbox):
+                result = self.tty_forward('hello', '--destination', inbox)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('--destination must be an email address such as you@example.net', result.stderr)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse(self.calls.exists())
+
+    def test_forward_accepts_a_destination_the_configuration_cannot_hold(self):
+        for inbox in ("o'brien@example.net", 'jürgen@exämple.de'):
+            with self.subTest(inbox=inbox):
+                self.forward_fixtures()
+                self.destinations((inbox, '2026-02-01T00:00:00Z'))
+                self.rule_forwards('owner@example.net', inbox)
+                result = self.tty_forward('hello', '--destination', inbox)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('hello@example.com now forwards to '+inbox+' (was owner@example.net)', result.stdout)
+                self.assertEqual(self.sent()[-1]['body']['actions'], [{'type':'forward','value':[inbox]}])
+
+    def test_forward_and_list_agree_on_an_inbox_listed_twice(self):
+        # Cloudflare lists new@example.org twice with different states: the last one counts.
+        for first, last, state, code in ((None, '2026-02-01T00:00:00Z', 'verified', 0),
+                                         ('2026-02-01T00:00:00Z', None, 'unverified', 1)):
+            with self.subTest(state=state):
+                self.forward_fixtures(verified=first)
+                self.destinations(('NEW@Example.org', last))
+                # contact@ already forwards to the inbox, so cmail list shows its state.
+                self.fixtures[self.rules_path+'?per_page=50&page=1']['result'][1]['actions'][0]['value'] = [self.NEW]
+                self.fixtures[self.rules_path+'/catch_all'] = {'success':True,'result':None}
+                self.rule_forwards('owner@example.net', 'NEW@Example.org')
+                self.save_inboxes('hello@example.com:owner@example.net,new@example.org')
+                listed = self.invoke('list', '--format=json')
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                contact = json.loads(listed.stdout)['data']['addresses'][0]
+                self.assertEqual(contact['actions'][0]['destinations'], [{'email':self.NEW,'state':state}])
+                saved = self.tty_forward('hello', answer='n\n')
+                self.assertIn('new@example.org ('+state+')', saved.stderr)
+                result = self.tty_forward('hello', '--destination', self.NEW)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual('is registered but not verified yet' in result.stderr, state == 'unverified')
+
     THIRD = 'third@example.org'
 
     def save_inboxes(self, value, config=FIXTURE):

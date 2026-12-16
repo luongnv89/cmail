@@ -577,15 +577,6 @@ impl Cf {
         if !(catch_all.is_null() || catch_all.is_object()) {
             return die("Cloudflare returned an invalid catch-all rule");
         }
-        // Destination state decides whether forwarding actually delivers.
-        let state = |email: &str| -> &'static str {
-            let email = email.to_ascii_lowercase();
-            destinations
-                .iter()
-                .rev()
-                .find(|d| d["email"].as_str().map(str::to_ascii_lowercase).as_deref() == Some(&email))
-                .map_or("unregistered", |d| if d["verified"].is_null() { "unverified" } else { "verified" })
-        };
         let actions = |rule: &Value| -> Value {
             let list = rule.get("actions").and_then(Value::as_array).cloned().unwrap_or_default();
             Value::Array(
@@ -599,7 +590,10 @@ impl Cf {
                                 .as_array()
                                 .map(|v| {
                                     v.iter()
-                                        .map(|e| json!({"email": e, "state": state(e.as_str().unwrap_or(""))}))
+                                        .map(|e| {
+                                            let state = destination_state(&destinations, e.as_str().unwrap_or(""));
+                                            json!({"email": e, "state": state})
+                                        })
                                         .collect()
                                 })
                                 .unwrap_or_default();
@@ -641,6 +635,21 @@ impl Cf {
         Ok(
             json!({"domain": z["name"], "zone_id": zone_id, "zone_status": z["status"], "addresses": addresses, "catch_all": catch_all}),
         )
+    }
+}
+
+/// The account's destination entry for `email`, if it is registered. The last entry wins
+/// when Cloudflare lists an address twice, so list, forward and notify always agree.
+pub fn destination<'a>(destinations: &'a [Value], email: &str) -> Option<&'a Value> {
+    destinations.iter().rev().find(|d| d["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(email)))
+}
+
+/// Destination state decides whether forwarding actually delivers.
+pub fn destination_state(destinations: &[Value], email: &str) -> &'static str {
+    match destination(destinations, email) {
+        None => "unregistered",
+        Some(d) if d["verified"].is_null() => "unverified",
+        Some(_) => "verified",
     }
 }
 

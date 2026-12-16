@@ -91,6 +91,8 @@ Cloudflare forwards only to verified destination addresses, so the new inbox mus
 
 `DEST_EMAIL` in the configuration is updated only when the change is on the configured domain and every address in `ADDRESSES` then forwards to the new inbox. Otherwise cmail keeps `DEST_EMAIL` and names the addresses that still forward elsewhere. `cmail setup` checks every address against one `DEST_EMAIL`, so it reports those addresses as conflicting until they all forward to one inbox. Move each of them with `cmail forward`.
 
+An EMAIL that is not an email address is refused (exit 2) before cmail contacts Cloudflare.
+
 cmail refuses, without changing anything, when the address has no rule (create it with `cmail setup`). It also refuses when the address has more than one rule, a custom matcher, a Worker-managed rule, or an action other than a single forward. Change those in Cloudflare > Email > Email Routing > Routing rules. A disabled rule stays disabled, with a warning. If the address already forwards to the new inbox, nothing is written. `forward` has no `--dry-run` or JSON output; `cmail list` shows the current destinations.
 
 ### Switch between saved inboxes

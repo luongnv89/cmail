@@ -9,6 +9,12 @@
   confirm. `--destination` works as before. The inboxes are stored in the
   new optional key `SAVED_INBOXES`. cmail 0.6.0 and older, and older copies
   of the cmail-setup skill, refuse a config that contains this key.
+- `cmail forward ADDRESS --destination EMAIL` refuses a value that is not an
+  email address (exit 2) before it contacts Cloudflare (#59). Inboxes cmail
+  cannot save, such as `o'brien@example.net`, still work.
+- `cmail forward --destination` now reads an inbox's verified state the way
+  `cmail list` does: if Cloudflare lists the inbox twice, the last entry
+  counts (#61).
 - The cmail-setup skill's `check_config.py` (and `set_config.py`, which
   reuses it) now refuses a trailing dot (`a.`) or consecutive dots (`a..b`)
   in `ADDRESSES`, `NOTIFY_FROM` and the local part of `DEST_EMAIL`, and a
