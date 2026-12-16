@@ -39,6 +39,8 @@ li { margin: .35rem 0; }
 .kicker { font-size: .85rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; margin: 0; }
 .lead { font-size: 1.2rem; max-width: 52ch; }
 code { font-family: var(--mono); font-size: .9em; overflow-wrap: anywhere; background: var(--soft); padding: .05em .3em; border-radius: 3px; }
+/* --muted is only 4.43:1 on the code background, below WCAG AA. */
+.meta code, .term-caption code { color: #44403C; }
 pre { font-family: var(--mono); border: 1px solid var(--line); background: var(--soft); padding: 1rem; overflow-x: auto; font-size: .9rem; line-height: 1.5; margin: 0 0 1rem; }
 pre code { background: none; padding: 0; overflow-wrap: normal; }
 kbd { font-family: var(--mono); font-size: .85em; border: 1px solid var(--muted); border-bottom-width: 2px; border-radius: 4px; padding: 0 .35em; }
@@ -198,7 +200,7 @@ body:has(#step-send:checked) .stepper a[href="#send"] .num { background: var(--i
 .toc a:hover { box-shadow: inset 3px 0 0 var(--ink); }
 .docs-layout section { border-top: 1px solid var(--line); padding: 2rem 0; scroll-margin-top: 1rem; }
 .docs-layout section:first-child { border-top: 0; padding-top: 0; }
-.cmd-table td:first-child { white-space: nowrap; }
+.cmd-table td:first-child, .key-table td:first-child { white-space: nowrap; }
 
 /* Changelog */
 .release { border-top: 1px solid var(--line); padding: 2rem 0; display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 2rem; }
@@ -228,6 +230,7 @@ body:has(#step-send:checked) .stepper a[href="#send"] .num { background: var(--i
   .steps-row { grid-template-columns: minmax(0, 1fr); }
   .term pre { font-size: .74rem; }
   th, td { padding: .45rem; }
+  .key-table td:first-child { white-space: normal; } /* one-line names would squeeze the meaning column */
   .complete-card { padding: 1.3rem; }
 }
 @media print {

@@ -19,6 +19,9 @@
   does. Before, it went on and stopped with an unrelated `awk` error; nothing
   was installed either way. The message for a missing `SHA256SUMS` now names
   its URL (#58).
+- On the CLI docs page, setting names in the Configuration table stay on
+  one line from tablet width up, and inline code in small grey text is
+  darker, so it meets the WCAG AA contrast minimum (#60).
 
 ## v0.6.0 — 2026-12-14
 

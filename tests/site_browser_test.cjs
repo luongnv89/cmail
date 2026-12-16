@@ -168,7 +168,19 @@ test('no-JS guide never shows the congratulations card', async () => {
     assert.equal(await page.locator('#setup-complete').isVisible(), false);
   } finally { await ctx.close(); }
 });
-for (const width of [375, 768, 1280]) {
+test('docs page keeps setting names on one line from tablet width up', async () => {
+  for (const width of [768, 801, 1280]) {
+    const ctx = await context({ viewport: { width, height: 900 } });
+    try {
+      const { page } = await pageFor(ctx, 'docs.html');
+      for (const name of ['DEST_EMAIL', 'ADDRESSES', 'REGISTRAR', 'CLOUDFLARE_API_TOKEN']) {
+        const code = page.getByRole('cell', { name, exact: true }).locator('code');
+        assert.equal(await code.evaluate(element => element.getClientRects().length), 1, `${name} at ${width}px`);
+      }
+    } finally { await ctx.close(); }
+  }
+});
+for (const width of [320, 375, 768, 1280]) {
   test(`offline static site at ${width}px has no overflow or broken assets`, async () => {
     const ctx = await context({ viewport: { width, height: 900 } });
     try {
