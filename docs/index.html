@@ -13,7 +13,7 @@
 <main id="main">
   <section class="hero" aria-labelledby="hero-title">
     <div>
-      <p class="kicker">Custom-domain email · v0.6.0</p>
+      <p class="kicker">Custom-domain email · v0.7.0</p>
       <h1 id="hero-title">Your domain.<br>Your everyday inbox.</h1>
       <p class="lead">Get <strong>hello@your-domain</strong> delivered to the inbox you already use: Gmail, Outlook, iCloud, Proton or any other. A few simple steps and one command set it up. You only pay for the domain.</p>
       <div class="actions"><a class="button primary" href="setup.html">Start the setup guide</a><a class="button" href="docs.html">Read the docs</a></div>
@@ -72,6 +72,7 @@
           <li><strong>Safe to rerun.</strong> Existing zones, destinations and rules are reused, never overwritten.</li>
           <li><strong>Preview first.</strong> <code>cmail setup --dry-run</code> changes nothing.</li>
           <li><strong>Notify yourself.</strong> <code>cmail notify</code> emails your own inbox from your domain, free, so a script or cron job can tell you it finished. Turn it on once with <code>cmail sending enable</code>.</li>
+          <li><strong>Switch inboxes.</strong> Save a second inbox with <code>cmail forward hello --save work@example.org</code>, then <code>cmail forward hello</code> moves the address between them after you confirm.</li>
         </ul>
         <p class="meta">Illustrative output. Your addresses and time will differ.</p>
       </div>

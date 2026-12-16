@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.7.0 — 2026-12-16
+
 - `cmail forward` can switch an address back and forth between saved inboxes
   (#56). `cmail forward ADDRESS --save EMAIL` saves an inbox together with
   the current one, without changing the rule; `cmail forward ADDRESS` then

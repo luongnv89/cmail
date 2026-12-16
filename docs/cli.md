@@ -1,4 +1,4 @@
-# cmail CLI guide (0.6.0)
+# cmail CLI guide (0.7.0)
 
 Set up custom-domain receiving, inspect forwarding, and diagnose problems. Incoming mail is forwarded by Cloudflare to an inbox you already own. Sending is optional: a manual Gmail guide (`cmail send-as`), or Cloudflare Email Sending (`cmail sending enable`) so `cmail notify` can email your own inbox.
 

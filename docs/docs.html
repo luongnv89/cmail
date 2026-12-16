@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="cmail 0.6.0 command-line reference: install, commands, configuration, registrar modes, previews, JSON output, exit codes and shell completions.">
+  <meta name="description" content="cmail 0.7.0 command-line reference: install, commands, configuration, registrar modes, previews, JSON output, exit codes and shell completions.">
   <title>CLI docs — cmail</title>
   <link rel="stylesheet" href="assets/styles.css">
 </head>
@@ -12,7 +12,7 @@
 <header><a class="brand" href="index.html">cmail</a><nav aria-label="Main"><a href="index.html">Home</a><a href="setup.html">Setup guide</a><a href="docs.html" aria-current="page">Docs</a><a href="changelog.html">Changelog</a><a href="privacy.html">Privacy</a><a href="https://github.com/luongnv89/cmail">GitHub</a></nav></header>
 <main id="main">
   <div class="page-intro">
-    <p class="kicker">Reference · cmail 0.6.0</p>
+    <p class="kicker">Reference · cmail 0.7.0</p>
     <h1>Command-line docs</h1>
     <p class="lead">Every command, setting and output format. New here? Start with the <a href="setup.html">setup guide</a>.</p>
   </div>
@@ -103,7 +103,7 @@ bash install.sh --local      # or: cargo install --path .</code></pre>
         </div>
         <p class="meta">Destinations are marked <code>verified</code>, <code>unverified</code> (click the Cloudflare link) or <code>unregistered</code>.</p>
         <p class="meta">On a terminal, reports are drawn as boxes with a bar of ok, attention and failed counts. They fit the terminal width: on a narrow screen such as a phone, each record stacks onto its own lines instead of being cut. Piped into another program they become plain tab-separated records, one per line with no header (for example <code>hello@example.com→owner@example.net (verified)→enabled</code>, where → is a tab). For scripts, prefer <code>--format json</code>.</p>
-        <p class="meta">To move an existing address to a new inbox, run <code>cmail forward hello --destination new@example.org</code> in a terminal. The address and its rule stay; only the destination changes. If Cloudflare has not verified the new inbox, nothing changes: cmail offers to send the verification email, and you rerun the command after clicking the link. <code>DEST_EMAIL</code> is updated only when every configured address then forwards to the new inbox.</p>
+        <p class="meta">To move an existing address to a new inbox, run <code>cmail forward hello --destination new@example.org</code> in a terminal. The address and its rule stay; only the destination changes. A value that is not an email address is refused before cmail contacts Cloudflare. If Cloudflare has not verified the new inbox, nothing changes: cmail offers to send the verification email, and you rerun the command after clicking the link. <code>DEST_EMAIL</code> is updated only when every configured address then forwards to the new inbox.</p>
         <p class="meta">To go back and forth between inboxes, save one with <code>cmail forward hello --save work@example.org</code>; the current inbox is saved too. Then <code>cmail forward hello</code> shows the saved inboxes, marks the active one and switches after you confirm. With one configured address, <code>DEST_EMAIL</code> and the default <code>cmail notify</code> recipient follow the switch. With several, <code>cmail setup</code> stops on a switched address until you switch it back.</p>
       </section>
 
@@ -207,6 +207,6 @@ cmail completion fish &gt; ~/.config/fish/completions/cmail.fish</code></pre>
     </div>
   </div>
 </main>
-<footer><span>cmail 0.6.0 reference</span><nav aria-label="Footer"><a href="index.html">Home</a><a href="setup.html">Setup</a><a href="changelog.html">Changelog</a><a href="privacy.html">Privacy</a><a href="https://github.com/luongnv89/cmail/issues">Report an issue</a></nav></footer>
+<footer><span>cmail 0.7.0 reference</span><nav aria-label="Footer"><a href="index.html">Home</a><a href="setup.html">Setup</a><a href="changelog.html">Changelog</a><a href="privacy.html">Privacy</a><a href="https://github.com/luongnv89/cmail/issues">Report an issue</a></nav></footer>
 </body>
 </html>

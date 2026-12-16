@@ -17,6 +17,22 @@
     <p class="lead">The highlights of each release. Full details are in <a href="https://github.com/luongnv89/cmail/blob/main/CHANGELOG.md">CHANGELOG.md</a>.</p>
   </div>
 
+  <article class="release" aria-labelledby="v070">
+    <div><h2 id="v070">v0.7.0</h2><p class="meta">16 December 2026 · <a href="https://github.com/luongnv89/cmail/releases/tag/v0.7.0">release</a></p></div>
+    <div>
+      <ul>
+        <li><span class="badge">New</span>Switch an address between inboxes you have saved. Save a second inbox once with <code>cmail forward ADDRESS --save EMAIL</code>, then run <code>cmail forward ADDRESS</code> to pick which one receives mail. cmail 0.6.0 and older cannot read a configuration that holds saved inboxes.</li>
+        <li><span class="badge">Changed</span><code>cmail forward --destination</code> now catches a mistyped email address before it changes anything, and always agrees with <code>cmail list</code> about whether an inbox is verified.</li>
+        <li><span class="badge">Changed</span>When you use <code>--config FILE</code>, every command cmail suggests now points at that same file, so you can copy and run it as shown.</li>
+        <li><span class="badge">Changed</span>The commands cmail suggests after a forward can be pasted straight into a shell, even for inboxes with unusual characters such as an apostrophe.</li>
+        <li><span class="badge">Fixed</span>When you forward to an inbox your saved configuration cannot store, cmail now explains what that means instead of suggesting a command that fails.</li>
+        <li><span class="badge">Fixed</span>The cmail-setup skill now refuses the same badly placed dots in addresses as cmail itself, so it no longer approves a configuration cmail will reject.</li>
+        <li><span class="badge">Fixed</span>The installer now shows a clear “download failed” message when a release file cannot be fetched, instead of a confusing error.</li>
+        <li><span class="badge">Docs</span>Setting names and small code text on the CLI docs page are easier to read.</li>
+      </ul>
+    </div>
+  </article>
+
   <article class="release" aria-labelledby="v060">
     <div><h2 id="v060">v0.6.0</h2><p class="meta">14 December 2026 · <a href="https://github.com/luongnv89/cmail/releases/tag/v0.6.0">release</a></p></div>
     <div>
