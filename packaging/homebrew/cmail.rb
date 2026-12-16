@@ -39,7 +39,7 @@ class Cmail < Formula
     assert_match "cmail #{version}", shell_output("#{bin}/cmail --version")
     config = testpath/"cmail.env"
     assert_equal config.to_s, shell_output("#{bin}/cmail config path --config #{config}").strip
-    refute_predicate config, :exist?
+    refute_path_exists config
     output = shell_output("#{bin}/cmail doctor --offline --config #{config} 2>&1", 3)
     assert_match "configuration missing", output
     assert_match "cmail", shell_output("#{bin}/cmail completion bash")

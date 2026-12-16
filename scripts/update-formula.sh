@@ -16,4 +16,5 @@ if command -v sha256sum >/dev/null; then sum="$(sha256sum "$tmp" | cut -d' ' -f1
 out="$(mktemp "$formula.XXXXXX")"
 sed -e "s|^  url \".*\"$|  url \"$url\"|" -e "s|^  sha256 \".*\"$|  sha256 \"$sum\"|" "$formula" > "$out"
 mv -f "$out" "$formula"
+chmod 644 "$formula"
 printf 'Updated %s\n  url    %s\n  sha256 %s\n' "$formula" "$url" "$sum"
