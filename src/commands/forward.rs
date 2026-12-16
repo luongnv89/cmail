@@ -245,8 +245,8 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
     let switched = args.destination.is_none();
     let hints = Hints {
         cmail: match config_arg {
-            Some(path) if switched => format!("cmail --config {}", quoted(path)),
-            _ => "cmail".to_string(),
+            Some(path) => format!("cmail --config {}", quoted(path)),
+            None => "cmail".to_string(),
         },
         address: &address,
         domain: args.domain.as_ref().map(|_| domain.as_str()),
