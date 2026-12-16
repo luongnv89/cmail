@@ -1,88 +1,44 @@
 # cmail
 
-Get a **free custom-domain email address** like `hello@your-domain` in **a few
-simple steps**, delivered to **the inbox you already use** (Gmail, Outlook,
-iCloud, Proton, a work address, …). Built on **Cloudflare Email Routing**; no
-new mailbox and no Google account needed.
-
-`cmail` is a single command-line program (written in Rust) with no runtime
-dependencies: no Bash, curl or jq needed to run it.
+Turn a domain you own into a free `hello@your-domain` address that Cloudflare Email Routing forwards to the Gmail, Outlook or iCloud inbox you already use.
 
 ## Install
 
-One command, no clone, no sudo:
+Runs on macOS or Linux (x86_64 or arm64), as one Rust binary with no Bash, curl or jq needed at runtime.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/luongnv89/cmail/main/install.sh | bash
 ```
 
-The installer detects your OS and CPU (macOS or Linux, x86_64 or arm64),
-downloads the matching prebuilt binary from the
-[latest GitHub release](https://github.com/luongnv89/cmail/releases/latest),
-verifies its SHA-256 checksum, and installs it as `~/.local/bin/cmail`
-(override with `CMAIL_BIN_DIR`). It never runs setup or changes DNS. If
-`~/.local/bin` is not on your `PATH`, it prints the line to add:
+Other methods: [Homebrew, a reviewed checkout, PATH, upgrade and uninstall](#installation-options)
+
+## Quick start
+
+Create your custom addresses and forward them to your inbox. Setup runs in a terminal and asks for your inbox, your domain and a [Cloudflare API token](docs/setup.md#3-create-a-cloudflare-api-token), then prints a summary like this one:
 
 ```bash
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-**Homebrew** (macOS and Linux), which also installs shell completions:
-
-```bash
-brew install luongnv89/tap/cmail
-```
-
-**From a reviewed checkout** (needs [Rust](https://rustup.rs/)):
-
-```bash
-git clone https://github.com/luongnv89/cmail
-cd cmail
-bash install.sh --local      # builds this checkout and installs it to ~/.local/bin
-# or: cargo install --path .
-```
-
-Then:
-
-```bash
-cmail --version
 cmail config init
 cmail setup
 ```
 
-Upgrade by re-running the same install command (or `brew upgrade cmail`).
-Uninstall by deleting the `cmail` binary (or `brew uninstall cmail`); your
-private configuration in `~/.config/cmail` is kept unless you delete it.
+```text
+Receiving is set up
+  hello@example.com -> owner@example.net
+  contact@example.com -> owner@example.net
 
-**Proxies:** cmail does not use `HTTPS_PROXY` or `ALL_PROXY` yet. It connects
-directly to `api.cloudflare.com` over HTTPS, so it needs direct internet access.
-The installer's download does follow your proxy settings.
+Elapsed time: 2m 14s (134 seconds)
+```
 
-See [distribution](docs/distribution.md) for release and packaging details.
+[Website](https://luongnv89.github.io/cmail/) · [Setup guide](docs/setup.md) · [Commands](#commands) · [Configuration](#configuration) · [Changelog](CHANGELOG.md)
 
-## Start here
+## Features
 
-Website: [luongnv89.github.io/cmail](https://luongnv89.github.io/cmail/), built from `docs/`:
-[introduction](docs/index.html) → [8-step visual setup guide](docs/setup.html)
-([Markdown version](docs/setup.md)) · [CLI docs](docs/docs.html) ·
-[changelog](docs/changelog.html) · [privacy](docs/privacy.html).
-Checkmarks save only step IDs/booleans in your browser; they do not verify
-providers, and the site collects no credentials. See [local preview](docs/setup.md#local-preview).
-
-**Any registrar, no GoDaddy required.** By default (`REGISTRAR=manual`) cmail
-works with a domain you already own at any registrar. If the domain is already
-active on Cloudflare, setup skips nameservers entirely. Otherwise it prints the
-exact Cloudflare-assigned nameservers and migration warnings (copy existing DNS
-records into Cloudflare and turn off DNSSEC first), then waits while you replace
-the nameservers at your registrar. GoDaddy automation is opt-in:
-`cmail setup --registrar godaddy` uses [`gddy`](https://developer.godaddy.com/en/docs/api-users/cli/set-up)
-to pick a domain and apply the nameserver change after confirmation. Domain
-purchase is offered only in that mode and needs the domain typed at a terminal.
-
-**Gmail sending policy:** [Google's current help](https://support.google.com/mail/answer/22370)
-announces removal of third-party “Send as” starting **January 2027**. Check current
-availability before relying on cmail's optional outbound path. Inbound Cloudflare
-forwarding is separate.
+- Gets `hello@your-domain` working in a few simple steps, delivered to the inbox you already use (Gmail, Outlook, iCloud, Proton, a work address, …).
+- Needs no new mailbox and no Google account: Cloudflare Email Routing forwards the mail.
+- Works with a domain at any registrar; GoDaddy nameserver automation is opt-in.
+- Reruns safely: finished steps are skipped, and `cmail setup --dry-run` changes nothing.
+- Moves an address to another inbox, or between saved inboxes, with `cmail forward`.
+- Emails your own inbox from scripts and cron jobs with `cmail notify`.
 
 ## What setup does
 
@@ -115,6 +71,27 @@ re-runnable: state lives in your private config, and existing resources are
 detected and skipped. `cmail setup --dry-run` prints the full plan without
 changing anything.
 
+### Step-by-step guide
+
+Website: [luongnv89.github.io/cmail](https://luongnv89.github.io/cmail/), built from `docs/`:
+[introduction](docs/index.html) → [8-step visual setup guide](docs/setup.html)
+([Markdown version](docs/setup.md)) · [CLI docs](docs/docs.html) ·
+[changelog](docs/changelog.html) · [privacy](docs/privacy.html).
+Checkmarks save only step IDs/booleans in your browser; they do not verify
+providers, and the site collects no credentials. See [local preview](docs/setup.md#local-preview).
+
+### Any registrar
+
+**Any registrar, no GoDaddy required.** By default (`REGISTRAR=manual`) cmail
+works with a domain you already own at any registrar. If the domain is already
+active on Cloudflare, setup skips nameservers entirely. Otherwise it prints the
+exact Cloudflare-assigned nameservers and migration warnings (copy existing DNS
+records into Cloudflare and turn off DNSSEC first), then waits while you replace
+the nameservers at your registrar. GoDaddy automation is opt-in:
+`cmail setup --registrar godaddy` uses [`gddy`](https://developer.godaddy.com/en/docs/api-users/cli/set-up)
+to pick a domain and apply the nameserver change after confirmation. Domain
+purchase is offered only in that mode and needs the domain typed at a terminal.
+
 ### Optional: send from your custom address
 
 Sending is optional. Only if you also want to **send** as `hello@your-domain`, and
@@ -139,6 +116,23 @@ echo "backup done" | cmail notify --stdin --subject "nightly backup"
 `notify` delivers only to your own verified destination inbox (default
 `DEST_EMAIL`). `sending enable` never edits DNS; read its `--dmarc` options
 first if you also send as `@your-domain` from Gmail or another service.
+
+**Gmail sending policy:** [Google's current help](https://support.google.com/mail/answer/22370)
+announces removal of third-party “Send as” starting **January 2027**. Check current
+availability before relying on cmail's optional outbound path. Inbound Cloudflare
+forwarding is separate.
+
+## What is NOT automated (and why)
+
+- **Cloudflare API token**: Cloudflare has no self-service OAuth for arbitrary
+  programs; cmail opens the token page, lists the permissions to add, then
+  verifies what you paste.
+- **Destination verification**: Cloudflare emails a link to your destination
+  inbox; you click it (cmail waits and continues automatically).
+- **Gmail "Send mail as"** (optional, `cmail send-as`): automating it needs the
+  restricted `gmail.settings.*` OAuth scope, which requires a verified Google
+  Cloud app. Guided manual steps instead.
+- **Domain purchase**: supported only via `gddy`, and always asks before spending money.
 
 ## Commands
 
@@ -211,17 +205,51 @@ Upgrading from 0.3 or earlier: a checkout's `./.env` is no longer read
 automatically. Move it to `~/.config/cmail/.env` (keep `chmod 600`) or pass
 `--config ./.env`.
 
-## What is NOT automated (and why)
+## Installation options
 
-- **Cloudflare API token**: Cloudflare has no self-service OAuth for arbitrary
-  programs; cmail opens the token page, lists the permissions to add, then
-  verifies what you paste.
-- **Destination verification**: Cloudflare emails a link to your destination
-  inbox; you click it (cmail waits and continues automatically).
-- **Gmail "Send mail as"** (optional, `cmail send-as`): automating it needs the
-  restricted `gmail.settings.*` OAuth scope, which requires a verified Google
-  Cloud app. Guided manual steps instead.
-- **Domain purchase**: supported only via `gddy`, and always asks before spending money.
+The one-line install command needs no clone and no sudo. The installer detects your OS and CPU (macOS or Linux, x86_64 or arm64),
+downloads the matching prebuilt binary from the
+[latest GitHub release](https://github.com/luongnv89/cmail/releases/latest),
+verifies its SHA-256 checksum, and installs it as `~/.local/bin/cmail`
+(override with `CMAIL_BIN_DIR`). It never runs setup or changes DNS. If
+`~/.local/bin` is not on your `PATH`, it prints the line to add:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+**Homebrew** (macOS and Linux), which also installs shell completions:
+
+```bash
+brew install luongnv89/tap/cmail
+```
+
+**From a reviewed checkout** (needs [Rust](https://rustup.rs/)):
+
+```bash
+git clone https://github.com/luongnv89/cmail
+cd cmail
+bash install.sh --local      # builds this checkout and installs it to ~/.local/bin
+# or: cargo install --path .
+```
+
+Check the install, then configure and run setup:
+
+```bash
+cmail --version
+cmail config init
+cmail setup
+```
+
+Upgrade by re-running the same install command (or `brew upgrade cmail`).
+Uninstall by deleting the `cmail` binary (or `brew uninstall cmail`); your
+private configuration in `~/.config/cmail` is kept unless you delete it.
+
+**Proxies:** cmail does not use `HTTPS_PROXY` or `ALL_PROXY` yet. It connects
+directly to `api.cloudflare.com` over HTTPS, so it needs direct internet access.
+The installer's download does follow your proxy settings.
+
+See [distribution](docs/distribution.md) for release and packaging details.
 
 ## Recovering a stopped setup
 
