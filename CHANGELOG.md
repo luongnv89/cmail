@@ -14,6 +14,9 @@
   in `ADDRESSES`, `NOTIFY_FROM` and the local part of `DEST_EMAIL`, and a
   tab next to an `ADDRESSES` item, so it agrees with `cmail config check`
   instead of passing a config the binary refuses (#54).
+- On the CLI docs page, setting names in the Configuration table stay on
+  one line from tablet width up, and inline code in small grey text is
+  darker, so it meets the WCAG AA contrast minimum (#60).
 
 ## v0.6.0 — 2026-12-14
 
