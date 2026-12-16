@@ -13,7 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macos-latest is paused: GitHub often has no macOS runner free, so the job
+        # is cancelled without running. Add it back here to resume; the macOS steps
+        # below are kept for that.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source
