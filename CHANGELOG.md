@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added a trial desktop window in `desktop/` that shows the addresses of the
+  configured domain, as `cmail list` reports them (#75). It is a separate crate
+  for trying out egui and is not part of any release; the CLI is unchanged.
+
 ## v0.7.0 — 2026-12-16
 
 - `cmail forward` can switch an address back and forth between saved inboxes
