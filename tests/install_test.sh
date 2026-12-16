@@ -106,8 +106,27 @@ pass 'checksum mismatch installs nothing'
 
 fresh
 run env CMAIL_RELEASE_URL="$URL/missing" "$SHELL_UNDER_TEST" "$ROOT/install.sh" && fail 'missing asset must fail'
-grep -q 'download failed' "$TMP/out" || fail 'download failure message'
+grep -q "download failed: $URL/missing/cmail-.*nothing was installed" "$TMP/out" || fail 'download failure message'
+[ ! -e "$installed" ] || fail 'missing asset installed something'
 pass 'missing release asset fails cleanly'
+
+fresh
+mv "$RELEASE/SHA256SUMS" "$TMP/sums"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" && fail 'missing checksums must fail'
+mv "$TMP/sums" "$RELEASE/SHA256SUMS"
+grep -q "checksum download failed: $URL/SHA256SUMS (nothing was installed)" "$TMP/out" || fail 'checksum download failure message'
+[ ! -e "$installed" ] || fail 'missing checksums installed something'
+pass 'missing SHA256SUMS fails cleanly'
+
+# Some curl builds exit 0 on an HTTP error without writing the file (#58).
+fresh
+mkdir -p "$TMP/silent-curl"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/silent-curl/curl"
+chmod 755 "$TMP/silent-curl/curl"
+TEST_PATH="$TMP/silent-curl:$PATH" run "$SHELL_UNDER_TEST" "$ROOT/install.sh" && fail 'curl without output must fail'
+grep -q "download failed: $URL/cmail-.*nothing was installed" "$TMP/out" || fail 'curl without output message'
+[ ! -e "$installed" ] || fail 'curl without output installed something'
+pass 'curl exiting 0 without a file is a failed download'
 
 fresh
 run env CMAIL_RELEASE_URL="http://example.com/release" "$SHELL_UNDER_TEST" "$ROOT/install.sh" && fail 'plain http must fail'
