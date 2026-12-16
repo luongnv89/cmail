@@ -1,0 +1,19 @@
+[package]
+name = "cmail-app"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Trial desktop window for cmail: one domain's addresses"
+license = "MIT"
+publish = false
+
+# Its own workspace root: the CLI crate one directory up never sees this crate or its dependencies.
+[workspace]
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+png = "0.18"
+serde_json = "1"
+
+[dev-dependencies]
+egui_kittest = "0.38.1"
