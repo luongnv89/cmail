@@ -459,6 +459,60 @@ class Domains(unittest.TestCase):
         self.assertIn(f"Next: cmail --config '{self.own}' setup\n", out)
         self.assertEqual(chosen.read_text(), config('example.net', 'token-chosen'))
 
+    @unittest.skipIf(os.geteuid() == 0, 'permission bits do not apply to root')
+    def test_domains_list_with_a_directory_it_cannot_read_fails(self):
+        directory = self.own.parent
+        self.private(self.own, config('example.org', 'token-org'))
+        directory.chmod(0o000)
+        self.addCleanup(directory.chmod, 0o700)
+        message = f'could not read {directory} — check the directory permissions'
+        self.assertIn(message, self.domains('list', code=1))
+        out, err = self.cmail('domains', 'list', code=1)
+        self.assertEqual(out, '')
+        self.assertIn(message, err)
+        self.assertNotIn('token-', err)
+
+    def test_domains_list_and_import_warn_about_a_chosen_file(self):
+        chosen = self.home / 'chosen.env'
+        self.private(chosen, config('example.net', 'token-chosen'))
+        source = self.home / '.env-example.org'
+        self.private(source, config('example.org', 'token-org'))
+        for name in ('CMAIL_CONFIG', 'ENV_FILE'):
+            warning = f'{name} is set, so other commands use the file it names instead of these'
+            with self.subTest(name=name, command='list'):
+                out, err = self.cmail('domains', 'list', env={name: str(chosen)})
+                self.assertEqual(out.splitlines()[0], f'example.com\tready\tdefault\t{self.default}\t')
+                self.assertIn(warning, err)
+            with self.subTest(name=name, command='import'):
+                self.own.unlink(missing_ok=True)
+                out, err = self.cmail('domains', 'import', source, '--format', 'json', env={name: str(chosen)})
+                self.assertEqual(json.loads(out)['data']['imported'][0]['path'], str(self.own))
+                self.assertIn(warning, err)
+        # Both set: the warning names the one commands use.
+        _, err = self.cmail('domains', 'list', env={'CMAIL_CONFIG': str(chosen), 'ENV_FILE': str(chosen)})
+        self.assertIn('CMAIL_CONFIG is set', err)
+        self.assertNotIn('ENV_FILE is set', err)
+        # remove deletes the domain's own file whatever is chosen, so it does not warn.
+        _, err = self.cmail('domains', 'remove', 'example.org', '--yes', env={'CMAIL_CONFIG': str(chosen)})
+        self.assertNotIn('is set', err)
+        self.assertFalse(self.own.exists())
+        self.assertEqual(chosen.read_text(), config('example.net', 'token-chosen'))
+
+    @unittest.skipIf(os.geteuid() == 0, 'permission bits do not apply to root')
+    def test_domains_remove_that_cannot_delete_the_file_fails(self):
+        self.private(self.own, config('example.org', 'token-org'))
+        before = self.files()
+        # The directory can still be opened and locked, but nothing in it can be deleted.
+        self.own.parent.chmod(0o500)
+        self.addCleanup(self.own.parent.chmod, 0o700)
+        message = f'could not delete {self.own} — check that it still exists and the directory permissions'
+        self.assertIn(message, self.domains('remove', 'example.org', '--yes', code=1))
+        out, err = self.cmail('domains', 'remove', 'example.org', '--yes', code=1)
+        self.assertEqual(out, '')
+        self.assertIn(message, err)
+        self.assertEqual(self.files(), before)
+        self.assertFalse(self.calls.exists())
+
     def test_domains_help(self):
         out, _ = self.cmail('domains')
         self.assertEqual(out, self.cmail('domains', '-h')[0])
