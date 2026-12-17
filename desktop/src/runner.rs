@@ -5,6 +5,11 @@
 //! waits for the answer. The question carries every line the operation reported since its
 //! previous question, so a change is always shown together with the question that approves it.
 //! A window that goes away answers no: nothing the user did not approve is written.
+//!
+//! For now the app runs one operation, the read-only address listing. Every screen that writes
+//! must start its core operation here, so the change is shown and asked first. `domains add`
+//! and `domains import` write without asking in the core: a screen that offers them needs its
+//! own confirm dialog before it starts them.
 
 use cmail::context::Context;
 use cmail::error::{die, Error, Input, Result, Step, Words};
