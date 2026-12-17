@@ -29,6 +29,9 @@
   Cloudflare or GoDaddy, and stops at step 2 with exit 1 when it cannot (#120).
   Before, a complete configuration in a directory cmail could not write could
   get as far as creating the Cloudflare zone and then fail to save its ID.
+- When the `DEST_EMAIL` update after `cmail forward` has to wait for another
+  program that is saving the configuration, cmail now says so before it waits
+  (#118). The test of that update no longer depends on how fast the machine is.
 - Programs that change the same configuration file at the same time no longer
   lose each other's changes (#82). For example, two `cmail forward --save` runs
   could lose an inbox. The cmail-setup skill's `set_config.py` waits in the same

@@ -5,7 +5,7 @@ mod support;
 
 use cmail::error::{Error, Part, Result, Step};
 use cmail::forward::{Action, Forward, Request, Rerun};
-use cmail::prompt::{confirm_typed, Prompts};
+use cmail::prompt::{confirm_typed, Progress, Prompts, Wait, Waited};
 use serde_json::{json, Value};
 use support::{Answer, Fixture, Scripted};
 
@@ -205,6 +205,49 @@ fn a_save_keeps_what_another_program_saved_while_it_waited() {
     assert!(config.contains(inboxes) && config.contains("NOTIFY_FROM=alerts\n"), "{config}");
 }
 
+/// [`Scripted`], telling another thread each time the run waits.
+struct Waits {
+    scripted: Scripted,
+    waits: std::sync::mpsc::Sender<String>,
+}
+
+impl Prompts for Waits {
+    fn confirm(&self, question: &str) -> bool {
+        self.scripted.confirm(question)
+    }
+
+    fn type_phrase(&self, question: &str, phrase: &str) -> Option<String> {
+        self.scripted.type_phrase(question, phrase)
+    }
+
+    fn choose(&self, question: &str, options: &[String]) -> Option<usize> {
+        self.scripted.choose(question, options)
+    }
+
+    fn ask(&self, question: &str, secret: bool) -> Option<String> {
+        self.scripted.ask(question, secret)
+    }
+
+    fn pause(&self) -> bool {
+        self.scripted.pause()
+    }
+
+    fn wait(&self, wait: &Wait<'_>) -> Waited {
+        self.scripted.wait(wait)
+    }
+
+    fn open_link(&self, url: &str) {
+        self.scripted.open_link(url);
+    }
+
+    fn progress(&self, event: Progress<'_>) {
+        if let Progress::Waiting(text) = event {
+            let _ = self.waits.send(text.to_string());
+        }
+        self.scripted.progress(event);
+    }
+}
+
 #[test]
 fn dest_email_is_not_saved_over_a_configuration_that_changed() {
     use std::os::fd::AsRawFd;
@@ -213,18 +256,16 @@ fn dest_email_is_not_saved_over_a_configuration_that_changed() {
     let other = std::fs::File::open(path.parent().unwrap()).unwrap();
     assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
     let changed = CONFIG.replace("ADDRESSES=hello", "ADDRESSES=hello,contact");
+    let (waits, waiting) = std::sync::mpsc::channel();
     let said = std::thread::scope(|scope| {
         let run = scope.spawn(|| {
-            let prompts = Scripted::new([Answer::Yes]);
+            let prompts = Waits { scripted: Scripted::new([Answer::Yes]), waits };
             forward(&fixture, Action::Destination("work@example.org".into()), &prompts).unwrap();
-            prompts.transcript()
+            prompts.scripted.transcript()
         });
-        // Four reads, the write and its read-back: the configuration comes right after these.
-        while fixture.requests() < 6 {
-            assert!(!run.is_finished(), "it did not get as far as the configuration");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // It waits for the lock only after it has read the configuration it decides from.
+        let wait = waiting.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(wait.is_ok_and(|text| text.contains("waiting for another program")), "it did not wait for the lock");
         std::fs::write(&path, &changed).unwrap();
         drop(other);
         run.join().unwrap()
