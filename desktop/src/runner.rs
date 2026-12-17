@@ -7,12 +7,16 @@
 //! A window that goes away answers no: nothing the user did not approve is written.
 //!
 //! Every screen that writes must start its core operation here, so the change is shown and asked
-//! first. `Config::set`, `domains add` and `domains import` write without asking in the core: a
-//! screen that offers them asks a Confirm question in its operation before it starts them, as the
-//! Settings screen does. A Confirm answered yes also makes the app wait for the write when it closes.
+//! first. `forward` asks before it changes a rule or registers an inbox, but saves an inbox with
+//! `--save` without asking, and `Config::set`, `domains add` and `domains import` write without
+//! asking in the core: a screen that offers them asks a Confirm question in its operation before it
+//! starts them, as the Addresses screen does for saving an inbox and the Settings screen does for a
+//! setting. A Confirm answered yes also makes the app wait for the write when it closes.
 
+use crate::addresses::{CHANGE, SAVE, SWITCH};
 use cmail::context::Context;
 use cmail::error::{die, Error, Input, Result, Step, Words};
+use cmail::forward::Action;
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -278,8 +282,8 @@ impl<T: Send> Prompts for Dialogs<T> {
     }
 }
 
-/// How the app names what an error tells the user to do: a screen when it has one, else the
-/// command line.
+/// How the app names what an error tells the user to do: a screen when it has one (the Addresses
+/// screen for where an address forwards, the Settings screen for a setting), else the command line.
 pub struct AppWords;
 
 impl Words for AppWords {
@@ -292,8 +296,12 @@ impl Words for AppWords {
             Step::Settings => "the Settings screen".into(),
             Step::CreateSettings => "cmail config init in a terminal".into(),
             Step::Set(key) => format!("{key} on the Settings screen"),
-            Step::Forward(rerun) => rerun.command("cmail"),
-            Step::VerifyInbox => "cmail forward or cmail setup in a terminal".into(),
+            Step::Forward(rerun) => match &rerun.action {
+                Action::Destination(inbox) => format!("{CHANGE} with {inbox} on the Addresses screen"),
+                Action::Save(_) => format!("{SAVE} on the Addresses screen"),
+                Action::Switch => format!("{SWITCH} on the Addresses screen"),
+            },
+            Step::VerifyInbox => format!("{CHANGE} on the Addresses screen"),
             Step::Give(input) => format!("enter {}", self.input(*input)),
         }
     }
@@ -323,7 +331,7 @@ pub fn describe(error: &Error) -> String {
 pub mod tests {
     use super::*;
     use crate::tests::{environment, TempDir};
-    use cmail::forward::{Action, Forward, Request};
+    use cmail::forward::{Forward, Request, Rerun};
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -392,11 +400,12 @@ pub mod tests {
         (url, requests)
     }
 
-    const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const ACCOUNT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    pub const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    pub const ACCOUNT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const CHANGE: &str = "hello@example.com: owner@example.net -> new@example.net";
 
-    fn rule(destination: &str) -> Value {
+    /// The rule of hello@example.com, forwarding to `destination`.
+    pub fn rule(destination: &str) -> Value {
         json!({
             "id": "r1", "name": "fwd hello@example.com", "enabled": true, "priority": 3,
             "matchers": [{"type": "literal", "field": "to", "value": "hello@example.com"}],
@@ -546,6 +555,18 @@ pub mod tests {
             (Step::Set("CF_ZONE_ID"), "CF_ZONE_ID on the Settings screen"),
             (Step::CreateSettings, "cmail config init in a terminal"),
             (Step::Give(Input::Domain), "enter the domain"),
+            (Step::VerifyInbox, "Change to this inbox on the Addresses screen"),
+        ] {
+            assert_eq!(AppWords.step(&step), words);
+        }
+        let rerun = |action| Step::Forward(Rerun { address: "hello@example.com".into(), domain: None, action });
+        for (step, words) in [
+            (
+                rerun(Action::Destination("new@example.net".into())),
+                "Change to this inbox with new@example.net on the Addresses screen",
+            ),
+            (rerun(Action::Save("EMAIL".into())), "Save this inbox on the Addresses screen"),
+            (rerun(Action::Switch), "Switch to a saved inbox on the Addresses screen"),
         ] {
             assert_eq!(AppWords.step(&step), words);
         }

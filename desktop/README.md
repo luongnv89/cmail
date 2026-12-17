@@ -2,7 +2,10 @@
 
 A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with five screens.
 **Addresses** shows what `cmail list` reports for the domain in your config: each
-address, where it forwards and whether it is enabled. **Inboxes** shows the
+address, where it forwards and whether it is enabled. A panel beside the list shows
+where the chosen address forwards, whether each inbox is verified, and the inboxes
+saved for it. It changes the address to a typed inbox, saves an inbox, or switches
+to a saved one, as `cmail forward` does. **Inboxes** shows the
 destination inboxes of every domain `cmail domains list` shows, grouped by the
 Cloudflare account that owns the domain (one verification covers every domain in
 that account), with each inbox's state and the addresses that forward to it.
@@ -27,7 +30,12 @@ environment, such as `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG` or
 `ENV_FILE`, are ignored. Above the list it names the file and says which tokens it
 sets, never their values. Every core operation runs on a worker thread; when it asks
 something, the window shows a dialog with what the change replaces and the question,
-and No, Escape or closing the window answers no. The crate has its own
+and No, Escape or closing the window answers no. Saving an inbox asks first too,
+although `cmail forward --save` does not, so a closing window waits for a save that
+was approved. An inbox Cloudflare does not know is registered only after a yes,
+which sends Cloudflare's verification email; the panel then says to click its link
+and try again. An inbox that is registered but not verified changes nothing, and the
+panel says how to verify it. The catch-all is shown but not changed. The crate has its own
 `Cargo.lock` and is not part of the CLI crate; the CLI's dependencies, minimum Rust
 version and static Linux builds do not change.
 
@@ -39,8 +47,9 @@ Needs Rust 1.95 or later. From the repository root:
 cargo run --manifest-path desktop/Cargo.toml
 ```
 
-This uses your default config file and makes read-only Cloudflare requests. The
-Settings screen changes the file only after you answer Yes. Add
+This uses your default config file. Loading makes read-only Cloudflare requests; the
+Addresses panel writes only after you answer yes, and the Settings screen changes the
+file only after you answer Yes. Add
 `--config FILE` for another file. `cmail-app --version` prints the same version
 as `cmail --version` and opens no window. With `cmail-app` installed next to
 `cmail` or on `PATH`, `cmail app` opens it too.
@@ -103,10 +112,10 @@ window for the app while the window is off screen.
 What this means for the decision on egui (#76): `egui::Grid`, used here, adds no
 table information, so the window adds the table, row and cell roles and the
 heading, live regions and window name itself (#106). A full app would do the
-same. The addresses are not keyboard stops; only Reload is a control, and it keeps
-the focus through a reload started from the keyboard. Page Up, Page Down, Home and
+same. The addresses are not keyboard stops; Reload and the panel's controls are,
+and Reload keeps the focus through a reload started from the keyboard. Page Up, Page Down, Home and
 End scroll the list; Left and Right scroll it sideways when the window is too
-narrow or zoomed in for every column.
+narrow or zoomed in for every column, except while a field is being typed in.
 
 To finish the check, turn on VoiceOver (Command-F5) or Orca, open the window, move
 through it and press Reload, then replace the "Not verified" cells.
@@ -123,7 +132,7 @@ brew tap-new --no-git cmail-trial/local
 cp packaging/homebrew/cmail-trial.rb "$(brew --repository cmail-trial/local)/Formula/"
 brew install cmail-trial/local/cmail-trial
 
-# Open: uses your own config and makes read-only Cloudflare requests
+# Open: uses your own config; it writes only after you approve a change
 open "$(brew --prefix cmail-trial)/cmail trial.app"    # macOS
 "$(brew --prefix cmail-trial)/bin/cmail-app"           # Linux
 

@@ -7,6 +7,7 @@
 //! Every core operation runs
 //! through [`runner`], whose dialogs show what a change does and ask first.
 
+mod addresses;
 mod domains;
 mod health;
 mod inboxes;
@@ -122,6 +123,8 @@ struct App {
     /// None until the Inboxes screen is first shown.
     inboxes: Option<State<Inboxes>>,
     loading_inboxes: Option<Operation<Inboxes>>,
+    /// Changing where an address forwards, on the Addresses screen.
+    panel: addresses::Panel,
     /// None until the Domains screen is first shown.
     domains: Option<State<Overview>>,
     loading_domains: Option<Operation<Overview>>,
@@ -162,6 +165,7 @@ impl App {
             loading: None,
             inboxes: None,
             loading_inboxes: None,
+            panel: addresses::Panel::default(),
             domains: None,
             loading_domains: None,
             health: None,
@@ -233,7 +237,7 @@ impl App {
     /// Whether the screen on show is loading.
     fn busy(&self) -> bool {
         match self.screen {
-            Screen::Addresses => self.loading.is_some(),
+            Screen::Addresses => self.loading.is_some() || self.panel.busy(),
             Screen::Inboxes => self.loading_inboxes.is_some(),
             Screen::Domains => self.loading_domains.is_some(),
             Screen::Health => self.loading_health.is_some(),
@@ -248,7 +252,17 @@ fn finished<T>(
     operation: &mut Option<Operation<T>>,
     dialog: &mut Option<(Question, String)>,
 ) -> Option<Result<T, String>> {
-    let (answer, lines) = match operation.as_ref().and_then(Operation::poll)? {
+    let (answer, lines) = ended(operation, dialog)?;
+    Some(answer.map_err(|error| std::iter::once(runner::describe(&error)).chain(lines).collect::<Vec<_>>().join("\n")))
+}
+
+/// How `operation` ended, once it has, and the lines it reported after its last question, kept
+/// whether it failed or not. A question it asks goes to the dialog.
+fn ended<T>(
+    operation: &mut Option<Operation<T>>,
+    dialog: &mut Option<(Question, String)>,
+) -> Option<(cmail::error::Result<T>, Vec<String>)> {
+    let ended = match operation.as_ref().and_then(Operation::poll)? {
         Message::Ask(question) => {
             *dialog = Some((question, String::new()));
             return None;
@@ -256,13 +270,16 @@ fn finished<T>(
         Message::Done(answer, lines) => (answer, lines),
     };
     *operation = None;
-    Some(answer.map_err(|error| std::iter::once(runner::describe(&error)).chain(lines).collect::<Vec<_>>().join("\n")))
+    Some(ended)
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(answer) = finished(&mut self.loading_inboxes, &mut self.dialog) {
             self.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if let Some(listing) = self.panel.finished(&mut self.dialog) {
+            self.state = State::Loaded(listing);
         }
         if let Some(answer) = finished(&mut self.loading_domains, &mut self.dialog) {
             self.domains = Some(answer.map_or_else(State::Failed, State::Loaded));
@@ -295,7 +312,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let waiting = match self.screen {
-            Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting),
+            Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting).or_else(|| self.panel.waiting()),
             Screen::Inboxes => self.loading_inboxes.as_ref().and_then(Operation::waiting),
             Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
             Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
@@ -308,7 +325,13 @@ impl eframe::App for App {
                 switcher(ui, &mut screen);
                 let (header, refocus) = (&self.header, &mut self.refocus);
                 let reload = match screen {
-                    Screen::Addresses => view(ui, &self.state, header, refocus),
+                    Screen::Addresses => {
+                        let (reload, change) = addresses::screen(ui, &self.state, header, refocus, &mut self.panel);
+                        if let Some(change) = change {
+                            self.panel.start(&self.workers, ui.ctx(), self.config.clone(), change);
+                        }
+                        reload
+                    }
                     Screen::Inboxes => {
                         inboxes_view(ui, self.inboxes.as_ref().unwrap_or(&State::Loading), header, refocus)
                     }
@@ -335,7 +358,10 @@ impl eframe::App for App {
             .inner;
         if stop {
             match self.screen {
-                Screen::Addresses => self.loading.iter().for_each(Operation::stop_waiting),
+                Screen::Addresses => {
+                    self.loading.iter().for_each(Operation::stop_waiting);
+                    self.panel.stop_waiting();
+                }
                 Screen::Inboxes => self.loading_inboxes.iter().for_each(Operation::stop_waiting),
                 Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
                 Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
@@ -380,6 +406,7 @@ impl eframe::App for App {
         self.dialog = None;
         self.loading = None;
         self.loading_inboxes = None;
+        self.panel = addresses::Panel::default();
         self.loading_domains = None;
         self.loading_health = None;
         self.loading_settings = None;
@@ -463,12 +490,21 @@ fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String
                 }
             }
             Kind::Choose { options, .. } => {
+                // The first button takes the focus, as No does above, so the question is read out
+                // and the keyboard starts on an option.
+                let mut first = None;
                 for (index, option) in options.iter().enumerate() {
-                    if ui.button(option).clicked() {
+                    let button = ui.button(option);
+                    if button.clicked() {
                         answer = Some(Answer::Pick(index));
                     }
+                    first.get_or_insert(button);
                 }
-                if ui.button("Cancel").clicked() {
+                let cancel = ui.button("Cancel");
+                if ui.memory(|memory| memory.focused().is_none()) {
+                    first.as_ref().unwrap_or(&cancel).request_focus();
+                }
+                if cancel.clicked() {
                     answer = Some(Answer::No);
                 }
             }
@@ -704,6 +740,10 @@ fn screen<T>(
 /// egui scrolls by wheel and drag only. A page keeps a little of the last one in view;
 /// Left and Right move a page sideways, for a window too narrow or zoomed for every column.
 fn scroll_with_keys(ui: &egui::Ui) {
+    // The keys move the text cursor while a field is being typed in.
+    if ui.ctx().text_edit_focused() {
+        return;
+    }
     let (clip, all) = (ui.clip_rect(), ui.min_rect().height());
     let (page, side) = (clip.height() * 0.8, clip.width() * 0.8);
     let keys = [

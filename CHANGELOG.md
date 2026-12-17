@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The desktop app's Addresses screen can change where an address forwards
+  (#87). A panel beside the list shows where the chosen address forwards,
+  whether each inbox is verified, and the inboxes saved for it. It changes the
+  address to a typed inbox, saves an inbox, or switches to a saved one, as
+  `cmail forward` does, and keeps the result in view. An inbox Cloudflare does
+  not know is registered only after a yes, which sends Cloudflare's
+  verification email; the panel then says to click its link. Saving an inbox
+  asks first, so a closing app waits for a save that was approved (#142). The
+  catch-all is shown but not changed.
+
 - The desktop app has a Domains screen (#86). It lists every configured domain
   with its setup state (`ready`, `incomplete`, `invalid` or `unused`, as
   `cmail domains list` says), its zone status and its Email Routing, in the
