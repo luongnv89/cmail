@@ -79,6 +79,8 @@ pub struct Notify {
     to: String,
     subject: String,
     text: String,
+    /// How hints name this program: `cmail`, or `cmail --config FILE`.
+    cmail: String,
 }
 
 /// Cloudflare's answer for a message it delivered or queued.
@@ -144,7 +146,14 @@ impl Notify {
             }
         };
         let from = format!("{local}@{domain}");
-        Ok(Notify { config, domain, from, to, subject: options.subject, text })
+        Ok(Notify { config, domain, from, to, subject: options.subject, text, cmail: "cmail".into() })
+    }
+
+    /// How hints name this program: `cmail` unless the caller passes another name, such as
+    /// `cmail --config FILE` for a domain's own file, so a hint run as printed changes that file.
+    pub fn with_cmail(mut self, cmail: &str) -> Notify {
+        self.cmail = cmail.to_string();
+        self
     }
 
     pub fn recipient(&self) -> &str {
@@ -153,8 +162,15 @@ impl Notify {
 
     /// Check the recipient and send. It asks nothing.
     pub fn run_in(&self, ctx: &Context<'_>) -> Result<Sent> {
-        let Notify { config, domain, from, to, subject, text } = self;
-        let main = if config.get("CLOUDFLARE_API_TOKEN").is_empty() { None } else { Some(Cf::new(config)?) };
+        let Notify { config, domain, from, to, subject, text, cmail } = self;
+        let main = match config.get("CLOUDFLARE_API_TOKEN") {
+            "" => None,
+            _ => {
+                let mut cf = Cf::new(config)?;
+                cf.set_cmail(cmail);
+                Some(cf)
+            }
+        };
         let zone = match (config.get("CF_ZONE_ID"), &main) {
             (saved, _) if !saved.is_empty() => Some(saved.to_string()),
             (_, Some(cf)) => Some(cf.zone_id_for_domain(ctx, config)?),
@@ -181,20 +197,21 @@ impl Notify {
             )),
         }
 
-        let sending = Cf::sending(config)?;
+        let mut sending = Cf::sending(config)?;
+        sending.set_cmail(cmail);
         let onboarding = onboarding(ctx, &sending, zone.as_deref(), domain)?;
         let path = format!("/accounts/{account}/email/sending/send");
         let payload = json!({"from": from, "to": [to], "subject": subject, "text": text});
         let response = match sending.call(ctx, "POST", &path, Some(&payload), None)? {
             Ok(response) => response,
             Err(error) => {
-                match send_hint(error.status, &error.codes, &error.detail, domain, to) {
+                match send_hint(error.status, &error.codes, &error.detail, domain, to, cmail) {
                     Some(hint) => ctx.warn(&hint),
                     // Only an answer cmail has no documented hint for can mean "not onboarded".
                     None => {
-                        ctx.warn(&sending_hint(error.status, &error.codes, domain));
+                        ctx.warn(&sending_hint(error.status, &error.codes, domain, cmail));
                         if onboarding == Onboarding::Missing && matches!(error.status, 403 | 404) {
-                            ctx.warn("onboard first: cmail sending enable");
+                            ctx.warn(&format!("onboard first: {cmail} sending enable"));
                         }
                     }
                 }
@@ -260,7 +277,8 @@ fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str)
         Ok(Some((_, true))) => Ok(Onboarding::Enabled),
         Ok(_) => {
             ctx.warn(&format!(
-                "{domain} is not onboarded to Email Sending — using Cloudflare's legacy routing path; run cmail sending enable"
+                "{domain} is not onboarded to Email Sending — using Cloudflare's legacy routing path; run {} sending enable",
+                sending.cmail()
             ));
             Ok(Onboarding::Missing)
         }

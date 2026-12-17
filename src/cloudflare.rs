@@ -77,8 +77,9 @@ fn whole_number(value: &Value) -> Option<u64> {
 
 /// Hint for a failed `/email/sending/` call: Cloudflare's documented codes first, then a generic
 /// message that names the HTTP status and code, so an unknown answer is never mistaken for a known one.
-pub fn sending_hint(status: u16, codes: &[i64], domain: &str) -> String {
-    documented_sending_hint(status, codes, domain).unwrap_or_else(|| {
+/// `cmail` is how the hint names this program: `cmail`, or `cmail --config FILE`.
+pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> String {
+    documented_sending_hint(status, codes, domain, cmail).unwrap_or_else(|| {
         let code = codes_text(codes);
         let mut hint = format!(
             "Cloudflare answered HTTP {status} with {code}, which cmail does not recognise for Email Sending — see https://developers.cloudflare.com/email-service/reference/troubleshooting/"
@@ -92,12 +93,11 @@ pub fn sending_hint(status: u16, codes: &[i64], domain: &str) -> String {
 
 /// The answer for a documented Email Sending failure (a known code, a rate limit or a service
 /// error), or None when only the generic message fits.
-fn documented_sending_hint(status: u16, codes: &[i64], domain: &str) -> Option<String> {
+fn documented_sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> Option<String> {
     let known = codes.iter().find_map(|code| match (status, code) {
-        (401, 10101) => Some(
-            "sending token rejected — replace CF_SENDING_TOKEN (cmail config set CF_SENDING_TOKEN --stdin) with an active token"
-                .to_string(),
-        ),
+        (401, 10101) => Some(format!(
+            "sending token rejected — replace CF_SENDING_TOKEN ({cmail} config set CF_SENDING_TOKEN --stdin) with an active token"
+        )),
         (401, 10103) => Some(
             "Cloudflare says this token type can't send — create a Custom API token (not a Global API Key) with Email Sending · Edit"
                 .to_string(),
@@ -131,10 +131,17 @@ fn documented_sending_hint(status: u16, codes: &[i64], domain: &str) -> Option<S
 /// answers first, then [`sending_hint`]'s documented ones. None means only the generic message fits
 /// (use [`sending_hint`] for it). Cloudflare documents no code for a suppressed recipient (only
 /// HTTP 400), so suppression is recognised by its message, never by a bare 400.
-pub fn send_hint(status: u16, codes: &[i64], detail: &str, domain: &str, recipient: &str) -> Option<String> {
+pub fn send_hint(
+    status: u16,
+    codes: &[i64],
+    detail: &str,
+    domain: &str,
+    recipient: &str,
+    cmail: &str,
+) -> Option<String> {
     if status == 403 && codes.contains(&10208) {
         return Some(format!(
-            "{recipient} is not a verified destination address. On the Workers Free plan Cloudflare only sends to verified destinations; verify it with cmail forward/setup or the dashboard. Sending to anyone needs Workers Paid (see docs)."
+            "{recipient} is not a verified destination address. On the Workers Free plan Cloudflare only sends to verified destinations; verify it with {cmail} forward/setup or the dashboard. Sending to anyone needs Workers Paid (see docs)."
         ));
     }
     if status == 400 && detail.to_ascii_lowercase().contains("suppress") {
@@ -142,7 +149,7 @@ pub fn send_hint(status: u16, codes: &[i64], detail: &str, domain: &str, recipie
             "Cloudflare suppressed {recipient} after a bounce or complaint — check Compute > Email Service > Email Sending > Suppressions; hard bounces expire after 7 days"
         ));
     }
-    documented_sending_hint(status, codes, domain)
+    documented_sending_hint(status, codes, domain, cmail)
 }
 
 /// `no error code`, `error code 10102`, or `error codes 1000, 1001`.
@@ -212,6 +219,11 @@ impl Cf {
 
     pub fn set_cmail(&mut self, cmail: &str) {
         self.cmail = cmail.to_string();
+    }
+
+    /// How hints name this program: `cmail`, or `cmail --config FILE`.
+    pub fn cmail(&self) -> &str {
+        &self.cmail
     }
 
     fn send(
@@ -348,7 +360,7 @@ impl Cf {
         let route = path.split('?').next().unwrap_or(path);
         if route.contains("/email/sending/") {
             // Sending routes use their own token and table; the receive-token hints below would mislead.
-            ctx.warn(&sending_hint(status, &codes, domain));
+            ctx.warn(&sending_hint(status, &codes, domain, &self.cmail));
             return die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"));
         }
         if status == 401 || status == 403 {
@@ -763,54 +775,71 @@ mod tests {
 
     #[test]
     fn sending_hints_follow_the_error_table() {
-        assert!(
-            sending_hint(401, &[10101], "example.com").starts_with("sending token rejected — replace CF_SENDING_TOKEN")
-        );
-        assert!(sending_hint(401, &[10103], "example.com").contains("Email Sending · Edit"));
+        assert!(sending_hint(401, &[10101], "example.com", "cmail")
+            .starts_with("sending token rejected — replace CF_SENDING_TOKEN"));
+        assert!(sending_hint(401, &[10103], "example.com", "cmail").contains("Email Sending · Edit"));
         assert_eq!(
-            sending_hint(403, &[10102], "example.com"),
+            sending_hint(403, &[10102], "example.com", "cmail"),
             "sending token lacks permission — grant Email Sending · Edit for the account that owns example.com, with Zone Resources including example.com"
         );
-        assert!(sending_hint(403, &[10105], "x").contains("not entitled to Email Sending"));
-        assert!(sending_hint(403, &[10207], "x").starts_with("sending is disabled or paused"));
-        assert!(sending_hint(429, &[10004], "x").starts_with("Cloudflare sending limit reached"));
-        assert!(sending_hint(503, &[10100], "x").starts_with("Cloudflare service error"));
-        assert!(!sending_hint(429, &[], "x").contains("cmail setup"));
+        assert!(sending_hint(403, &[10105], "x", "cmail").contains("not entitled to Email Sending"));
+        assert!(sending_hint(403, &[10207], "x", "cmail").starts_with("sending is disabled or paused"));
+        assert!(sending_hint(429, &[10004], "x", "cmail").starts_with("Cloudflare sending limit reached"));
+        assert!(sending_hint(503, &[10100], "x", "cmail").starts_with("Cloudflare service error"));
+        assert!(!sending_hint(429, &[], "x", "cmail").contains("cmail setup"));
+    }
+
+    #[test]
+    fn the_rejected_token_hint_names_the_program_it_was_given() {
+        // Without --config the text is exactly what it always was.
+        assert_eq!(
+            sending_hint(401, &[10101], "x", "cmail"),
+            "sending token rejected — replace CF_SENDING_TOKEN (cmail config set CF_SENDING_TOKEN --stdin) with an active token"
+        );
+        assert_eq!(
+            send_hint(401, &[10101], "", "x", "me@example.net", "cmail --config 'a b'").as_deref(),
+            Some("sending token rejected — replace CF_SENDING_TOKEN (cmail --config 'a b' config set CF_SENDING_TOKEN --stdin) with an active token")
+        );
     }
 
     #[test]
     fn unknown_sending_codes_show_status_and_code() {
-        let hint = sending_hint(409, &[1000], "example.com");
+        let hint = sending_hint(409, &[1000], "example.com", "cmail");
         assert!(hint.contains("HTTP 409") && hint.contains("error code 1000"), "{hint}");
-        assert!(sending_hint(400, &[], "x").contains("HTTP 400 with no error code"));
-        assert!(sending_hint(400, &[1, 2], "x").contains("error codes 1, 2"));
-        let hint = sending_hint(403, &[10999], "example.com");
+        assert!(sending_hint(400, &[], "x", "cmail").contains("HTTP 400 with no error code"));
+        assert!(sending_hint(400, &[1, 2], "x", "cmail").contains("error codes 1, 2"));
+        let hint = sending_hint(403, &[10999], "example.com", "cmail");
         assert!(hint.contains("error code 10999") && hint.contains("Email Sending · Edit"), "{hint}");
     }
 
     #[test]
     fn send_hints_name_the_recipient_then_follow_the_error_table() {
-        let unverified = send_hint(403, &[10208], "", "example.com", "Owner@Example.net").unwrap();
+        let unverified = send_hint(403, &[10208], "", "example.com", "Owner@Example.net", "cmail").unwrap();
         assert!(unverified.starts_with("Owner@Example.net is not a verified destination address."), "{unverified}");
         assert!(unverified.contains("Workers Free plan") && unverified.contains("Workers Paid"), "{unverified}");
         let detail = r#"[{"code":10001,"message":"Recipient is SUPPRESSED"}]"#;
         assert_eq!(
-            send_hint(400, &[10001], detail, "example.com", "me@example.net").as_deref(),
+            send_hint(400, &[10001], detail, "example.com", "me@example.net", "cmail").as_deref(),
             Some("Cloudflare suppressed me@example.net after a bounce or complaint — check Compute > Email Service > Email Sending > Suppressions; hard bounces expire after 7 days")
         );
         // A bare 400 (or the suppression word on another status) is not a suppression: no documented answer.
         let schema = r#"[{"code":10001,"message":"email.sending.error.invalid_request_schema"}]"#;
-        assert_eq!(send_hint(400, &[10001], schema, "example.com", "me@example.net"), None);
-        assert!(!send_hint(403, &[10102], "suppressed", "x", "me@example.net").unwrap().contains("suppressed me@"));
+        assert_eq!(send_hint(400, &[10001], schema, "example.com", "me@example.net", "cmail"), None);
+        assert!(!send_hint(403, &[10102], "suppressed", "x", "me@example.net", "cmail")
+            .unwrap()
+            .contains("suppressed me@"));
         // 10208 needs its documented status; every other documented answer is sending_hint's, unchanged.
-        assert_eq!(send_hint(401, &[10208], "", "x", "me@example.net"), None);
+        assert_eq!(send_hint(401, &[10208], "", "x", "me@example.net", "cmail"), None);
         for (status, codes) in [(401, vec![10101]), (403, vec![10102]), (429, vec![10004]), (503, vec![10100])] {
-            assert_eq!(send_hint(status, &codes, "", "x", "me@example.net"), Some(sending_hint(status, &codes, "x")));
+            assert_eq!(
+                send_hint(status, &codes, "", "x", "me@example.net", "cmail"),
+                Some(sending_hint(status, &codes, "x", "cmail"))
+            );
         }
         // Unknown answers have no documented hint; sending_hint gives the generic one.
         for (status, codes) in [(403, vec![10999]), (404, vec![10000]), (418, vec![])] {
-            assert_eq!(send_hint(status, &codes, "", "x", "me@example.net"), None);
-            assert!(sending_hint(status, &codes, "x").contains("which cmail does not recognise"));
+            assert_eq!(send_hint(status, &codes, "", "x", "me@example.net", "cmail"), None);
+            assert!(sending_hint(status, &codes, "x", "cmail").contains("which cmail does not recognise"));
         }
     }
 

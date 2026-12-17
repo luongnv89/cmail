@@ -23,7 +23,7 @@ pub fn enable(ctx: &Context<'_>, ui: &Ui, source: Source, args: &SendingEnableAr
         cli::Dmarc::Monitor => Dmarc::Monitor,
         cli::Dmarc::Reject => Dmarc::Reject,
     };
-    let enable = Enable::load(source, dmarc)?;
+    let enable = Enable::load(source, dmarc)?.with_cmail(&ui.options.program);
     if args.dry_run || enable.dry_run() {
         print_plan(ui, &enable.plan(ctx)?);
         return Ok(());

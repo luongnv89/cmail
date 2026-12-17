@@ -58,6 +58,8 @@ enum Outcome {
 pub struct Enable {
     config: Config,
     dmarc: Dmarc,
+    /// How hints name this program: `cmail`, or `cmail --config FILE`.
+    cmail: String,
 }
 
 /// What onboarding would do, from a run that changed nothing.
@@ -73,7 +75,14 @@ pub struct Plan {
 impl Enable {
     pub fn load(source: impl Into<Source>, dmarc: Dmarc) -> Result<Enable> {
         let source = source.into();
-        Ok(Enable { config: Config::load(source.path.clone(), &source.overrides())?, dmarc })
+        Ok(Enable { config: Config::load(source.path.clone(), &source.overrides())?, dmarc, cmail: "cmail".into() })
+    }
+
+    /// How hints name this program: `cmail` unless the caller passes another name, such as
+    /// `cmail --config FILE` for a domain's own file, so a hint run as printed changes that file.
+    pub fn with_cmail(mut self, cmail: &str) -> Enable {
+        self.cmail = cmail.to_string();
+        self
     }
 
     /// True when the configuration allows only the read-only plan (`DRY_RUN=1`).
@@ -87,7 +96,7 @@ impl Enable {
             let problem = Problem::new("DRY_RUN=1 allows only the read-only plan");
             return usage(problem.next("; ", "set DRY_RUN=0 to enable sending"));
         }
-        let mut config = self.config;
+        let (mut config, cmail) = (self.config, self.cmail);
         let domain = config.get("DOMAIN").to_string();
         let zone = config.get("CF_ZONE_ID").to_string();
         require_sending_token(&config)?;
@@ -96,9 +105,10 @@ impl Enable {
             return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
         if config.get("CF_SENDING_TOKEN").is_empty() {
-            ensure_token(ctx, &mut config, &domain, &zone)?;
+            ensure_token(ctx, &mut config, &domain, &zone, &cmail)?;
         }
-        let cf = Cf::sending(&config)?;
+        let mut cf = Cf::sending(&config)?;
+        cf.set_cmail(&cmail);
         ctx.step(&format!("Cloudflare Email Sending: {domain}"));
         let entries = list_before_write(ctx, &cf, &zone)?;
         if find(&entries, &domain).map_err(unchanged)?.is_some_and(|(_, enabled)| enabled) {
@@ -145,7 +155,7 @@ impl Enable {
     /// Read-only plan: no token flow, writes, prompts, browser or waits. Missing settings
     /// are blocked checks (exit 0, like setup's plan); each lookup runs only when its inputs exist.
     pub fn plan(&self, ctx: &Context<'_>) -> Result<Plan> {
-        let config = &self.config;
+        let (config, cmail) = (&self.config, &self.cmail);
         let (domain, zone) = (config.get("DOMAIN"), config.get("CF_ZONE_ID"));
         require_sending_token(config)?;
         let mut actions: Vec<Check> = Vec::new();
@@ -157,7 +167,12 @@ impl Enable {
             .collect();
         if !missing.is_empty() {
             let verb = if missing.len() == 1 { "is" } else { "are" };
-            act("config", "blocked", &format!("{} {verb} not set.", missing.join(" and ")), "Run cmail setup first.");
+            act(
+                "config",
+                "blocked",
+                &format!("{} {verb} not set.", missing.join(" and ")),
+                &format!("Run {cmail} setup first."),
+            );
         }
         let mut enabled = None;
         let token = !config.get("CF_SENDING_TOKEN").is_empty();
@@ -168,7 +183,7 @@ impl Enable {
                 "token",
                 "blocked",
                 "CF_SENDING_TOKEN is not set.",
-                "Run cmail sending enable in a terminal to create one, or cmail config set CF_SENDING_TOKEN --stdin.",
+                &format!("Run {cmail} sending enable in a terminal to create one, or {cmail} config set CF_SENDING_TOKEN --stdin."),
             );
         }
         if !token {
@@ -176,7 +191,8 @@ impl Enable {
         } else if !missing.is_empty() {
             act("sending", "manual", "Not checked: Email Sending state needs DOMAIN and CF_ZONE_ID.", "");
         } else {
-            let cf = Cf::sending(config)?;
+            let mut cf = Cf::sending(config)?;
+            cf.set_cmail(cmail);
             let entries = list_before_write(ctx, &cf, zone)?;
             let state = find(&entries, domain).map_err(unchanged)?.map(|(_, enabled)| enabled);
             enabled = Some(state == Some(true));
@@ -302,9 +318,10 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
         }
     }
     ctx.result(&lines.join("\n"));
-    ctx.note(
-        "DNS can take 5–15 minutes to take effect; then test with cmail notify --subject \"cmail test\" \"it works\"",
-    );
+    ctx.note(&format!(
+        "DNS can take 5–15 minutes to take effect; then test with {} notify --subject \"cmail test\" \"it works\"",
+        cf.cmail()
+    ));
     Ok(())
 }
 
@@ -355,7 +372,7 @@ fn list_after_write(
     match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
         Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
-            ctx.warn(&sending_hint(error.status, &error.codes, domain));
+            ctx.warn(&sending_hint(error.status, &error.codes, domain, cf.cmail()));
             let reason = format!("Cloudflare API error: GET {path} (HTTP {}): {}", error.status, error.detail);
             die(unconfirmed(&reason, posted))
         }
@@ -643,7 +660,7 @@ fn policy(record: &str) -> Option<String> {
 
 /// Guided creation of the sending-only token. A candidate is accepted only after the
 /// subdomain list answers with it; nothing else uses it before then.
-fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str) -> Result<()> {
+fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str, cmail: &str) -> Result<()> {
     ctx.step("Cloudflare sending token");
     ctx.text(&format!(
         "Email Sending needs its own Cloudflare API token, separate from CLOUDFLARE_API_TOKEN
@@ -681,6 +698,7 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
         }
         let mut cf = Cf::sending(config)?;
         cf.set_token(&pasted);
+        cf.set_cmail(cmail);
         match cf.call(ctx, "GET", &path, None, None)? {
             Ok(_) => {
                 config.set("CF_SENDING_TOKEN", &pasted)?;
@@ -688,7 +706,7 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
                 return Ok(());
             }
             Err(error) if error.status == 401 || error.status == 403 => {
-                ctx.warn(&sending_hint(error.status, &error.codes, domain));
+                ctx.warn(&sending_hint(error.status, &error.codes, domain, cmail));
             }
             Err(error) => return cf.fail(ctx, "GET", &path, error),
         }

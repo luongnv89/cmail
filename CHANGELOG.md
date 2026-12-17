@@ -36,6 +36,12 @@
   lose each other's changes (#82). For example, two `cmail forward --save` runs
   could lose an inbox. The cmail-setup skill's `set_config.py` waits in the same
   way; cmail 0.7.0 and older do not.
+- With `--domain` for a domain that has its own file, the hints `notify` and
+  `sending enable` print after a Cloudflare error, and in the `sending enable`
+  plan, name that file: `cmail --config FILE config set CF_SENDING_TOKEN --stdin`
+  and `cmail --config FILE sending enable` (#124). Before, they printed a bare
+  `cmail ...` command that changed the default file, which belongs to another
+  domain. Without `--domain` the hints are unchanged.
 
 ## v0.7.0 — 2026-12-16
 
