@@ -181,8 +181,8 @@ starts; they were found by adding them one at a time to containers without any:
   Ubuntu package installed it still did not open. On 24.04 either column works.
 - The Wayland rows are a minimum: they come from headless Weston, which has no keyboard
   or pointer. A Wayland desktop may need more, such as `libxkbcommon`.
-- Without them the CLI still works. The window prints an error and exits 1, except
-  without `libxkbcommon-x11`, where it panics (exit 101).
+- Without them the CLI still works. The window prints an error that names the missing
+  library and exits 1.
 - All of this used software OpenGL. Homebrew's `mesa` with a real graphics card was
   not tried.
 

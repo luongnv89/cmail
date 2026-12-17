@@ -1,6 +1,7 @@
 //! Trial window for cmail: the addresses of the configured domain, as `cmail list` reports them.
 
 mod list;
+mod startup;
 
 use eframe::egui;
 use list::{Cli, Listing};
@@ -226,11 +227,18 @@ fn main() {
     };
     let for_app = outcome.clone();
     let app = move |cc: &eframe::CreationContext<'_>| App::new(&cc.egui_ctx, cli, args.screenshot, for_app);
-    let ran = eframe::run_native("cmail", options, Box::new(|cc| Ok(Box::new(app(cc)))));
+    let ran = startup::catch_startup(|started| {
+        let app = move |cc: &eframe::CreationContext<'_>| {
+            started();
+            Ok(Box::new(app(cc)) as Box<dyn eframe::App>)
+        };
+        eframe::run_native("cmail", options, Box::new(app))
+    });
     let result = match ran {
-        Err(error) => Err(format!("could not open the window: {error}")),
-        Ok(()) if !checking => return,
-        Ok(()) => outcome.lock().unwrap().take().unwrap_or(Err("closed before the screenshot".into())),
+        Err(error) => Err(error),
+        Ok(Err(error)) => Err(format!("could not open the window: {error}")),
+        Ok(Ok(())) if !checking => return,
+        Ok(Ok(())) => outcome.lock().unwrap().take().unwrap_or(Err("closed before the screenshot".into())),
     };
     match result {
         Ok(summary) => println!("{summary}"),
