@@ -134,22 +134,26 @@ pub fn literal(raw: &[u8], number: usize) -> Result<String> {
                 }
             }
             b'$' | b'`' => {
-                return config_error(format!(
-                    "line {number}: expansions/commands are not allowed; use literal KEY=value assignments"
-                ))
+                return config_error(
+                    Problem::new(format!("line {number}: expansions/commands are not allowed"))
+                        .next("; ", "use literal KEY=value assignments"),
+                )
             }
             _ => {
                 if state == Quote::None && b" \t;&|<>()~*?[]{}".contains(&ch) {
-                    return config_error(format!(
-                        "line {number}: quote spaces and remove shell syntax; use literal KEY=value assignments"
-                    ));
+                    return config_error(
+                        Problem::new(format!("line {number}: quote spaces and remove shell syntax"))
+                            .next("; ", "use literal KEY=value assignments"),
+                    );
                 }
                 out.push(ch);
             }
         }
     }
     if state != Quote::None {
-        return config_error(format!("line {number}: invalid quoting; check shell assignment syntax"));
+        return config_error(
+            Problem::new(format!("line {number}: invalid quoting")).next("; ", "check shell assignment syntax"),
+        );
     }
     Ok(String::from_utf8(out).expect("printable ASCII"))
 }

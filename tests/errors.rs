@@ -16,7 +16,7 @@ use cmail::sending::{Dmarc, Enable};
 use cmail::setup::{Setup, Stopped};
 use probe::Probe;
 use serde_json::json;
-use support::{Fixture, Scripted};
+use support::{Answer, Fixture, Scripted};
 
 const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -152,4 +152,23 @@ fn a_record_still_missing_at_the_time_limit_is_pending() {
     let said = prompts.scripted.transcript();
     assert!(said.iter().all(|line| !line.contains("still missing after")), "{said:?}");
     assert_eq!(fixture.writes(), []);
+}
+
+#[test]
+fn a_failure_after_the_request_was_sent_says_so_and_what_to_check() {
+    let fixture = Fixture::new(&format!("DOMAIN=example.com\nCF_ZONE_ID={ZONE}\nCF_SENDING_TOKEN=sending-token\n"));
+    let subdomains = format!("/zones/{ZONE}/email/sending/subdomains");
+    fixture.route_each(&format!("GET {subdomains}?per_page=50&page=1"), [json!([]), json!([{"enabled": true}])]);
+    fixture.route(&format!("POST {subdomains}"), json!({}));
+    fixture.route_raw("GET /dns-query?name=_dmarc.example.com&type=TXT", [json!({"Status": 3})]);
+    let prompts = Scripted::new([Answer::Yes]);
+    let enable = Enable::load(fixture.config_path(), Dmarc::Reject).unwrap();
+    let (code, message, next) = shown(enable.run_in(&Context::new(&prompts)).unwrap_err());
+    assert_eq!(code, 1);
+    assert_eq!(
+        message,
+        "Cloudflare returned a sending subdomain without a name — the onboarding request was sent but its result could not be confirmed"
+    );
+    assert!(next.unwrap().starts_with("check Compute > Email Service > Email Sending"));
+    assert_eq!(fixture.writes().len(), 1);
 }

@@ -9,7 +9,7 @@
 //! `Enable::load` reads the configuration, then `Enable::run_in` or `Enable::plan` does the work, so
 //! a program can refuse in between (the command line does, without a terminal).
 
-use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, Cf, Failure, ListError};
+use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, ApiError, Cf, Failure, ListError};
 use crate::config::{Config, Overrides};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
@@ -23,13 +23,6 @@ const DOH: &str = "https://cloudflare-dns.com/dns-query";
 
 /// Consecutive unreadable DoH answers the none-mode wait rides out before it stops.
 const DOH_RETRIES: u32 = 3;
-
-/// Ends a malformed-answer message before the POST.
-const UNCHANGED: &str = "nothing was changed";
-
-/// Ends a malformed-answer message after the POST: Cloudflare may already have onboarded
-/// DOMAIN (and, in reject mode, published `p=reject`).
-const UNCONFIRMED: &str = "the onboarding request was sent but its result could not be confirmed — check Compute > Email Service > Email Sending (and the _dmarc record) in the Cloudflare dashboard before rerunning";
 
 const NONE_EXPLANATION: &str = "Gmail \"Send mail as\" delivers through Google's servers, which can't sign with your domain's Cloudflare DKIM key, and your SPF only lists Cloudflare. That mail fails DMARC alignment; with `p=reject` receivers would bounce it. `p=none` only monitors. After Gmail removes third-party Send-as (January 2027), you can raise it to `p=quarantine` or `p=reject`.";
 
@@ -108,7 +101,7 @@ impl Enable {
         let cf = Cf::sending(&config)?;
         ctx.step(&format!("Cloudflare Email Sending: {domain}"));
         let entries = list_before_write(ctx, &cf, &zone)?;
-        if find(&entries, &domain, UNCHANGED)?.is_some_and(|(_, enabled)| enabled) {
+        if find(&entries, &domain).map_err(unchanged)?.is_some_and(|(_, enabled)| enabled) {
             ctx.result(&format!("sending already enabled for {domain}"));
             return Ok(());
         }
@@ -185,7 +178,7 @@ impl Enable {
         } else {
             let cf = Cf::sending(config)?;
             let entries = list_before_write(ctx, &cf, zone)?;
-            let state = find(&entries, domain, UNCHANGED)?.map(|(_, enabled)| enabled);
+            let state = find(&entries, domain).map_err(unchanged)?.map(|(_, enabled)| enabled);
             enabled = Some(state == Some(true));
             if state == Some(true) {
                 act("sending", "ready", &format!("sending already enabled for {domain}"), "");
@@ -266,16 +259,8 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
     let path = format!("/zones/{zone}/email/sending/subdomains");
     let posted = cf.call(ctx, "POST", &path, Some(&json!({"name": domain})), None)?;
     // From here on the write may have happened: every failure says so, with the POST's own answer.
-    let after = match &posted {
-        Ok(_) => UNCONFIRMED.to_string(),
-        Err(error) => format!(
-            "{UNCONFIRMED} (the onboarding POST itself answered HTTP {} with {})",
-            error.status,
-            codes_text(&error.codes)
-        ),
-    };
-    let entries = list_after_write(ctx, cf, zone, domain, &after)?;
-    let found = find(&entries, domain, &after)?;
+    let entries = list_after_write(ctx, cf, zone, domain, &posted)?;
+    let found = find(&entries, domain).map_err(|reason| Error::Fail(unconfirmed(&reason, &posted)))?;
     if let Err(error) = posted {
         if !found.is_some_and(|(_, enabled)| enabled) {
             return cf.fail(ctx, "POST", &path, error);
@@ -323,6 +308,28 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
     Ok(())
 }
 
+/// A malformed answer before the POST.
+fn unchanged(reason: String) -> Error {
+    Error::Fail(format!("{reason} — nothing was changed").into())
+}
+
+/// A failure after the POST: Cloudflare may already have onboarded DOMAIN (and, in reject mode,
+/// published `p=reject`).
+fn unconfirmed(reason: &str, posted: &std::result::Result<Value, ApiError>) -> Problem {
+    let problem = Problem::new(format!(
+        "{reason} — the onboarding request was sent but its result could not be confirmed"
+    ))
+    .next(" — ", "check Compute > Email Service > Email Sending (and the _dmarc record) in the Cloudflare dashboard before rerunning");
+    match posted {
+        Ok(_) => problem,
+        Err(error) => problem.then(format!(
+            " (the onboarding POST itself answered HTTP {} with {})",
+            error.status,
+            codes_text(&error.codes)
+        )),
+    }
+}
+
 /// The subdomain list before any write: a failure prints its usual hint and changes nothing.
 fn list_before_write(ctx: &Context<'_>, cf: &Cf, zone: &str) -> Result<Vec<Value>> {
     match cf.sending_subdomains(ctx, zone) {
@@ -332,24 +339,31 @@ fn list_before_write(ctx: &Context<'_>, cf: &Cf, zone: &str) -> Result<Vec<Value
             warn_transport(ctx, "GET");
             die(format!("Cloudflare request failed: GET {path} ({kind})"))
         }
-        Err(ListError::Malformed(reason)) => die(format!("{reason} — {UNCHANGED}")),
+        Err(ListError::Malformed(reason)) => Err(unchanged(reason)),
     }
 }
 
 /// The read-back after the POST: whatever fails, the message says the request was sent
-/// (`after`), because Cloudflare may already have onboarded DOMAIN.
-fn list_after_write(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str, after: &str) -> Result<Vec<Value>> {
+/// ([`unconfirmed`]), because Cloudflare may already have onboarded DOMAIN.
+fn list_after_write(
+    ctx: &Context<'_>,
+    cf: &Cf,
+    zone: &str,
+    domain: &str,
+    posted: &std::result::Result<Value, ApiError>,
+) -> Result<Vec<Value>> {
     match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
         Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
             ctx.warn(&sending_hint(error.status, &error.codes, domain));
-            die(format!("Cloudflare API error: GET {path} (HTTP {}): {} — {after}", error.status, error.detail))
+            let reason = format!("Cloudflare API error: GET {path} (HTTP {}): {}", error.status, error.detail);
+            die(unconfirmed(&reason, posted))
         }
         Err(ListError::Failed { path, failure: Failure::Transport(kind) }) => {
             warn_transport(ctx, "GET");
-            die(format!("Cloudflare request failed: GET {path} ({kind}) — {after}"))
+            die(unconfirmed(&format!("Cloudflare request failed: GET {path} ({kind})"), posted))
         }
-        Err(ListError::Malformed(reason)) => die(format!("{reason} — {after}")),
+        Err(ListError::Malformed(reason)) => die(unconfirmed(&reason, posted)),
     }
 }
 
@@ -361,20 +375,18 @@ pub(crate) fn failure_text(failure: &Failure) -> String {
 }
 
 /// The entry named DOMAIN (case-insensitive) and its enabled state. Missing fields stop
-/// with a clear message rather than being guessed; `after` says what was (not) changed.
-pub(crate) fn find<'a>(entries: &'a [Value], domain: &str, after: &str) -> Result<Option<(&'a Value, bool)>> {
+/// rather than being guessed: the error says what is malformed, and the caller adds what was changed.
+pub(crate) fn find<'a>(entries: &'a [Value], domain: &str) -> std::result::Result<Option<(&'a Value, bool)>, String> {
     let mut found = None;
     for entry in entries {
         let Some(name) = nonempty_str(&entry["name"]) else {
-            return die(format!("Cloudflare returned a sending subdomain without a name — {after}"));
+            return Err("Cloudflare returned a sending subdomain without a name".into());
         };
         if !name.eq_ignore_ascii_case(domain) {
             continue;
         }
         let Some(enabled) = entry["enabled"].as_bool() else {
-            return die(format!(
-                "Cloudflare returned the sending subdomain {name} without a valid enabled state — {after}"
-            ));
+            return Err(format!("Cloudflare returned the sending subdomain {name} without a valid enabled state"));
         };
         if found.is_none() || enabled {
             found = Some((entry, enabled));

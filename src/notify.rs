@@ -10,7 +10,7 @@
 use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
 use crate::config::{self, Config, Overrides};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Input, Problem, Result, Step};
+use crate::error::{config_error, die, usage, Input, Problem, Result, Step};
 use crate::sending::{failure_text, find, require_sending_token};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -256,7 +256,7 @@ fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str)
         }
     };
     // `find` stops on a malformed entry; here that only means the state is unknown.
-    match find(&entries, domain, ANYWAY) {
+    match find(&entries, domain) {
         Ok(Some((_, true))) => Ok(Onboarding::Enabled),
         Ok(_) => {
             ctx.warn(&format!(
@@ -264,11 +264,10 @@ fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str)
             ));
             Ok(Onboarding::Missing)
         }
-        Err(Error::Fail(message)) => {
-            ctx.warn(&format!("couldn't read the Email Sending list: {message}"));
+        Err(reason) => {
+            ctx.warn(&format!("couldn't read the Email Sending list: {reason} — {ANYWAY}"));
             Ok(Onboarding::Unknown)
         }
-        Err(other) => Err(other),
     }
 }
 
