@@ -25,6 +25,10 @@
   `.env-example.org`, also when their mode is not 600; the copy is private and
   the original is unchanged. `remove` deletes only the local file, after asking
   (or with `--yes`), and changes nothing at Cloudflare.
+- `cmail setup` checks that it can save the configuration before it contacts
+  Cloudflare or GoDaddy, and stops at step 2 with exit 1 when it cannot (#120).
+  Before, a complete configuration in a directory cmail could not write could
+  get as far as creating the Cloudflare zone and then fail to save its ID.
 - Programs that change the same configuration file at the same time no longer
   lose each other's changes (#82). For example, two `cmail forward --save` runs
   could lose an inbox. The cmail-setup skill's `set_config.py` waits in the same

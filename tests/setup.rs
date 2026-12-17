@@ -237,6 +237,34 @@ fn no_answer_stops_before_anything_is_sent() {
     assert_eq!(fixture.requests(), 0);
 }
 
+/// Gives a directory back its usual mode when dropped, even when the test fails.
+struct Writable(std::path::PathBuf);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[test]
+fn a_configuration_that_cannot_be_saved_stops_before_cloudflare_is_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = empty_account(CONFIG); // the token comes from the file, so step 3 saves nothing
+    let before = fixture.config();
+    let directory = fixture.config_path().parent().unwrap().to_path_buf();
+    let _writable = Writable(directory.clone());
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let prompts = Scripted::new([]);
+    let ctx = Context::new(&prompts);
+    let message = failure(setup(&fixture, &ctx));
+    assert!(message.starts_with("could not save the configuration"), "{message}");
+    assert_eq!((ctx.trail().step().as_str(), ctx.trail().nameservers()), (STEPS[1], Nameservers::NotReached));
+    assert_eq!(requests(&fixture.writes()), Vec::<&str>::new(), "no POST /zones before the stop");
+    assert_eq!(fixture.requests(), 0);
+    assert_eq!(fixture.config(), before);
+}
+
 #[test]
 fn the_plan_asks_nothing_and_changes_nothing() {
     let fixture = empty_account(&format!("{CONFIG}DRY_RUN=1\n"));

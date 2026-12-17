@@ -592,6 +592,19 @@ impl Config {
         self.save_named(locked, &zone.into_iter().chain([(key, value)]).collect::<Vec<_>>(), named)
     }
 
+    /// Check that the file can be saved, without changing it: create and remove a file beside it, as
+    /// a save does. Setup calls this before it changes anything outside cmail, which it must record.
+    /// It takes no lock, so another program may still change the file before the next save.
+    pub fn check_saveable(&self) -> Result<()> {
+        if try_write(&self.path).is_err() {
+            return die(Problem::new("could not save the configuration")
+                .next(" — ", "check file/directory permissions and disk space, then re-run ")
+                .step(Step::Setup)
+                .and("; nothing was changed at Cloudflare or your registrar"));
+        }
+        Ok(())
+    }
+
     /// Read the file and keep other programs from writing to it until the result is saved or dropped.
     pub fn lock(&self) -> Result<Locked> {
         Locked::open(&self.path)
@@ -712,6 +725,14 @@ pub fn with_settings(current: &[u8], changes: &[(&str, &str)]) -> Vec<u8> {
         out.extend_from_slice(format!("{key}='{}'\n", value.replace('\'', "'\\''")).as_bytes());
     }
     out
+}
+
+/// Create and remove the kind of file [`write_settings`] replaces `path` with. Its name is unique,
+/// so no lock is needed.
+fn try_write(path: &Path) -> std::io::Result<()> {
+    let tmp = temp_path(path.parent().unwrap_or(Path::new("/")));
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    fs::remove_file(&tmp)
 }
 
 /// Atomically replace settings, for the holder of the lock: the other lines are copied.
@@ -1036,6 +1057,22 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         let reread = read_file(&path).unwrap();
         assert!(reread.contains(&("GDDY_PAT".into(), "it's secret".into())));
+    }
+
+    #[test]
+    fn a_save_check_leaves_the_directory_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "DOMAIN=example.com\n");
+        let config = Config { path: path.clone(), values: HashMap::new() };
+        config.check_saveable().unwrap();
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["config"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "DOMAIN=example.com\n");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let unsaveable = config.check_saveable();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let Err(Error::Fail(problem)) = unsaveable else { panic!("expected a failure, got {unsaveable:?}") };
+        assert!(problem.message.starts_with("could not save the configuration"), "{}", problem.message);
     }
 
     #[test]
