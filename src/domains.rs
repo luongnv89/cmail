@@ -101,12 +101,25 @@ fn state_of(path: &Path, named: Option<&str>) -> (String, State, Option<Problem>
     }
 }
 
-/// The file that commands use for this domain, if it has one.
-fn configured(default: &Path, domain: &str) -> Option<PathBuf> {
-    if config::saved_for(default, domain) {
-        return Some(default.to_path_buf());
+/// The file that commands use for this domain, if it has one. A default file that cannot be read may
+/// be for this domain, so it is an error.
+fn configured(default: &Path, domain: &str) -> Result<Option<PathBuf>> {
+    if config::exists_or_link(default) {
+        let saved = config::read_file(default).map_err(|error| about(error, default.display()))?;
+        if config::value_of(&saved, "DOMAIN").eq_ignore_ascii_case(domain) {
+            return Ok(Some(default.to_path_buf()));
+        }
     }
-    config::domain_path(default, domain).filter(|path| config::exists_or_link(path))
+    Ok(config::domain_path(default, domain).filter(|path| config::exists_or_link(path)))
+}
+
+/// A configuration error that says which of several files it is about.
+fn about(error: Error, what: impl std::fmt::Display) -> Error {
+    match error {
+        Error::Config(problem) => Error::Config(problem.about(what)),
+        Error::Fail(problem) => Error::Fail(problem.about(what)),
+        other => other,
+    }
 }
 
 /// The lowercase domain and the path of its own file.
@@ -129,8 +142,8 @@ pub struct Added {
 /// Give a domain a file of its own from the template, with only its `DOMAIN` set.
 pub fn add(default: &Path, domain: &str) -> Result<Added> {
     let (domain, path) = named(default, domain)?;
-    if let Some(path) = configured(default, &domain) {
-        config::read_file(&path)?;
+    if let Some(path) = configured(default, &domain)? {
+        config::read_file(&path).map_err(|error| about(error, path.display()))?;
         return Ok(Added { domain, path, created: false });
     }
     let body = config::with_settings(config::TEMPLATE.as_bytes(), &[("DOMAIN", &domain)]);
@@ -154,27 +167,18 @@ pub fn import(default: &Path, sources: &[PathBuf]) -> Result<Vec<Imported>> {
     let mut imported: Vec<Imported> = Vec::new();
     let mut files = Vec::new();
     for source in sources {
-        let about = |problem: Problem| problem.about(format!("nothing was imported — {}", source.display()));
-        let (bytes, mode, domain) = checked(source).map_err(|error| match error {
-            Error::Config(problem) => Error::Config(about(problem)),
-            other => other,
-        })?;
-        let (domain, path) = named(default, &domain)?;
-        if let Some(existing) = configured(default, &domain) {
-            return die(about(format!("{domain} is already configured in {}", existing.display()).into()));
-        }
-        if let Some(other) = imported.iter().find(|other| other.domain == domain) {
-            return die(about(format!("{} is for {domain} too", other.source.display()).into()));
-        }
-        files.push((path.clone(), bytes));
-        imported.push(Imported { source: source.clone(), domain, path, mode });
+        let (file, bytes) = checked(default, source, &imported)
+            .map_err(|error| about(error, format!("nothing was imported — {}", source.display())))?;
+        files.push((file.path.clone(), bytes));
+        imported.push(file);
     }
     config::create_files(&files)?;
     Ok(imported)
 }
 
-/// The content, mode and `DOMAIN` of a file that commands would accept at mode 600.
-fn checked(source: &Path) -> Result<(Vec<u8>, u32, String)> {
+/// Where a file goes, and its content. It must be one that commands would accept at mode 600, for a
+/// domain that has no file yet.
+fn checked(default: &Path, source: &Path, imported: &[Imported]) -> Result<(Imported, Vec<u8>)> {
     let (bytes, mode) = config::read_owned(source)?;
     let saved = config::parse(&bytes)?;
     for (key, value) in &saved {
@@ -182,10 +186,18 @@ fn checked(source: &Path) -> Result<(Vec<u8>, u32, String)> {
             return config_error(format!("{key} has an invalid value"));
         }
     }
-    match config::value_of(&saved, "DOMAIN") {
-        "" => config_error("DOMAIN is required"),
-        domain => Ok((bytes, mode, domain.to_string())),
+    let domain = config::value_of(&saved, "DOMAIN");
+    if domain.is_empty() {
+        return config_error("DOMAIN is required");
     }
+    let (domain, path) = named(default, domain)?;
+    if let Some(existing) = configured(default, &domain)? {
+        return die(format!("{domain} is already configured in {}", existing.display()));
+    }
+    if let Some(other) = imported.iter().find(|other| other.domain == domain) {
+        return die(format!("{} is for {domain} too", other.source.display()));
+    }
+    Ok((Imported { source: source.to_path_buf(), domain, path, mode }, bytes))
 }
 
 /// Delete the domain's own file, never the default one, and return its path. Unless the user has

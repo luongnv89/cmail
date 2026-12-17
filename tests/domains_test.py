@@ -392,6 +392,15 @@ class Domains(unittest.TestCase):
         self.assertIn(f'already configured in {self.own}', self.domains('import', good, code=1))
         self.assertEqual(self.files(), before)
 
+    def test_domains_add_and_import_report_a_default_file_they_cannot_read(self):
+        # It may be for the same domain, and then the new file would never be used.
+        self.private(self.home / '.env-example.org', config('example.org', 'token-org'))
+        self.default.chmod(0o644)
+        for args in (('add', 'example.com'), ('add', 'example.org'), ('import', '.env-example.org')):
+            with self.subTest(args=args):
+                self.assertIn(f'{self.default}: selected config must have mode 600', self.domains(*args, code=3))
+                self.assertFalse(self.own.parent.exists())
+
     def test_domains_remove_deletes_only_the_local_file(self):
         self.private(self.own, config('example.org', 'token-org'))
         self.private(self.own.with_name('example.net.env'), config('example.net', 'token-net'))

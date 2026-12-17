@@ -1088,4 +1088,16 @@ mod tests {
         assert!(field_valid("CF_SENDING_TOKEN", "abc_DEF-123"));
         assert!(!field_valid("CF_SENDING_TOKEN", "a\tb"));
     }
+
+    #[test]
+    fn files_are_created_together_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join("domains").join(name);
+        create_files(&[(at("b.env"), b"old".to_vec())]).unwrap();
+        // The second file appears after the checks, as another program could make it.
+        let files = [(at("a.env"), b"new".to_vec()), (at("b.env"), b"new".to_vec()), (at("c.env"), b"new".to_vec())];
+        assert!(create_files(&files).is_err());
+        assert!(!exists_or_link(&at("a.env")) && !exists_or_link(&at("c.env")));
+        assert_eq!(fs::read(at("b.env")).unwrap(), b"old");
+    }
 }
