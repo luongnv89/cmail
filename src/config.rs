@@ -54,6 +54,11 @@ fn chosen_path(cli: Option<&str>) -> Option<String> {
     cli.map(str::to_string).or_else(|| nonempty_env("CMAIL_CONFIG")).or_else(|| nonempty_env("ENV_FILE"))
 }
 
+/// Whether the user chose a file, with `--config` or the environment.
+pub fn is_chosen(cli: Option<&str>) -> bool {
+    chosen_path(cli).is_some()
+}
+
 /// `--config` > `CMAIL_CONFIG` > `ENV_FILE` > `${XDG_CONFIG_HOME:-~/.config}/cmail/.env`.
 /// Relative paths resolve against the working directory. Empty values count as unset.
 pub fn resolve_path(cli: Option<&str>) -> PathBuf {
@@ -82,13 +87,23 @@ fn absolute(path: PathBuf) -> PathBuf {
     }
 }
 
-/// The file of its own that `domain` has, when the user chose no file: `None` means the one
-/// [`resolve_path`] selects.
-pub fn resolve_domain(cli: Option<&str>, domain: &str) -> Option<PathBuf> {
-    if chosen_path(cli).is_some() {
-        return None;
+/// Where the settings of `domain` belong when the user chose no file: in the default file if it is for
+/// this domain, or for none yet, and otherwise in the domain's own file, which may not exist.
+pub fn home_path(domain: &str) -> PathBuf {
+    let default = default_path();
+    if let Some(own) = own_file(&default, domain) {
+        return own;
     }
-    own_file(&resolve_path(None), domain)
+    let of_another = read_file(&default).is_ok_and(|saved| {
+        let saved = value_of(&saved, "DOMAIN");
+        !saved.is_empty() && !saved.eq_ignore_ascii_case(domain)
+    });
+    domain_path(&default, domain).filter(|_| of_another).unwrap_or(default)
+}
+
+/// Whether `path` is in `domains/` beside the default file.
+pub fn is_own_file(path: &Path) -> bool {
+    path.parent() == Some(&default_path().with_file_name("domains"))
 }
 
 /// Where `domain` is configured apart from the default file: `domains/<domain>.env` beside it, lowercase.
@@ -110,6 +125,35 @@ pub fn saved_for(path: &Path, domain: &str) -> bool {
     read_file(path).is_ok_and(|saved| value_of(&saved, "DOMAIN").eq_ignore_ascii_case(domain))
 }
 
+/// A configuration file, and the domain to use it for when that is given apart from it.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub path: PathBuf,
+    pub domain: Option<String>,
+}
+
+impl From<PathBuf> for Source {
+    fn from(path: PathBuf) -> Source {
+        Source { path, domain: None }
+    }
+}
+
+impl Source {
+    pub fn overrides(&self) -> Overrides {
+        Overrides { domain: self.domain.clone(), ..Overrides::default() }
+    }
+}
+
+/// The environment variables that change what a file says in a run with these overrides, by name.
+pub fn exported(path: &Path, overrides: &Overrides) -> Vec<&'static str> {
+    match (Config::read(path.into(), overrides), Config::merge(path.into(), unset(), overrides)) {
+        (Ok(used), Ok(saved)) => {
+            KEYS.into_iter().filter(|key| std::env::var_os(key).is_some() && used.get(key) != saved.get(key)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The value of `key` among a file's assignments; empty when it has none.
 pub fn value_of<'a>(saved: &'a [(String, String)], key: &str) -> &'a str {
     saved.iter().find(|(k, _)| k == key).map(|(_, value)| value.as_str()).unwrap_or_default()
@@ -128,6 +172,11 @@ pub struct Overrides {
 pub struct Config {
     pub path: PathBuf,
     values: HashMap<&'static str, Option<String>>,
+}
+
+/// Every setting without a value.
+fn unset() -> HashMap<&'static str, Option<String>> {
+    KEYS.into_iter().map(|key| (key, None)).collect()
 }
 
 /// Whether anything has this name, a broken symlink included.
@@ -407,7 +456,7 @@ impl Config {
 
     /// What the file itself says, with defaults but without the environment.
     pub fn saved(path: PathBuf) -> Result<Config> {
-        Config::merge(path, KEYS.into_iter().map(|key| (key, None)).collect(), &Overrides::default())
+        Config::merge(path, unset(), &Overrides::default())
     }
 
     fn merge(
@@ -737,14 +786,16 @@ pub fn delete_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `cmail config init`: create a private template; keep an existing file.
-pub fn init(path: &Path) -> Result<String> {
+/// Create a private template, for `domain` if given. False when there is a file already, which is kept.
+pub fn init(path: &Path, domain: Option<&str>) -> Result<bool> {
     if exists_or_link(path) {
         read_file(path)?;
-        return Ok(format!("Configuration already exists: {}", path.display()));
+        return Ok(false);
     }
-    create_files(&[(path.to_path_buf(), TEMPLATE.into())])?;
-    Ok(format!("Created private configuration: {}\nNext: cmail setup", path.display()))
+    let domain = domain.map(str::to_ascii_lowercase);
+    let settings: Vec<(&str, &str)> = domain.iter().map(|domain| ("DOMAIN", domain.as_str())).collect();
+    create_files(&[(path.to_path_buf(), with_settings(TEMPLATE.as_bytes(), &settings))])?;
+    Ok(true)
 }
 
 /// Setup-only creation and permission repair (the old `env_init`).

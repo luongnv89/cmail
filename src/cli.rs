@@ -22,6 +22,7 @@ Exit codes: 0 success, 1 provider or runtime failure, 2 invalid arguments,
 const SETUP_ABOUT: &str = "\
 Configure receiving for a domain at any registrar. Run in a terminal.
 By default you update nameservers at your registrar yourself; cmail prints them.
+With --domain, a further domain gets a configuration file of its own.
 Elapsed time includes user input, provider requests, and verification waits.";
 
 const FORWARD_ABOUT: &str = "\
@@ -48,8 +49,8 @@ for it in public DNS and never onboards while it is missing.";
 
 const DOMAINS_ABOUT: &str = "\
 Manage the configuration files on this computer: the default one and one for
-each further domain, ~/.config/cmail/domains/<domain>.env. setup, list and
-forward use a domain's own file with --domain. Never contacts Cloudflare.";
+each further domain, ~/.config/cmail/domains/<domain>.env. The other commands
+use a domain's own file with --domain. Never contacts Cloudflare.";
 
 const DOMAINS_IMPORT_ABOUT: &str = "\
 Copy existing configuration files, such as .env-example.org from a checkout,
@@ -95,6 +96,9 @@ pub struct Global {
     /// Select private configuration (default: CMAIL_CONFIG, ENV_FILE, then ~/.config/cmail/.env)
     #[arg(short = 'c', long, global = true, value_name = "PATH", value_parser = NonEmptyStringValueParser::new())]
     pub config: Option<String>,
+    /// Domain to use, with its own configuration file if it has one (default: DOMAIN setting)
+    #[arg(long, global = true, value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
+    pub domain: Option<String>,
     /// Report format (default: CMAIL_FORMAT or text)
     #[arg(short = 'f', long, global = true, value_enum, value_name = "FORMAT")]
     pub format: Option<Format>,
@@ -169,11 +173,7 @@ pub enum Command {
     #[command(
         long_about = "Read-only list of every address on a domain, where it forwards, and the catch-all rule.\nUse --format json for scripts."
     )]
-    List {
-        /// Domain to list (default: DOMAIN setting); uses its own configuration file when it has one
-        #[arg(long, value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
-        domain: Option<String>,
-    },
+    List,
     /// Change where an existing address forwards
     #[command(long_about = FORWARD_ABOUT)]
     Forward(ForwardArgs),
@@ -218,9 +218,6 @@ pub enum Command {
 
 #[derive(Args, Debug, Default)]
 pub struct SetupArgs {
-    /// Domain name (default: DOMAIN setting)
-    #[arg(long, value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
-    pub domain: Option<String>,
     /// Registrar handling (default: REGISTRAR setting, else manual). godaddy opts in to gddy
     /// automation: nameserver changes need confirmation; domain purchase is offered only in
     /// this mode and needs the domain typed at a terminal
@@ -252,9 +249,6 @@ pub struct ForwardArgs {
     /// Changes no rule; EMAIL may still be unverified
     #[arg(long, value_name = "EMAIL", conflicts_with = "destination", value_parser = NonEmptyStringValueParser::new())]
     pub save: Option<String>,
-    /// Domain of the address (default: DOMAIN setting)
-    #[arg(long, value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
-    pub domain: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -329,7 +323,7 @@ pub enum DomainsCommand {
     Add {
         /// Domain name, such as example.org
         #[arg(value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
-        domain: String,
+        name: String,
     },
     /// Copy existing configuration files, such as .env-example.org
     #[command(long_about = DOMAINS_IMPORT_ABOUT)]
@@ -343,7 +337,7 @@ pub enum DomainsCommand {
     Remove {
         /// Domain whose file is deleted
         #[arg(value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
-        domain: String,
+        name: String,
         /// Delete without asking
         #[arg(short = 'y', long)]
         yes: bool,
@@ -517,6 +511,9 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
     if cli.global.config.is_some() && matches!(command, Some(Command::Domains { .. })) {
         return fail("domains works on the default configuration and the files in domains/ beside it, not on --config");
     }
+    if cli.global.domain.is_some() && matches!(command, Some(Command::Domains { .. } | Command::Completion { .. })) {
+        return fail(&format!("{command_path} does not accept --domain"));
+    }
     if let Some(Command::Config { command: Some(ConfigCommand::Set { value, stdin, .. }) }) = command {
         if !stdin && value.is_none() {
             return fail("config set needs KEY and VALUE, or KEY --stdin");
@@ -533,7 +530,7 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
             command,
             None | Some(
                 Command::Status
-                    | Command::List { .. }
+                    | Command::List
                     | Command::Doctor { .. }
                     | Command::Setup(_)
                     | Command::Sending { command: Some(SendingCommand::Enable(_)) }

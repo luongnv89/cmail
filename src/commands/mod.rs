@@ -9,54 +9,139 @@ mod sending;
 mod setup;
 mod status;
 
-use crate::cli::{self, Command, Invocation, SendingCommand, Shell};
-use crate::config;
+use crate::cli::{self, Command, ConfigCommand, Global, Invocation, SendingCommand, Shell};
+use crate::config::{self, Config, Overrides, Source};
 use crate::context::Context;
-use crate::error::Result;
+use crate::error::{config_error, Problem, Result};
 use crate::ui::Ui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// The configuration file of this run, and how messages name this program. They repeat --config for
-/// a domain's own file, because the same command without it would use the default file; a file the
-/// user chose is repeated only by forward.
-pub fn select(cli: &cli::Cli) -> (PathBuf, String) {
+/// The configuration file and domain of this run, and how messages name this program. They repeat
+/// --config for a domain's own file, because the same command without it would use the default file; a
+/// file the user chose is repeated only by forward.
+pub fn select(cli: &cli::Cli) -> (Source, String) {
+    let Global { config: chosen, domain, .. } = &cli.global;
     if let Some(Command::Domains { .. }) = &cli.command {
-        return (config::default_path(), "cmail".into()); // it manages the files there, whatever file is chosen
+        return (config::default_path().into(), "cmail".into()); // it manages the files there, whatever file is chosen
     }
-    let chosen = cli.global.config.as_deref();
     let with = |path: &str| format!("cmail --config {}", cmail::forward::quoted(path));
-    let domain = match &cli.command {
-        Some(Command::Setup(args)) => args.domain.as_deref(),
-        Some(Command::List { domain }) => domain.as_deref(),
-        Some(Command::Forward(args)) => args.domain.as_deref(),
-        _ => None,
+    let chosen = chosen.as_deref();
+    let path = match domain {
+        Some(domain) if !config::is_chosen(chosen) => domain_file(cli.command.as_ref(), domain),
+        _ => config::resolve_path(chosen),
     };
-    if let Some(own) = domain.and_then(|domain| config::resolve_domain(chosen, domain)) {
-        let program = with(&own.display().to_string());
-        return (own, program);
-    }
     let program = match (&cli.command, chosen) {
         (Some(Command::Forward(_)), Some(path)) => with(path),
+        (_, None) if domain.is_some() && config::is_own_file(&path) => with(&path.display().to_string()),
         _ => "cmail".into(),
     };
-    (config::resolve_path(chosen), program)
+    (Source { path, domain: domain.clone() }, program)
 }
 
-pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: PathBuf) -> Result<()> {
-    let Some(command) = &invocation.cli.command else { return status::default_list(ctx, ui, path) };
+/// The file for `domain`. If it has none, commands that only look at Cloudflare or change a rule there
+/// use the token in the default file, and so does a preview of setup, which creates no file.
+fn domain_file(command: Option<&Command>, domain: &str) -> PathBuf {
+    let home = config::home_path(domain);
+    let any_token = match command {
+        None | Some(Command::List | Command::Status | Command::Forward(_)) => true,
+        Some(Command::Setup(args)) => {
+            let default = || Config::read(config::default_path(), &Overrides::default());
+            args.dry_run || default().is_ok_and(|config| config.get("DRY_RUN") == "1")
+        }
+        _ => false,
+    };
+    if any_token && !config::exists_or_link(&home) {
+        return config::default_path();
+    }
+    home
+}
+
+/// Refuse a command that needs the settings of a domain that has no file.
+fn require_file(command: &Command, source: &Source) -> Result<()> {
+    let needed = matches!(
+        command,
+        Command::SendAs
+            | Command::Sending { .. }
+            | Command::Notify(_)
+            | Command::Config { command: Some(ConfigCommand::Show | ConfigCommand::Check | ConfigCommand::Set { .. }) }
+    );
+    match &source.domain {
+        Some(domain) if needed && config::is_own_file(&source.path) && !config::exists_or_link(&source.path) => {
+            let domain = domain.to_ascii_lowercase();
+            config_error(Problem::new(format!("{domain} has no configuration file")).next(
+                " — ",
+                format!("create it with cmail domains add {domain}, or run cmail setup --domain {domain}"),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What setup says when `domain` has no file yet: the file it creates, or the one a preview uses instead.
+fn file_note(path: &Path, domain: &str) -> Option<String> {
+    let (home, default) = (config::home_path(domain), config::default_path());
+    if home == default || config::exists_or_link(&home) {
+        return None;
+    }
+    let (domain, default) = (domain.to_ascii_lowercase(), default.display());
+    Some(if path == home {
+        format!("{domain} gets its own configuration file; {default} is not changed")
+    } else {
+        let home = home.display();
+        format!("{domain} has no configuration file yet, so this preview uses {default}; cmail setup creates {home} and asks for the inbox and token")
+    })
+}
+
+/// Name the exported variables that go before a domain's file: with several domains, one that is meant
+/// for another domain is easy to miss.
+fn warn_exported(ui: &Ui, command: Option<&Command>, source: &Source) {
+    let overrides = match command {
+        Some(Command::Setup(args)) => setup::overrides(source.domain.clone(), args),
+        Some(Command::Domains { .. } | Command::Completion { .. }) => return,
+        Some(Command::Config {
+            command: Some(ConfigCommand::Init | ConfigCommand::Set { .. } | ConfigCommand::Path),
+        }) => return,
+        _ if !config::exists_or_link(&source.path) => return,
+        _ => source.overrides(),
+    };
+    let default_for =
+        |domain: &String| source.path == config::default_path() && config::saved_for(&source.path, domain);
+    if !config::is_own_file(&source.path) && !source.domain.as_ref().is_some_and(default_for) {
+        return;
+    }
+    let names = config::exported(&source.path, &overrides);
+    if !names.is_empty() {
+        let (are, them) = if names.len() == 1 { ("is", "it") } else { ("are", "them") };
+        ui.warn(&format!(
+            "{} {are} exported and used instead of the value in {}; unset {them} to use that file alone",
+            names.join(", "),
+            source.path.display()
+        ));
+    }
+}
+
+pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source) -> Result<()> {
+    let command = invocation.cli.command.as_ref();
+    command.map_or(Ok(()), |command| require_file(command, &path))?;
+    warn_exported(ui, command, &path);
+    let Some(command) = command else { return status::default_list(ctx, ui, path) };
     match command {
-        Command::Setup(args) => setup::setup(ctx, ui, path, args),
+        Command::Setup(args) => {
+            let chosen = config::is_chosen(invocation.cli.global.config.as_deref());
+            let file_note = path.domain.as_deref().filter(|_| !chosen).and_then(|domain| file_note(&path.path, domain));
+            setup::setup(ctx, ui, path, file_note, args)
+        }
         Command::Status => status::status(ctx, ui, path),
-        Command::List { domain } => status::list(ctx, ui, path, domain.clone()),
+        Command::List => status::list(ctx, ui, path),
         Command::Forward(args) => forward::forward(ctx, path, args, &ui.options.program),
         Command::Doctor { offline } => doctor::doctor(ctx, ui, path, *offline),
-        Command::SendAs => setup::send_as(path).and_then(|guide| setup::guide(ctx, &guide)),
+        Command::SendAs => setup::send_as(path).and_then(|guide| setup::guide(ctx, ui, &guide)),
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),
         Command::Notify(args) => notify::notify(ctx, ui, path, args),
         Command::Config { command: Some(sub) } => config_cmd::run(ui, sub, path),
         Command::Config { command: None } => Ok(()),
-        Command::Domains { command: Some(sub) } => domains::run(ctx, ui, sub, &path),
+        Command::Domains { command: Some(sub) } => domains::run(ctx, ui, sub, &path.path),
         Command::Domains { command: None } => Ok(()),
         Command::Completion { shell } => {
             completion(*shell);

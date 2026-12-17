@@ -1,6 +1,7 @@
 //! `cmail notify` on the command line; the command itself is [`cmail::notify`].
 
 use crate::cli::NotifyArgs;
+use crate::config::Source;
 use crate::context::Context;
 use crate::error::{usage, Error, Result};
 use crate::output::envelope;
@@ -8,12 +9,11 @@ use crate::term;
 use crate::ui::Ui;
 use cmail::notify::{Notify, Options};
 use serde_json::json;
-use std::path::PathBuf;
 
 /// Largest message body read from stdin, in bytes (well under Cloudflare's 25 MiB).
 const MAX_BODY: usize = 256 * 1024;
 
-pub fn notify(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &NotifyArgs) -> Result<()> {
+pub fn notify(ctx: &Context<'_>, ui: &Ui, source: Source, args: &NotifyArgs) -> Result<()> {
     // Arguments first (exit 2), then the body (exit 3), then configuration (exit 3):
     // each refusal comes before any provider request.
     if args.stdin && term::stdin_is_tty() {
@@ -24,7 +24,7 @@ pub fn notify(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &NotifyArgs) -> R
         Some(message) => message.clone(),
         None => read_body(ui)?,
     };
-    let message = Notify::load(path, options, text)?;
+    let message = Notify::load(source, options, text)?;
     let sent = message.run_in(ctx)?;
     if ui.options.json {
         let data = json!({"message_id": sent.message_id, "delivered": sent.delivered, "queued": sent.queued});

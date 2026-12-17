@@ -1,6 +1,7 @@
 //! `cmail sending enable` at a terminal; the command itself is [`cmail::sending`].
 
 use crate::cli::{self, SendingEnableArgs};
+use crate::config::Source;
 use crate::context::Context;
 use crate::error::{usage, Result};
 use crate::output::{checks_json, checks_text, envelope};
@@ -8,7 +9,6 @@ use crate::term;
 use crate::ui::Ui;
 use cmail::sending::{Dmarc, DmarcState, Enable, Plan};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 /// Without a terminal in auto mode: the Send-as question has no answer either.
 const NON_TTY_AUTO: &str = "sending enable requires terminal input: it may ask about Gmail Send-as (pass --dmarc none or --dmarc reject) and asks you to confirm; run it interactively, or add --dry-run to preview";
@@ -17,13 +17,13 @@ const NON_TTY_AUTO: &str = "sending enable requires terminal input: it may ask a
 const NON_TTY: &str =
     "sending enable requires terminal input to confirm the change — run it in a terminal, or add --dry-run";
 
-pub fn enable(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SendingEnableArgs) -> Result<()> {
+pub fn enable(ctx: &Context<'_>, ui: &Ui, source: Source, args: &SendingEnableArgs) -> Result<()> {
     let dmarc = match args.dmarc {
         cli::Dmarc::Auto => Dmarc::Auto,
         cli::Dmarc::Monitor => Dmarc::Monitor,
         cli::Dmarc::Reject => Dmarc::Reject,
     };
-    let enable = Enable::load(path, dmarc)?;
+    let enable = Enable::load(source, dmarc)?;
     if args.dry_run || enable.dry_run() {
         print_plan(ui, &enable.plan(ctx)?);
         return Ok(());

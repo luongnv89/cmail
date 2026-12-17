@@ -8,12 +8,11 @@
 //! `Notify::run_in` sends, so a program can read the text in between (the command line reads stdin).
 
 use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
-use crate::config::{self, Config, Overrides};
+use crate::config::{self, Config, Source};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Input, Problem, Result, Step};
 use crate::sending::{failure_text, find, require_sending_token};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 const DEFAULT_SUBJECT: &str = "cmail notification";
 
@@ -91,7 +90,7 @@ pub struct Sent {
 }
 
 impl Notify {
-    pub fn load(path: PathBuf, options: Options, text: String) -> Result<Notify> {
+    pub fn load(source: impl Into<Source>, options: Options, text: String) -> Result<Notify> {
         if text.trim().is_empty() {
             return config_error(
                 Problem::new("the message is empty")
@@ -100,7 +99,8 @@ impl Notify {
                     .then("; nothing was sent"),
             );
         }
-        let config = Config::load(path, &Overrides::default())?;
+        let source = source.into();
+        let config = Config::load(source.path.clone(), &source.overrides())?;
         let domain = config.get("DOMAIN").to_string();
         if domain.is_empty() {
             let problem = Problem::new("DOMAIN is required");

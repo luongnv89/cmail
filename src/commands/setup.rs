@@ -2,7 +2,7 @@
 //! and [`cmail::send_as`]. How results look and what to do after a stop are worded here.
 
 use crate::cli::SetupArgs;
-use crate::config::{Config, Overrides};
+use crate::config::{Config, Overrides, Source};
 use crate::context::{Context, Nameservers, Trail};
 use crate::error::{config_error, die, usage, Error, Result};
 use crate::output::{self, checks_json, checks_text, envelope};
@@ -12,7 +12,6 @@ use crate::ui::Ui;
 use cmail::send_as::SendAs;
 use cmail::setup::{Plan, Setup, Stopped};
 use serde_json::json;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Printed once when setup stops early, including interrupts. Never holds
@@ -69,11 +68,12 @@ fn stopped(trail: &Trail, ui: &Ui) -> String {
     }
 }
 
-pub fn setup(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Result<()> {
+/// `file_note` says which file a domain without one gets; it prints once nothing refuses the run.
+pub fn setup(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, args: &SetupArgs) -> Result<()> {
     ctx.step_silently("Configuration file");
     let trail = Arc::clone(ctx.trail());
     ui.on_interrupt(Some(Box::new(move |ui| ui.always(&stopped(&trail, ui)))));
-    let result = run(ctx, ui, path, args);
+    let result = run(ctx, ui, source, file_note, args);
     ui.on_interrupt(None);
     match result {
         Ok(()) => Ok(()),
@@ -86,6 +86,16 @@ pub fn setup(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Res
     }
 }
 
+/// What the options of this run replace in the configuration.
+pub fn overrides(domain: Option<String>, args: &SetupArgs) -> Overrides {
+    Overrides {
+        domain,
+        destination: args.destination.clone(),
+        addresses: args.addresses.clone(),
+        registrar: args.registrar.map(|r| r.as_str().to_string()),
+    }
+}
+
 /// The configuration cannot be read: say why, then what to correct.
 fn unreadable(ctx: &Context<'_>, ui: &Ui, error: &Error, advice: &str) -> Result<()> {
     ui.report(error);
@@ -93,14 +103,8 @@ fn unreadable(ctx: &Context<'_>, ui: &Ui, error: &Error, advice: &str) -> Result
     Err(Error::Exit(3))
 }
 
-fn run(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Result<()> {
-    let overrides = Overrides {
-        domain: args.domain.clone(),
-        destination: args.destination.clone(),
-        addresses: args.addresses.clone(),
-        registrar: args.registrar.map(|r| r.as_str().to_string()),
-    };
-    let setup = match Setup::load(path, overrides) {
+fn run(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, args: &SetupArgs) -> Result<()> {
+    let setup = match Setup::load(source.path, overrides(source.domain, args)) {
         Ok(setup) => setup,
         Err(error) => {
             let advice = "cmail: could not load config; correct the selected private configuration.\n";
@@ -108,6 +112,7 @@ fn run(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Result<()
         }
     };
     if args.dry_run || setup.dry_run() {
+        file_note.iter().for_each(|text| ui.log(text));
         print_plan(ctx, ui, &setup.plan(ctx)?);
         return Ok(());
     }
@@ -121,6 +126,7 @@ fn run(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Result<()
     if config.registrar() == "godaddy" && ui.options.no_browser && config.get("GDDY_PAT").is_empty() {
         return config_error("--no-browser setup requires an existing GDDY_PAT to prevent automatic GoDaddy OAuth");
     }
+    file_note.iter().for_each(|text| ui.log(text));
     let config = match setup.run_in(ctx) {
         Ok(config) => config,
         Err(Stopped::Failed(error)) => return Err(error),
@@ -172,7 +178,8 @@ impl Screen<'_> {
         println!(
         "Test it: from a DIFFERENT mailbox (not {dest}), send to {first}@{domain} and check delivery (including Spam)."
     );
-        println!("Delivery is not verified automatically. Sending is optional: cmail send-as");
+        let cmail = &self.ui.options.program;
+        println!("Delivery is not verified automatically. Sending is optional: {cmail} send-as");
     }
 }
 
@@ -196,17 +203,18 @@ fn print_plan(ctx: &Context<'_>, ui: &Ui, plan: &Plan) {
     }
 }
 
-pub fn send_as(path: PathBuf) -> Result<SendAs> {
-    SendAs::load(path)
+pub fn send_as(source: Source) -> Result<SendAs> {
+    SendAs::load(source)
 }
 
 /// Follow the guide that [`send_as`] loaded.
-pub fn guide(ctx: &Context<'_>, send_as: &SendAs) -> Result<()> {
+pub fn guide(ctx: &Context<'_>, ui: &Ui, send_as: &SendAs) -> Result<()> {
     if !term::stdin_is_tty() {
         return usage("send-as requires terminal input; run it interactively to follow the manual guide");
     }
     if !send_as.run_in(ctx) {
-        return die("Gmail guide paused without input — finish the manual steps in Gmail settings, then run cmail send-as in an interactive terminal to resume; confirmation and mailbox tests are not automatically verified");
+        let cmail = &ui.options.program;
+        return die(format!("Gmail guide paused without input — finish the manual steps in Gmail settings, then run {cmail} send-as in an interactive terminal to resume; confirmation and mailbox tests are not automatically verified"));
     }
     Ok(())
 }

@@ -10,8 +10,13 @@
   `desktop/README.md` has the install times, macOS behaviour and Linux libraries.
 - Each further domain can have a configuration file of its own,
   `~/.config/cmail/domains/<domain>.env`, in the same format as the default one
-  (#82). `setup`, `list` and `forward` use it when you pass `--domain`; other
-  commands need `--config`. An existing `.env` stays the default and needs no change.
+  (#82). An existing `.env` stays the default and needs no change.
+- Every command that works on a domain accepts `--domain` and uses that domain's
+  file (#84). Before, only `setup`, `list` and `forward` did. cmail names exported
+  variables that replace a value in a domain's file.
+- **Changed:** `cmail setup --domain` for a further domain creates a file for it
+  instead of replacing the domain in the default file (#84). To replace it, pass
+  that file with `--config`. The first domain still goes to the default file.
 - Added `cmail domains list|add|import|remove` to manage these files, each with
   `--format json` (#83). `import` copies existing files such as
   `.env-example.org`, also when their mode is not 600; the copy is private and

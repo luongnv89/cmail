@@ -1,33 +1,50 @@
 //! `cmail config init|show|check|set|path`.
 
 use crate::cli::ConfigCommand;
-use crate::config::{self, Config, Overrides, KEYS};
+use crate::config::{self, Config, Source, KEYS};
 use crate::error::{config_error, usage, Error, Result};
 use crate::output::{check, envelope, record};
 use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mode, Role};
 use crate::term;
 use crate::ui::Ui;
+use cmail::forward::quoted;
 use serde_json::{Map, Value};
-use std::path::PathBuf;
 
-pub fn run(ui: &Ui, command: &ConfigCommand, path: PathBuf) -> Result<()> {
+pub fn run(ui: &Ui, command: &ConfigCommand, source: Source) -> Result<()> {
+    if source.domain.as_ref().is_some_and(|domain| !config::domain_valid(domain)) {
+        return config_error("DOMAIN has an invalid value"); // before it can name the wrong file
+    }
     match command {
-        ConfigCommand::Init => {
-            ui.print(&config::init(&path)?);
-            Ok(())
-        }
-        ConfigCommand::Show => show(ui, path),
-        ConfigCommand::Check => check_ready(ui, path),
-        ConfigCommand::Set { key, value, stdin } => set(ui, path, key, value.as_deref(), *stdin),
+        ConfigCommand::Init => init(ui, &source),
+        ConfigCommand::Show => show(ui, source),
+        ConfigCommand::Check => check_ready(ui, source),
+        ConfigCommand::Set { key, value, stdin } => set(ui, source, key, value.as_deref(), *stdin),
         ConfigCommand::Path => {
-            ui.print(&path.display().to_string());
+            ui.print(&source.path.display().to_string());
             Ok(())
         }
     }
 }
 
-fn show(ui: &Ui, path: PathBuf) -> Result<()> {
-    let config = Config::load(path, &Overrides::default())?;
+fn init(ui: &Ui, source: &Source) -> Result<()> {
+    let path = source.path.display().to_string();
+    if !config::init(&source.path, source.domain.as_deref())? {
+        ui.print(&format!("Configuration already exists: {path}"));
+        return Ok(());
+    }
+    let setup = match &source.domain {
+        None => "cmail setup".into(),
+        Some(domain) if config::home_path(domain) == source.path => {
+            format!("cmail setup --domain {}", domain.to_ascii_lowercase())
+        }
+        Some(_) => format!("cmail --config {} setup", quoted(&path)), // --domain alone would find another file
+    };
+    ui.print(&format!("Created private configuration: {path}\nNext: {setup}"));
+    Ok(())
+}
+
+fn show(ui: &Ui, source: Source) -> Result<()> {
+    let config = Config::load(source.path.clone(), &source.overrides())?;
     let c = &ui.options;
     let mut settings = Map::new();
     let mut secrets = Map::new();
@@ -118,11 +135,13 @@ fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
     boxed(mode, "cmail config", Some(&footer), &[body])
 }
 
-fn check_ready(ui: &Ui, path: PathBuf) -> Result<()> {
-    let ready = Config::load(path, &Overrides::default()).and_then(|config| config.ready());
+fn check_ready(ui: &Ui, source: Source) -> Result<()> {
+    let cmail = &ui.options.program;
+    let ready = Config::load(source.path.clone(), &source.overrides()).and_then(|config| config.ready());
     let checks = match &ready {
         Ok(()) => {
-            vec![check("config", "pass", "configuration ready", "Use cmail setup --dry-run to inspect provider state.")]
+            let next = format!("Use {cmail} setup --dry-run to inspect provider state.");
+            vec![check("config", "pass", "configuration ready", &next)]
         }
         Err(error) => {
             if let Error::Config(message) = error {
@@ -132,7 +151,7 @@ fn check_ready(ui: &Ui, path: PathBuf) -> Result<()> {
                 "config",
                 "fail",
                 "configuration invalid or incomplete",
-                "Correct the fields reported on stderr, then rerun cmail config check.",
+                &format!("Correct the fields reported on stderr, then rerun {cmail} config check."),
             )]
         }
     };
@@ -140,7 +159,7 @@ fn check_ready(ui: &Ui, path: PathBuf) -> Result<()> {
     ready.map_err(|_| Error::Exit(3))
 }
 
-fn set(ui: &Ui, path: PathBuf, key: &str, value: Option<&str>, stdin: bool) -> Result<()> {
+fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool) -> Result<()> {
     if config::is_secret(key) && !stdin {
         return usage("secret settings require --stdin; pipe from a private source, never pass a token as an argument");
     }
@@ -170,11 +189,35 @@ fn set(ui: &Ui, path: PathBuf, key: &str, value: Option<&str>, stdin: bool) -> R
         return config_error(format!("{key} has invalid input"));
     }
     // Compare a new DOMAIN with the saved one, as errors name the zone ID it clears.
-    let mut config = Config::read(path, &Overrides::default())?;
+    let mut config = Config::read(source.path.clone(), &source.overrides())?;
     if let Ok(saved) = config::read_file(&config.path) {
         config.put("DOMAIN", config::value_of(&saved, "DOMAIN"));
+        if let Some(domain) = source.domain {
+            return set_for(ui, config, &domain.to_ascii_lowercase(), key, &value);
+        }
     }
     config.set(key, &value)?;
+    ui.print(&format!("Updated {key} (value hidden)."));
+    Ok(())
+}
+
+/// Update a setting of `domain` only. A file without a `DOMAIN` becomes the file of this one, so that the
+/// setting is not taken for another domain's later.
+fn set_for(ui: &Ui, mut config: Config, domain: &str, key: &str, value: &str) -> Result<()> {
+    let locked = config.lock()?;
+    let saved = locked.get("DOMAIN");
+    if !saved.is_empty() && !saved.eq_ignore_ascii_case(domain) {
+        let path = config.path.display();
+        return config_error(format!("{path} is for {saved}, not for {domain}; nothing was saved"));
+    }
+    if saved.is_empty() && key != "DOMAIN" {
+        let zone = (key != "CF_ZONE_ID").then_some(("CF_ZONE_ID", ""));
+        let changes: Vec<_> = zone.into_iter().chain([("DOMAIN", domain), (key, value)]).collect();
+        config.save(locked, &changes)?;
+    } else {
+        drop(locked); // set takes the lock itself
+        config.set(key, value)?;
+    }
     ui.print(&format!("Updated {key} (value hidden)."));
     Ok(())
 }
