@@ -1,27 +1,31 @@
 # cmail desktop trial
 
-A small [egui](https://github.com/emilk/egui) window that shows what `cmail list`
-reports for the domain in your config: each address, where it forwards and
-whether it is enabled. It is a trial for v0.8.0 (#73) and is not released.
+A small [egui](https://github.com/emilk/egui) window, `cmail-app`, that shows what
+`cmail list` reports for the domain in your config: each address, where it forwards
+and whether it is enabled. It is part of v0.8.0 (#73) and is not released yet.
 
-The window runs `cmail list --format json` and shows the answer. The CLI reads
-the config and calls Cloudflare; the app itself never reads the config or a token,
-it only passes your environment on to the CLI. The crate has its
-own `Cargo.lock` and is not part of the CLI crate; the CLI's dependencies,
-minimum Rust version and static Linux builds do not change.
+The app links the cmail core (the `cmail` library crate) and loads the list in its
+own process. It reads only its configuration file: settings exported in the
+environment, such as `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG` or
+`ENV_FILE`, are ignored. Above the list it names the file and says which tokens it
+sets, never their values. Every core operation runs on a worker thread; when it asks
+something, the window shows a dialog with what the change replaces and the question,
+and No, Escape or closing the window answers no. The crate has its own
+`Cargo.lock` and is not part of the CLI crate; the CLI's dependencies, minimum Rust
+version and static Linux builds do not change.
 
 ## Run it
 
 Needs Rust 1.95 or later. From the repository root:
 
 ```bash
-cargo build
-cargo run --manifest-path desktop/Cargo.toml -- --cmail target/debug/cmail
+cargo run --manifest-path desktop/Cargo.toml
 ```
 
-This uses your own config and makes read-only Cloudflare requests. Add
-`--config FILE` for another config. Without `--cmail`, the app uses the `cmail`
-next to it, then the one on `PATH`.
+This uses your default config file and makes read-only Cloudflare requests. Add
+`--config FILE` for another file. `cmail-app --version` prints the same version
+as `cmail --version` and opens no window. With `cmail-app` installed next to
+`cmail` or on `PATH`, `cmail app` opens it too.
 
 ## Check it offline
 
@@ -32,8 +36,11 @@ python3 desktop/tests/window_check.py                                    # macOS
 xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py    # Linux
 ```
 
-`window_check.py` opens the real window against the loopback Cloudflare fixture
-with a temporary config and an empty `HOME`. It checks that the window opens,
+`window_check.py` needs the CLI built (`cargo build`) only to compare versions. It
+first checks `cmail-app --version` without a display, then opens the real window
+against the loopback Cloudflare fixture with a temporary config, an empty `HOME`
+and other values exported for `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG`
+and `ENV_FILE`. It checks that the window opens,
 loads, saves a picture of itself and exits, then reads the operating system's
 accessibility tree while the window is open. `--screenshot FILE` and
 `--tree FILE` keep the results. On macOS the terminal needs the Accessibility

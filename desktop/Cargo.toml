@@ -11,6 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
+cmail = { path = ".." }
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 png = "0.18"
 serde_json = "1"

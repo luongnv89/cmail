@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Open the real cmail-app window offline and check what it shows.
 
-Runs the repo's cmail against the loopback Cloudflare fixture with a temporary
-config and an empty HOME, so no real config, token or network is involved:
+Runs cmail-app against the loopback Cloudflare fixture with a temporary config
+and an empty HOME, so no real config, token or network is involved:
+  0. --version prints the version of the repo's cmail and opens no window, also
+     with no display.
   1. --screenshot: the window opens, loads, saves its own pixels and exits.
+     DOMAIN, CLOUDFLARE_API_TOKEN, CMAIL_CONFIG and ENV_FILE are exported with
+     other values in every run; the window must show what the config file says.
   2. The window stays open while the operating system's accessibility tree is
      read (ax_tree.swift on macOS, atspi_tree.py on Linux). macOS needs the
      Accessibility permission for the terminal and the window left on screen:
@@ -11,7 +15,7 @@ config and an empty HOME, so no real config, token or network is involved:
      Linux needs a display and a
      session bus: xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py
      The tree must also name the window and hold the domain as a heading and the
-     addresses as a table.
+     addresses as a table, and say which tokens the file sets, never their values.
   3. Both again when Cloudflare refuses the request with an error that repeats
      the token: the window shows the error without it.
 Options: --screenshot FILE and --tree FILE keep the results.
@@ -35,11 +39,15 @@ from fixture_server import FixtureServer  # noqa: E402
 CMAIL = Path(os.environ.get('CMAIL_BIN', ROOT / 'target' / 'debug' / 'cmail'))
 APP = Path(os.environ.get('CMAIL_APP_BIN', ROOT / 'desktop' / 'target' / 'debug' / 'cmail-app'))
 TOKEN = 'synthetic-token'
+# Each would replace the config file's value in the CLI; the app must ignore them.
+EXPORTED = {'DOMAIN': 'exported.example', 'CLOUDFLARE_API_TOKEN': 'exported-token',
+            'CMAIL_CONFIG': '/nonexistent/cmail.env', 'ENV_FILE': '/nonexistent/cmail.env'}
 # Only what opening a window needs; everything else, such as CMAIL_* or HOME, is dropped.
 KEEP = ('PATH', 'LANG', 'DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')
 SHOWN = ('example.com', '3 addresses, 2 enabled', 'contact@example.com',
          'pending@example.org (unverified), ghost@example.io (unregistered)', 'hello@example.com',
-         'owner@example.net (verified)', 'spam@example.com', 'drop', 'enabled', 'disabled', 'catch-all', 'Reload')
+         'owner@example.net (verified)', 'spam@example.com', 'drop', 'enabled', 'disabled', 'catch-all', 'Reload',
+         'Cloudflare token: set', 'Sending token: not set')
 DUMP = ['swift', str(HERE / 'ax_tree.swift')] if sys.platform == 'darwin' else \
     ['/usr/bin/python3', str(HERE / 'atspi_tree.py')]
 # Beyond the text: the window's name, the domain as a heading and the addresses as a table (#106),
@@ -114,13 +122,20 @@ def main():
         (tmp / 'responses.json').write_text(json.dumps(fixtures()))
         server = FixtureServer(str(tmp / 'responses.json'), str(calls))
         env = {key: os.environ[key] for key in KEEP if key in os.environ}
-        env.update(HOME=str(tmp), CMAIL_CF_API=server.url, CMAIL_DOH_URL='http://127.0.0.1:9/dns-query')
-        command = [str(APP), '--cmail', str(CMAIL), '--config', str(config)]
+        headless = {key: value for key, value in env.items() if key not in ('DISPLAY', 'WAYLAND_DISPLAY')}
+        cli_version = subprocess.run([str(CMAIL), '--version'], env=headless, text=True, capture_output=True,
+                                     timeout=10).stdout
+        version = subprocess.run([str(APP), '--version'], env=headless, text=True, capture_output=True, timeout=10)
+        check(version.returncode == 0 and cli_version.startswith('cmail ')
+              and version.stdout == 'cmail-app ' + cli_version.removeprefix('cmail '),
+              f'cmail-app --version printed {version.stdout!r} (exit {version.returncode}), cmail {cli_version!r}')
+        print(f'PASS {version.stdout.strip()} matches cmail --version and opens no window')
+
+        env.update(HOME=str(tmp), CMAIL_CF_API=server.url, CMAIL_DOH_URL='http://127.0.0.1:9/dns-query', **EXPORTED)
+        command = [str(APP), '--config', str(config)]
 
         def screenshot():
-            # An exported setting would win over the config file; a check must not pass it on.
-            exported = dict(env, DOMAIN='exported.example')
-            return subprocess.run([*command, '--screenshot', str(png)], env=exported, text=True, capture_output=True,
+            return subprocess.run([*command, '--screenshot', str(png)], env=env, text=True, capture_output=True,
                                   timeout=60)
 
         shot = screenshot()
@@ -129,6 +144,7 @@ def main():
         data = png.read_bytes()
         check(data.startswith(b'\x89PNG') and len(data) > 5000, f'the screenshot is blank ({len(data)} bytes)')
         print('PASS window opened, loaded and saved itself at %dx%d pixels' % struct.unpack('>II', data[16:24]))
+        print('PASS exported DOMAIN, CLOUDFLARE_API_TOKEN, CMAIL_CONFIG and ENV_FILE were ignored')
         if options.screenshot:
             shutil.copy(png, options.screenshot)
 
@@ -137,6 +153,7 @@ def main():
             options.tree.write_text(tree)
         print(f'PASS accessibility tree names every address ({len(tree.splitlines())} elements)')
         print('PASS the window is named, the domain is a heading and the addresses are a table')
+        print('PASS the tree says which tokens are set')
 
         refused = {'_status': 403, 'success': False, 'errors': [{'code': 10000, 'message': f'denied {TOKEN}'}]}
         (tmp / 'responses.json').write_text(json.dumps({'/zones?name=example.com': refused}))
@@ -147,6 +164,7 @@ def main():
 
         everything = [shot.stdout, shot.stderr, tree, printed, failed.stdout, failed.stderr, failed_tree, failed_printed]
         check(TOKEN not in ''.join(everything), 'the token leaked')
+        check(EXPORTED['CLOUDFLARE_API_TOKEN'] not in ''.join(everything), 'the exported token was used')
         check(all(line.startswith('GET ') for line in calls.read_text().splitlines()), 'the window sent a write')
         server.close()
         print('PASS no token in any output, only GET requests')
