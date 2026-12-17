@@ -569,6 +569,8 @@ mod tests {
         choose(&mut window, "hello@example.com", "");
         press(&mut window, SWITCH);
         window.get_by_label("Which inbox should hello@example.com forward to?");
+        // The buttons that opened it are disabled while it is open, so the dialog takes the focus.
+        assert!(window.get_by_label("work@example.org (verified)").is_focused(), "the first inbox must have the focus");
         press(&mut window, "new@example.net (verified)");
         window.get_by_label("hello@example.com: owner@example.net -> new@example.net");
         press(&mut window, "Yes");

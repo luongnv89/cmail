@@ -363,12 +363,21 @@ fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String
                 }
             }
             Kind::Choose { options, .. } => {
+                // The first button takes the focus, as No does above, so the question is read out
+                // and the keyboard starts on an option.
+                let mut first = None;
                 for (index, option) in options.iter().enumerate() {
-                    if ui.button(option).clicked() {
+                    let button = ui.button(option);
+                    if button.clicked() {
                         answer = Some(Answer::Pick(index));
                     }
+                    first.get_or_insert(button);
                 }
-                if ui.button("Cancel").clicked() {
+                let cancel = ui.button("Cancel");
+                if ui.memory(|memory| memory.focused().is_none()) {
+                    first.as_ref().unwrap_or(&cancel).request_focus();
+                }
+                if cancel.clicked() {
                     answer = Some(Answer::No);
                 }
             }
