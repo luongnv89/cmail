@@ -363,6 +363,8 @@ fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secr
 fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf) -> Result<()> {
     ctx.step_of(3, SETUP_STEPS, "Cloudflare API token");
     let mut token = config.get("CLOUDFLARE_API_TOKEN").to_string();
+    // A token from the file is there already. Writing it back could undo one saved in the meantime.
+    let mut unsaved = std::env::var_os("CLOUDFLARE_API_TOKEN").is_some();
     loop {
         if !token.is_empty() {
             let response = cf.get(ctx, "/user/tokens/verify")?;
@@ -409,9 +411,12 @@ needed once. Create it now (browser will open):
                 .step(Step::Setup));
         }
         token = pasted;
+        unsaved = true;
         cf.set_token(&token);
     }
-    config.set("CLOUDFLARE_API_TOKEN", &token)?;
+    if unsaved {
+        config.set("CLOUDFLARE_API_TOKEN", &token)?;
+    }
     ctx.done("Cloudflare token verified and saved to .env");
     ctx.note("Token is active; account/zone permissions are checked by the following steps.");
     Ok(())

@@ -523,13 +523,17 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
     } else if !file_dest.eq_ignore_ascii_case(dest) {
         // Save it only if what it was decided from is still there.
         let same = |now: &Locked| ["DOMAIN", "ADDRESSES", "DEST_EMAIL"].iter().all(|key| now.get(key) == field(key));
-        let stored = config.lock().and_then(|now| {
-            if same(&now) {
-                config.save(now, &[("DEST_EMAIL", dest)])
-            } else {
-                config_error("the configuration changed in the meantime")
+        let stored = match config.lock() {
+            Ok(now) if !same(&now) => {
+                drop(now);
+                run.ctx.warn(&format!(
+                    "the configuration changed in the meantime, so DEST_EMAIL was not updated; if every address in ADDRESSES forwards to {dest}, set it with {cmail} config set DEST_EMAIL {dest}"
+                ));
+                return;
             }
-        });
+            Ok(now) => config.save(now, &[("DEST_EMAIL", dest)]),
+            Err(error) => Err(error),
+        };
         match stored {
             Ok(()) if switched && changed["enabled"] != true => {
                 run.ctx.done(&format!("saved DEST_EMAIL={dest}: the rule for {address} remains disabled"))

@@ -231,7 +231,12 @@ fn dest_email_is_not_saved_over_a_configuration_that_changed() {
     });
     // contact@example.com does not forward to the new inbox, so DEST_EMAIL must stay.
     assert_eq!(fixture.config(), changed);
-    assert!(said.iter().any(|line| line.starts_with("warn: could not save DEST_EMAIL=work@example.org")), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|line| line
+                .starts_with("warn: the configuration changed in the meantime, so DEST_EMAIL was not updated")),
+        "{said:?}"
+    );
 }
 
 #[test]

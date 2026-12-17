@@ -215,6 +215,21 @@ class Domains(unittest.TestCase):
         self.assertIn('another program keeps the selected config locked', errors[1])
         self.assertEqual(self.default.read_bytes(), before)
 
+    def test_setup_keeps_a_token_saved_while_it_runs(self):
+        # The lock stops setup at its first write, the zone ID: step 3 has checked the old token by then.
+        process = self.start('setup', terminal=True)
+        with self.lock(self.default):
+            deadline = time.monotonic() + 15
+            while not self.calls.exists() or '/zones/' not in self.calls.read_text():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.private(self.default, config('example.com', 'token-new'))
+        self.finish(process)
+        self.assertIn('CLOUDFLARE_API_TOKEN=token-new\n', self.default.read_text())
+        # A token from the environment is still saved, as before.
+        self.cmail('setup', env={'CLOUDFLARE_API_TOKEN': 'token-env'}, terminal=True)
+        self.assertIn("CLOUDFLARE_API_TOKEN='token-env'\n", self.default.read_text())
+
     def test_setup_does_not_claim_to_create_a_file_it_cannot(self):
         (self.home / 'file').write_text('')
         (self.home / 'broken').symlink_to(self.home / 'nowhere')
