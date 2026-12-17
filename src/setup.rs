@@ -98,6 +98,8 @@ impl Setup {
         // Collect what we're building early, so all prompts happen up front.
         require(ctx, &mut config, "DEST_EMAIL", "email address to receive forwarded mail (any provider)", false)?;
         require(ctx, &mut config, "ADDRESSES", "addresses to create, comma-separated (e.g. hello,contact,me)", false)?;
+        // Later steps save what they create (CF_ZONE_ID); find out now that they cannot, not after.
+        config.check_saveable()?;
         if godaddy {
             // Opt-in registrar automation; the only path that can offer a domain purchase.
             godaddy::ensure_auth(ctx, &config)?;

@@ -281,6 +281,22 @@ class Zone(Flow):
         self.assertEqual(self.sent()[0]['body'], {'name': 'example.com', 'account': {'id': ACCOUNT}})
         self.assertIn("CF_ZONE_ID='" + ZONE + "'", self.config.read_text())
 
+    def test_unsaveable_config_stops_before_zone_creation(self):
+        self.no_zone(ok([{'id': ACCOUNT, 'name': 'Main'}]))
+        locked = self.dir / 'locked'  # its own directory: the fixture logs stay writable
+        locked.mkdir()
+        config = locked / 'config'
+        config.write_text(BASE)
+        config.chmod(0o600)
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        result = self.setup(env={'ENV_FILE': str(config)})
+        self.expect(result, 1, 'could not save the configuration', 'nothing was changed at Cloudflare',
+                    'Setup stopped at: Configuration')
+        self.assertEqual(self.writes(), [])
+        self.assertNotIn('creating zone', result.stdout + result.stderr)
+        self.assertEqual(config.read_text(), BASE)
+
     def test_explicit_account_skips_listing(self):
         self.no_zone({'success': False, '_status': 403})
         self.write_config(BASE + 'CF_ACCOUNT_ID=' + 'c' * 32 + '\n')
