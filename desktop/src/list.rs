@@ -1,4 +1,5 @@
-//! The data behind the window: the addresses `cmail list` reports, loaded in this process.
+//! The data behind the window: the addresses `cmail list` reports, and the inboxes saved for
+//! each one, loaded in this process.
 //!
 //! Only the configuration file counts: exported settings are dropped when the app starts, and
 //! [`Config::saved`] ignores the environment too.
@@ -17,12 +18,24 @@ pub struct Row {
     pub enabled: bool,
 }
 
+/// An address the Addresses screen can choose to change: where it forwards and what is saved for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Forwarding {
+    pub address: String,
+    /// Each inbox it forwards to, with `verified`, `unverified` or `unregistered`.
+    pub inboxes: Vec<(String, String)>,
+    /// The inboxes saved for it in SAVED_INBOXES, to switch between.
+    pub saved: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listing {
     pub domain: String,
     pub rows: Vec<Row>,
     /// None when the domain has no catch-all rule.
     pub catch_all: Option<Row>,
+    /// Each address a rule names, once. The catch-all and custom matchers name none.
+    pub addresses: Vec<Forwarding>,
 }
 
 impl Listing {
@@ -38,7 +51,11 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Listing> {
     let cf = Cf::new(&config)?;
     let zone = cf.zone_id_for_domain(ctx, &config)?;
     let data = cf.list_data(ctx, &zone, config.get("DOMAIN"))?;
-    listing(&data).or_else(|_| die("Cloudflare returned a list this app does not understand"))
+    let mut listing = listing(&data).or_else(|_| die("Cloudflare returned a list this app does not understand"))?;
+    for forwarding in &mut listing.addresses {
+        forwarding.saved = config.saved_inboxes(&forwarding.address);
+    }
+    Ok(listing)
 }
 
 /// A file the app can read Cloudflare with: valid, with a domain and a token.
@@ -55,11 +72,28 @@ pub fn required(config: &Config) -> Result<()> {
 /// The window's rows from the data of `cmail list --format json`.
 fn listing(data: &Value) -> std::result::Result<Listing, ()> {
     let domain = data["domain"].as_str().ok_or(())?.to_string();
-    let rows = data["addresses"].as_array().ok_or(())?;
-    let rows = rows.iter().map(|rule| row(rule, address(rule))).collect();
+    let rules = data["addresses"].as_array().ok_or(())?;
+    let rows = rules.iter().map(|rule| row(rule, address(rule))).collect();
     let catch_all = &data["catch_all"];
     let catch_all = catch_all.is_object().then(|| row(catch_all, "catch-all".into()));
-    Ok(Listing { domain, rows, catch_all })
+    let mut addresses: Vec<Forwarding> = Vec::new();
+    for rule in rules {
+        let Some(address) = rule["address"].as_str() else { continue };
+        if !addresses.iter().any(|known| known.address.eq_ignore_ascii_case(address)) {
+            addresses.push(Forwarding { address: address.to_string(), inboxes: inboxes(rule), saved: Vec::new() });
+        }
+    }
+    Ok(Listing { domain, rows, catch_all, addresses })
+}
+
+/// Every inbox the rule's forward actions send to, with its state.
+fn inboxes(rule: &Value) -> Vec<(String, String)> {
+    let actions = rule["actions"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let forwards = actions.iter().filter(|action| action["type"] == "forward");
+    let destinations =
+        forwards.flat_map(|action| action["destinations"].as_array().map(Vec::as_slice).unwrap_or_default());
+    let field = |d: &Value, key: &str| d[key].as_str().unwrap_or_default().to_string();
+    destinations.map(|d| (field(d, "email"), field(d, "state"))).collect()
 }
 
 fn row(rule: &Value, address: String) -> Row {
@@ -129,6 +163,35 @@ pub mod tests {
         );
         assert_eq!((listing.domain.as_str(), listing.enabled()), ("example.com", 3));
         assert_eq!(listing.catch_all, Some(Row { address: "catch-all".into(), target: "drop".into(), enabled: false }));
+    }
+
+    #[test]
+    fn each_address_a_rule_names_has_its_inboxes_and_their_state() {
+        let listing = parse(SAMPLE);
+        let shown: Vec<_> = listing.addresses.iter().map(|f| (f.address.as_str(), f.inboxes.clone())).collect();
+        let inbox = |email: &str, state: &str| (email.to_string(), state.to_string());
+        assert_eq!(
+            shown,
+            [
+                ("bot@example.com", vec![]),
+                (
+                    "contact@example.com",
+                    vec![inbox("pending@example.org", "unverified"), inbox("ghost@example.io", "unregistered")]
+                ),
+                ("hello@example.com", vec![inbox("owner@example.net", "verified")]),
+            ],
+            "the catch-all and the custom matcher name no address"
+        );
+        assert!(listing.addresses.iter().all(|f| f.saved.is_empty()), "saved inboxes come from the file");
+    }
+
+    #[test]
+    fn an_address_named_by_two_rules_is_chosen_once() {
+        let json = SAMPLE.replace(r#""address":"bot@example.com""#, r#""address":"Hello@example.com""#);
+        let listing = parse(&json);
+        let addresses: Vec<_> = listing.addresses.iter().map(|f| f.address.as_str()).collect();
+        assert_eq!(addresses, ["Hello@example.com", "contact@example.com"]);
+        assert_eq!(listing.rows.len(), 4, "the table still shows both rules");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! It links the cmail core and reads only its configuration file. Every core operation runs
 //! through [`runner`], whose dialogs show what a change does and ask first.
 
+mod addresses;
 mod inboxes;
 mod list;
 mod runner;
@@ -108,6 +109,8 @@ struct App {
     /// None until the Inboxes screen is first shown.
     inboxes: Option<State<Inboxes>>,
     loading_inboxes: Option<Operation<Inboxes>>,
+    /// Changing where an address forwards, on the Addresses screen.
+    panel: addresses::Panel,
     /// The question on screen and what has been typed into it.
     dialog: Option<(Question, String)>,
     workers: Workers,
@@ -134,6 +137,7 @@ impl App {
             loading: None,
             inboxes: None,
             loading_inboxes: None,
+            panel: addresses::Panel::default(),
             dialog: None,
             workers,
             screenshot,
@@ -174,7 +178,17 @@ fn finished<T>(
     operation: &mut Option<Operation<T>>,
     dialog: &mut Option<(Question, String)>,
 ) -> Option<Result<T, String>> {
-    let (answer, lines) = match operation.as_ref().and_then(Operation::poll)? {
+    let (answer, lines) = ended(operation, dialog)?;
+    Some(answer.map_err(|error| std::iter::once(runner::describe(&error)).chain(lines).collect::<Vec<_>>().join("\n")))
+}
+
+/// How `operation` ended, once it has, and the lines it reported after its last question, kept
+/// whether it failed or not. A question it asks goes to the dialog.
+fn ended<T>(
+    operation: &mut Option<Operation<T>>,
+    dialog: &mut Option<(Question, String)>,
+) -> Option<(cmail::error::Result<T>, Vec<String>)> {
+    let ended = match operation.as_ref().and_then(Operation::poll)? {
         Message::Ask(question) => {
             *dialog = Some((question, String::new()));
             return None;
@@ -182,13 +196,16 @@ fn finished<T>(
         Message::Done(answer, lines) => (answer, lines),
     };
     *operation = None;
-    Some(answer.map_err(|error| std::iter::once(runner::describe(&error)).chain(lines).collect::<Vec<_>>().join("\n")))
+    Some(ended)
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(answer) = finished(&mut self.loading_inboxes, &mut self.dialog) {
             self.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if let Some(listing) = self.panel.finished(&mut self.dialog) {
+            self.state = State::Loaded(listing);
         }
         let Some(answer) = finished(&mut self.loading, &mut self.dialog) else { return };
         let summary = answer.as_ref().map(summary).map_err(String::clone);
@@ -205,7 +222,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let waiting = match self.screen {
-            Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting),
+            Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting).or_else(|| self.panel.waiting()),
             Screen::Inboxes => self.loading_inboxes.as_ref().and_then(Operation::waiting),
         };
         let mut screen = self.screen;
@@ -213,7 +230,14 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 switcher(ui, &mut screen);
                 let reload = match (screen, &self.inboxes) {
-                    (Screen::Addresses, _) => view(ui, &self.state, &self.header, &mut self.refocus),
+                    (Screen::Addresses, _) => {
+                        let (reload, change) =
+                            addresses::screen(ui, &self.state, &self.header, &mut self.refocus, &mut self.panel);
+                        if let Some(change) = change {
+                            self.panel.start(&self.workers, ui.ctx(), self.config.clone(), change);
+                        }
+                        reload
+                    }
                     (Screen::Inboxes, Some(state)) => inboxes_view(ui, state, &self.header, &mut self.refocus),
                     (Screen::Inboxes, None) => inboxes_view(ui, &State::Loading, &self.header, &mut self.refocus),
                 };
@@ -226,7 +250,10 @@ impl eframe::App for App {
             .inner;
         if stop {
             match self.screen {
-                Screen::Addresses => self.loading.iter().for_each(Operation::stop_waiting),
+                Screen::Addresses => {
+                    self.loading.iter().for_each(Operation::stop_waiting);
+                    self.panel.stop_waiting();
+                }
                 Screen::Inboxes => self.loading_inboxes.iter().for_each(Operation::stop_waiting),
             }
         }
@@ -492,6 +519,10 @@ fn screen<T>(
 /// egui scrolls by wheel and drag only. A page keeps a little of the last one in view;
 /// Left and Right move a page sideways, for a window too narrow or zoomed for every column.
 fn scroll_with_keys(ui: &egui::Ui) {
+    // The keys move the text cursor while a field is being typed in.
+    if ui.ctx().text_edit_focused() {
+        return;
+    }
     let (clip, all) = (ui.clip_rect(), ui.min_rect().height());
     let (page, side) = (clip.height() * 0.8, clip.width() * 0.8);
     let keys = [
