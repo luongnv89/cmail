@@ -4,6 +4,7 @@ mod list;
 mod startup;
 
 use eframe::egui;
+use egui::accesskit::{Live, Role};
 use list::{Cli, Listing};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -81,11 +82,13 @@ struct App {
     /// Taken when the screenshot is requested.
     screenshot: Option<PathBuf>,
     outcome: Outcome,
+    /// Reload had the keyboard focus when pressed: give it back once Reload is drawn again.
+    refocus: bool,
 }
 
 impl App {
     fn new(ctx: &egui::Context, cli: Cli, screenshot: Option<PathBuf>, outcome: Outcome) -> App {
-        App { answer: start(ctx, &cli), cli, state: State::Loading, screenshot, outcome }
+        App { answer: start(ctx, &cli), cli, state: State::Loading, screenshot, outcome, refocus: false }
     }
 }
 
@@ -116,7 +119,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if egui::CentralPanel::default().show(ui, |ui| view(ui, &self.state)).inner {
+        if egui::CentralPanel::default().show(ui, |ui| view(ui, &self.state, &mut self.refocus)).inner {
             self.state = State::Loading;
             self.answer = start(ui.ctx(), &self.cli);
         }
@@ -128,21 +131,36 @@ fn summary(listing: &Listing) -> String {
     format!("{} {noun}, {} enabled", listing.rows.len(), listing.enabled())
 }
 
+/// The window's name. The OS title alone leaves the window unnamed for AT-SPI on Linux.
+const TITLE: &str = "cmail";
+
 /// Draw the window; true when the user asked to reload.
-fn view(ui: &mut egui::Ui, state: &State) -> bool {
+///
+/// There is no Reload while loading, so egui drops its focus: `refocus` remembers a
+/// reload pressed from the keyboard and gives the focus back when Reload returns.
+fn view(ui: &mut egui::Ui, state: &State, refocus: &mut bool) -> bool {
+    ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |window| window.set_label(TITLE));
+    let (heading, status) = match state {
+        State::Loading => (TITLE, "Loading addresses…".to_owned()),
+        State::Failed(message) => ("Could not load addresses", message.clone()),
+        State::Loaded(listing) => (listing.domain.as_str(), summary(listing)),
+    };
+    // Every state draws these two first, so they keep their ids, and a screen reader
+    // reads out their new text when a load starts, finishes or fails.
+    let (heading_id, status) = (ui.heading(heading).id, ui.label(status).id);
+    ui.ctx().accesskit_node_builder(heading_id, |node| {
+        // A label's text is its value; a heading is named by its label.
+        node.set_role(Role::Heading);
+        node.clear_value();
+        node.set_label(heading);
+        node.set_level(1);
+        node.set_live(Live::Polite);
+    });
+    ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
     match state {
-        State::Loading => {
-            ui.heading("cmail");
-            ui.label("Loading addresses…");
-            return false;
-        }
-        State::Failed(message) => {
-            ui.heading("Could not load addresses");
-            ui.label(message);
-        }
+        State::Loading => return false,
+        State::Failed(_) => {}
         State::Loaded(listing) => {
-            ui.heading(&listing.domain);
-            ui.label(summary(listing));
             ui.separator();
             egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
                 table(ui, listing);
@@ -151,17 +169,31 @@ fn view(ui: &mut egui::Ui, state: &State) -> bool {
         }
     }
     ui.add_space(8.0);
-    ui.button("Reload").clicked()
+    let reload = ui.button("Reload");
+    if std::mem::take(refocus) {
+        reload.request_focus();
+    }
+    let clicked = reload.clicked();
+    *refocus = clicked && reload.has_focus();
+    clicked
 }
 
-/// egui scrolls by wheel and drag only. A page keeps a little of the last one in view.
+/// egui scrolls by wheel and drag only. A page keeps a little of the last one in view;
+/// Left and Right move a page sideways, for a window too narrow or zoomed for every column.
 fn scroll_with_keys(ui: &egui::Ui) {
-    let (page, all) = (ui.clip_rect().height() * 0.8, ui.min_rect().height());
-    let keys =
-        [(egui::Key::PageUp, page), (egui::Key::PageDown, -page), (egui::Key::Home, all), (egui::Key::End, -all)];
-    for (key, down) in keys {
+    let (clip, all) = (ui.clip_rect(), ui.min_rect().height());
+    let (page, side) = (clip.height() * 0.8, clip.width() * 0.8);
+    let keys = [
+        (egui::Key::PageUp, egui::vec2(0.0, page)),
+        (egui::Key::PageDown, egui::vec2(0.0, -page)),
+        (egui::Key::Home, egui::vec2(0.0, all)),
+        (egui::Key::End, egui::vec2(0.0, -all)),
+        (egui::Key::ArrowLeft, egui::vec2(side, 0.0)),
+        (egui::Key::ArrowRight, egui::vec2(-side, 0.0)),
+    ];
+    for (key, delta) in keys {
         if ui.input(|input| input.key_pressed(key)) {
-            ui.scroll_with_delta(egui::vec2(0.0, down));
+            ui.scroll_with_delta(delta);
         }
     }
 }
@@ -175,23 +207,52 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
     let addresses = listing.rows.iter().map(|row| width(&row.address)).fold(width("catch-all"), f32::max);
     let target_width = (ui.available_width() - addresses - width("not configured") - 2.0 * 24.0).max(120.0);
     egui::Grid::new("addresses").num_columns(3).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
-        for title in ["Address", "Forwards to", "Status"] {
-            ui.strong(title);
-        }
-        ui.end_row();
-        for row in listing.rows.iter().chain(&listing.catch_all) {
-            ui.label(&row.address);
-            ui.label(wrapped(ui, &row.target, target_width));
-            ui.label(if row.enabled { "enabled" } else { "disabled" });
-            ui.end_row();
+        // A title row, each address, then the catch-all, configured or not.
+        let rows = listing.rows.len() + 2;
+        ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+            node.set_role(Role::Table);
+            node.set_label("Addresses");
+            node.set_row_count(rows);
+            node.set_column_count(3);
+        });
+        let titles = ["Address", "Forwards to", "Status"].map(|title| egui::RichText::new(title).strong().into());
+        table_row(ui, 0, Role::ColumnHeader, titles);
+        for (index, row) in listing.rows.iter().chain(&listing.catch_all).enumerate() {
+            let status = if row.enabled { "enabled" } else { "disabled" };
+            let target = wrapped(ui, &row.target, target_width).into();
+            table_row(ui, index + 1, Role::Cell, [row.address.as_str().into(), target, status.into()]);
         }
         if listing.catch_all.is_none() {
-            ui.label("catch-all");
-            ui.label("");
-            ui.label("not configured");
-            ui.end_row();
+            table_row(ui, rows - 1, Role::Cell, ["catch-all".into(), "".into(), "not configured".into()]);
         }
     });
+}
+
+/// One grid row, also a table row for a screen reader: it can then say which address a
+/// status belongs to. egui::Grid itself adds no row or cell to the accessibility tree.
+fn table_row(ui: &mut egui::Ui, index: usize, role: Role, cells: [egui::WidgetText; 3]) {
+    // Takes no space: the row's node only groups the cells drawn into the grid below.
+    let row = ui.new_child(egui::UiBuilder::new().accessibility_role(Role::Row)).unique_id();
+    let mut bounds = egui::Rect::NOTHING;
+    for (column, text) in cells.into_iter().enumerate() {
+        let cell = egui::UiBuilder::new().accessibility_role(role).accessibility_parent(row);
+        let cell = ui.scope_builder(cell, |ui| ui.label(text)).response;
+        ui.ctx().accesskit_node_builder(cell.id, |node| {
+            node.set_row_index(index);
+            node.set_column_index(column);
+        });
+        bounds = bounds.union(cell.rect);
+    }
+    ui.ctx().accesskit_node_builder(row, |node| {
+        node.set_row_index(index);
+        node.set_bounds(egui::accesskit::Rect::new(
+            bounds.min.x.into(),
+            bounds.min.y.into(),
+            bounds.max.x.into(),
+            bounds.max.y.into(),
+        ));
+    });
+    ui.end_row();
 }
 
 fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Box<dyn std::error::Error>> {
@@ -252,7 +313,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{kittest::Queryable, Harness};
+    use egui_kittest::{
+        kittest::{NodeT, Queryable},
+        Harness,
+    };
 
     fn args(list: &[&str]) -> Result<Args, String> {
         parse_args(list.iter().map(|arg| arg.to_string()))
@@ -261,7 +325,7 @@ mod tests {
     /// The window's widgets are found by the names a screen reader gets from AccessKit.
     fn window(state: State) -> Harness<'static> {
         let mut harness = Harness::new_ui(move |ui| {
-            view(ui, &state);
+            view(ui, &state, &mut false);
         });
         harness.run();
         harness
@@ -385,12 +449,130 @@ mod tests {
     #[test]
     fn reload_is_reported_once_per_click() {
         let mut window = Harness::new_ui_state(
-            |ui, clicks: &mut u32| *clicks += view(ui, &State::Failed("offline".into())) as u32,
+            |ui, clicks: &mut u32| *clicks += view(ui, &State::Failed("offline".into()), &mut false) as u32,
             0,
         );
         window.get_by_label("Reload").click();
         window.run();
         assert_eq!(*window.state(), 1);
+    }
+
+    /// The window as the app drives it: Reload starts loading, a test ends it.
+    fn app(state: State) -> Harness<'static, (State, bool)> {
+        let mut harness = Harness::new_ui_state(
+            |ui, (state, refocus): &mut (State, bool)| {
+                if view(ui, state, refocus) {
+                    *state = State::Loading;
+                }
+            },
+            (state, false),
+        );
+        harness.run();
+        harness
+    }
+
+    fn sample() -> Listing {
+        list::parse(list::tests::SAMPLE.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn reload_keeps_the_keyboard_focus_through_the_load() {
+        for end in [State::Loaded(sample()), State::Failed("offline".into())] {
+            let mut window = app(State::Loaded(sample()));
+            window.get_by_label("Reload").focus();
+            window.run();
+            assert!(window.get_by_label("Reload").is_focused());
+            window.key_press(egui::Key::Enter);
+            window.run();
+            assert!(matches!(window.state().0, State::Loading), "Enter must reload");
+            assert_eq!(window.query_all_by_label("Reload").count(), 0, "no Reload while loading");
+            window.state_mut().0 = end;
+            window.run();
+            assert!(window.get_by_label("Reload").is_focused(), "Reload must get the focus back");
+        }
+    }
+
+    #[test]
+    fn a_reload_by_mouse_does_not_take_the_focus() {
+        let mut window = app(State::Failed("offline".into()));
+        window.get_by_label("Reload").click();
+        window.run();
+        window.state_mut().0 = State::Failed("offline".into());
+        window.run();
+        assert!(!window.get_by_label("Reload").is_focused());
+    }
+
+    #[test]
+    fn every_column_can_be_scrolled_into_a_narrow_window_from_the_keyboard() {
+        // With Reload focused too, as after a reload: arrow keys must still scroll and leave the focus.
+        for focused in [false, true] {
+            let mut window = window(State::Loaded(sample()));
+            window.set_size(egui::vec2(360.0, 210.0)).run();
+            if focused {
+                window.get_by_label("Reload").focus();
+                window.run();
+            }
+            let right = |window: &Harness, text| {
+                window.query_all_by_label(text).map(|cell| cell.rect().right()).fold(0.0, f32::max)
+            };
+            let left = |window: &Harness, text| window.get_by_label(text).rect().left();
+            let start = left(&window, "Address");
+            assert!(right(&window, "Status") > 352.0, "the window must be too narrow for every column");
+            window.key_press(egui::Key::ArrowRight);
+            window.run();
+            for text in ["Status", "enabled", "disabled"] {
+                assert!(right(&window, text) <= 352.0, "Right must bring {text} into view");
+            }
+            assert!(left(&window, "Address") < start, "Right must scroll sideways");
+            window.key_press(egui::Key::ArrowLeft);
+            window.run();
+            assert_eq!(left(&window, "Address"), start, "Left must scroll back to the first column");
+            assert_eq!(window.get_by_label("Reload").is_focused(), focused);
+        }
+    }
+
+    #[test]
+    fn a_screen_reader_is_told_when_a_load_finishes_or_fails() {
+        let mut window = app(State::Loading);
+        let live = |window: &Harness<'_, (State, bool)>, text: &str| {
+            let node = window.get_by_label(text).accesskit_node();
+            assert_eq!(node.live(), Live::Polite, "{text} must be live");
+            node.id()
+        };
+        let (heading, status) = (live(&window, "cmail"), live(&window, "Loading addresses…"));
+        window.state_mut().0 = State::Loaded(sample());
+        window.run();
+        assert_eq!((live(&window, "example.com"), live(&window, "4 addresses, 3 enabled")), (heading, status));
+        window.state_mut().0 = State::Failed("cmail: a domain is required".into());
+        window.run();
+        let failed = (live(&window, "Could not load addresses"), live(&window, "cmail: a domain is required"));
+        assert_eq!(failed, (heading, status), "the same nodes must change, so the change is read out");
+    }
+
+    #[test]
+    fn the_domain_is_a_heading_the_addresses_a_table_and_the_window_is_named() {
+        let window = window(State::Loaded(sample()));
+        assert_eq!(window.root().accesskit_node().label().as_deref(), Some("cmail"));
+        let domain = window.get_by_label("example.com").accesskit_node();
+        assert_eq!((domain.role(), domain.level()), (Role::Heading, Some(1)));
+        let table = window.get_by_label("Addresses").accesskit_node();
+        assert_eq!(
+            (table.role(), table.data().row_count(), table.data().column_count()),
+            (Role::Table, Some(6), Some(3))
+        );
+        // Each text sits in a cell of its row, so a status is read with its address.
+        let place = |text: &str| {
+            let cell = window.get_by_label(text).accesskit_node().parent().unwrap();
+            let row = cell.parent().unwrap();
+            assert_eq!(row.role(), Role::Row, "{text}");
+            assert_eq!(row.parent().map(|table| table.id()), Some(table.id()), "{text}");
+            (cell.role(), row.data().row_index(), cell.data().column_index())
+        };
+        assert_eq!(place("Status"), (Role::ColumnHeader, Some(0), Some(2)));
+        assert_eq!(place("bot@example.com"), (Role::Cell, Some(1), Some(0)));
+        let row = |text| place(text).1;
+        assert_eq!(row("hello@example.com"), row("owner@example.net (verified)"));
+        assert_eq!(place("catch-all"), (Role::Cell, Some(5), Some(0)));
     }
 
     #[test]

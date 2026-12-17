@@ -11,6 +11,11 @@
 - The trial formula signs `cmail` inside the app bundle before the bundle itself,
   so the install no longer stops at its `codesign` step on Intel Macs, where the
   linker leaves programs unsigned (#110). `brew test` now checks the signature.
+- The trial window works better with a keyboard and a screen reader (#106).
+  Reload keeps the focus through a reload, Left and Right scroll the list
+  sideways when the window is too narrow, a finished or failed load is
+  announced, the domain is a heading, the addresses are a table, and the window
+  has a name on Linux.
 - Each further domain can have a configuration file of its own,
   `~/.config/cmail/domains/<domain>.env`, in the same format as the default one
   (#82). An existing `.env` stays the default and needs no change.
