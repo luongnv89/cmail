@@ -496,16 +496,18 @@ impl Config {
         if !setting_valid(key, value) {
             return config_error("invalid configuration update");
         }
+        // Errors name the zone ID for a DOMAIN other than the one this has, as when it was saved first.
+        let named = if key == "DOMAIN" && self.get("DOMAIN") != value { "CF_ZONE_ID" } else { key };
         let locked = match self.lock() {
             Err(Error::Config(_)) => {
-                let problem = Problem::new(format!("could not save {key}"));
+                let problem = Problem::new(format!("could not save {named}"));
                 return config_error(problem.next("; ", "check file permissions"));
             }
             locked => locked?,
         };
         let new_domain = key == "DOMAIN" && locked.get("DOMAIN") != value;
         let zone = new_domain.then_some(("CF_ZONE_ID", ""));
-        self.save(locked, &zone.into_iter().chain([(key, value)]).collect::<Vec<_>>())
+        self.save_named(locked, &zone.into_iter().chain([(key, value)]).collect::<Vec<_>>(), named)
     }
 
     /// Read the file and keep other programs from writing to it until the result is saved or dropped.
@@ -515,12 +517,17 @@ impl Config {
 
     /// Save settings chosen from what `locked` read, in one write.
     pub fn save(&mut self, locked: Locked, changes: &[(&str, &str)]) -> Result<()> {
+        let key = changes.last().map_or("", |(key, _)| key); // what the user set, after what follows from it
+        self.save_named(locked, changes, key)
+    }
+
+    /// [`Config::save`], naming `named` if the write fails.
+    fn save_named(&mut self, locked: Locked, changes: &[(&str, &str)], named: &str) -> Result<()> {
         if !changes.iter().all(|(key, value)| setting_valid(key, value)) {
             return config_error("invalid configuration update");
         }
         if locked.write(changes).is_err() {
-            let key = changes.last().map_or("", |(key, _)| key); // what the user set, after what follows from it
-            return die(Problem::new(format!("could not save {key} in config"))
+            return die(Problem::new(format!("could not save {named} in config"))
                 .next(" — ", "check file/directory permissions and disk space, then re-run ")
                 .step(Step::Setup)
                 .and("; do not share secret values"));

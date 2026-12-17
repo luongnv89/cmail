@@ -252,6 +252,24 @@ class Domains(unittest.TestCase):
                 self.assertIn(f"{key}='{value}'\n", text)
             self.assertIn('CLOUDFLARE_API_TOKEN=token-com\n', text)
 
+    def test_a_new_domain_that_cannot_be_saved_names_the_zone_id(self):
+        # The zone ID a new DOMAIN clears was saved first, so errors name it, as they did before locking.
+        self.default.unlink()
+        _, err = self.cmail('config', 'set', 'DOMAIN', 'example.org', code=3)
+        self.assertIn('cmail: could not save CF_ZONE_ID; check file permissions\n', err)
+        self.private(self.default, config('example.com', 'token-com'))
+        before = self.default.read_bytes()
+        self.default.parent.chmod(0o500)
+        self.addCleanup(self.default.parent.chmod, 0o700)
+        advice = ' in config — check file/directory permissions and disk space, then re-run cmail setup; do not share secret values\n'
+        for args, named, options in ((('config', 'set', 'DOMAIN', 'example.org'), 'CF_ZONE_ID', {}),
+                                     (('config', 'set', 'DOMAIN', 'example.com'), 'DOMAIN', {}),
+                                     (('setup', '--domain', 'example.org'), 'DOMAIN', {'terminal': True})):
+            with self.subTest(args=args):
+                _, err = self.cmail(*args, code=1, **options)
+                self.assertIn(f'error: could not save {named}{advice}', err)
+        self.assertEqual(self.default.read_bytes(), before)
+
 
 if __name__ == '__main__':
     unittest.main()

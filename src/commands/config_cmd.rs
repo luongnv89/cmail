@@ -169,7 +169,12 @@ fn set(ui: &Ui, path: PathBuf, key: &str, value: Option<&str>, stdin: bool) -> R
     if !value.is_empty() && !config::field_valid(key, &value) {
         return config_error(format!("{key} has invalid input"));
     }
-    Config::read(path, &Overrides::default())?.set(key, &value)?;
+    // Compare a new DOMAIN with the saved one, as errors name the zone ID it clears.
+    let mut config = Config::read(path, &Overrides::default())?;
+    if let Ok(saved) = config::read_file(&config.path) {
+        config.put("DOMAIN", config::value_of(&saved, "DOMAIN"));
+    }
+    config.set(key, &value)?;
     ui.print(&format!("Updated {key} (value hidden)."));
     Ok(())
 }
