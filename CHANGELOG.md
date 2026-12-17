@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The desktop app has a Domains screen (#86). It lists every configured domain
+  with its setup state (`ready`, `incomplete`, `invalid` or `unused`, as
+  `cmail domains list` says), its zone status and its Email Routing, in the
+  words of `cmail status`, and what needs attention. A domain whose file cannot
+  be used or whose Cloudflare data cannot be read says why in its own row, and
+  the others still show. An unused file is listed but needs nothing. The screen
+  changes nothing.
+
 - The desktop app has Health and Settings screens (#89). Health shows each check
   of `cmail doctor` with its result and next step, and an Offline switch leaves
   out Cloudflare and GoDaddy. Settings shows every setting and changes one with

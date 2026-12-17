@@ -1,11 +1,15 @@
 # cmail desktop trial
 
-A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with four screens.
+A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with five screens.
 **Addresses** shows what `cmail list` reports for the domain in your config: each
 address, where it forwards and whether it is enabled. **Inboxes** shows the
 destination inboxes of every domain `cmail domains list` shows, grouped by the
 Cloudflare account that owns the domain (one verification covers every domain in
 that account), with each inbox's state and the addresses that forward to it.
+**Domains** lists every file `cmail domains list` shows with its setup state, its
+zone status and its Email Routing, in the words of `cmail status`, and what needs
+attention. A domain that cannot be read says why in its own row, and the others
+still show.
 **Health** runs the checks of `cmail doctor` on your config and shows each result
 with its next step; with **Offline** on, it asks nothing of Cloudflare or GoDaddy, as
 `cmail doctor --offline` does. **Settings** shows every setting and changes one with
