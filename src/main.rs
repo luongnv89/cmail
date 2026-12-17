@@ -14,7 +14,7 @@ mod probe;
 #[path = "../tests/support/mod.rs"]
 mod support;
 
-// Modules here reach the shared core as `crate::ui`, `crate::config` and so on.
+// Modules here reach the shared core as `crate::config`, `crate::context` and so on.
 use cmail::{cloudflare, config, context, error, find_in_path, godaddy, output, style};
 use std::sync::Arc;
 
