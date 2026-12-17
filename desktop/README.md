@@ -63,6 +63,26 @@ python3 desktop/tests/window_check.py                                    # macOS
 xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py    # Linux
 ```
 
+`cargo test` includes the parity tests in [`src/parity.rs`](src/parity.rs) (#90). Each
+takes one action through the app's own code and through the `cmail` built at the
+repository root, each against its own loopback Cloudflare with a copy of the same
+configuration file: changing where an address forwards, switching to a saved inbox,
+saving an inbox and saving a setting. Both must send the same writes, with the same
+bodies and in the same order, ask the same questions and leave the same file. The one
+difference allowed: the app asks before it saves an inbox or a setting, and `cmail`
+does not. Two more share one file: an inbox `cmail forward --save` saves shows in the
+app when it loads again, and a setting and an inbox the app saves show in
+`cmail config show`. An app task that adds an action adds its case to `cases()` there.
+
+The parity tests run `target/debug/cmail`, or the binary `CMAIL_BIN` names, and fail
+when it is missing or older than `src/`, so run `cargo build` first; `make test-app`
+does both. They need `python3`: [`tests/tty_answer.py`](tests/tty_answer.py) gives
+`cmail` the terminal it asks at. CI runs the desktop tests, parity tests included, on
+Linux for every pull request that changes the app or the core
+([`desktop.yml`](../.github/workflows/desktop.yml)), and on macOS after a push to
+`main` or `next`, or when started by hand
+([`desktop-macos.yml`](../.github/workflows/desktop-macos.yml)).
+
 `window_check.py` needs the CLI built (`cargo build`) only to compare versions. It
 first checks `cmail-app --version` without a display, then opens the real window
 against the loopback Cloudflare fixture with a temporary config, an empty `HOME`

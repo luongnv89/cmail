@@ -43,14 +43,17 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
           cargo --version
+      # The parity tests run this cmail against the app.
+      - name: Build the CLI
+        run: cargo build --locked
       - name: Lint and test the desktop crate
         working-directory: desktop
+        env:
+          CMAIL_BIN: ${{ github.workspace }}/target/debug/cmail
         run: |
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
           cargo build --locked
       - name: Open the window offline and read its accessibility tree
-        run: |
-          cargo build --locked
-          xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py
+        run: xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py

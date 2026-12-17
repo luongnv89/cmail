@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Tests check that the desktop app and `cmail` do the same thing (#90). Each
+  action, such as changing where an address forwards or saving a setting, is
+  taken by the app and by `cmail` against a loopback Cloudflare; both must send
+  the same requests and leave the same configuration file, and a change one
+  makes shows in the other when it reads the file again. `make test-app` runs
+  them with the other desktop tests. CI runs the desktop tests on Linux for
+  every pull request that changes the app or the core, and now also on macOS
+  after a merge to `main` or `next`.
+
 - The desktop app's Addresses screen can change where an address forwards
   (#87). A panel beside the list shows where the chosen address forwards,
   whether each inbox is verified, and the inboxes saved for it. It changes the

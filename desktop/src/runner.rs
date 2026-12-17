@@ -338,7 +338,7 @@ pub mod tests {
     use std::net::TcpListener;
 
     /// The next message of `operation`, as the window's next frames would get it.
-    fn next<T>(operation: &Operation<T>) -> Message<T> {
+    pub fn next<T>(operation: &Operation<T>) -> Message<T> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(message) = operation.poll() {
@@ -365,10 +365,20 @@ pub mod tests {
 
     /// A loopback Cloudflare: answers `METHOD /path` from `routes` and records every request.
     pub fn cloudflare(routes: HashMap<String, Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let (url, requests, _) = recording(routes);
+        (url, requests)
+    }
+
+    /// What a loopback Cloudflare has received so far.
+    pub type Log<T> = Arc<Mutex<Vec<T>>>;
+
+    /// [`cloudflare`], which also records each request with the body it carried, empty for a read.
+    pub fn recording(routes: HashMap<String, Value>) -> (String, Log<String>, Log<(String, String)>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&requests);
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let (seen, sent) = (Arc::clone(&requests), Arc::clone(&bodies));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut reader = BufReader::new(stream.unwrap());
@@ -387,17 +397,20 @@ pub mod tests {
                         _ => {}
                     }
                 }
-                reader.read_exact(&mut vec![0; length]).unwrap();
-                let (status, body) = match routes.get(&request) {
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (status, answer) = match routes.get(&request) {
                     Some(result) => ("200 OK", json!({"success": true, "result": result}).to_string()),
                     None => ("500 Internal Server Error", "unexpected request".to_string()),
                 };
+                sent.lock().unwrap().push((request.clone(), String::from_utf8_lossy(&body).into_owned()));
                 seen.lock().unwrap().push(request);
-                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                reader.get_mut().write_all(format!("{head}{body}").as_bytes()).unwrap();
+                let head =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+                reader.get_mut().write_all(format!("{head}{answer}").as_bytes()).unwrap();
             }
         });
-        (url, requests)
+        (url, requests, bodies)
     }
 
     pub const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
