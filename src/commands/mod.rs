@@ -10,22 +10,24 @@ mod status;
 
 use crate::cli::{self, Command, Invocation, SendingCommand, Shell};
 use crate::config;
+use crate::context::Context;
 use crate::error::Result;
+use crate::ui::Ui;
 
-pub fn dispatch(invocation: &Invocation) -> Result<()> {
+pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation) -> Result<()> {
     let path = config::resolve_path(invocation.cli.global.config.as_deref());
-    let Some(command) = &invocation.cli.command else { return status::default_list(path) };
+    let Some(command) = &invocation.cli.command else { return status::default_list(ctx, ui, path) };
     match command {
-        Command::Setup(args) => setup::setup(path, args),
-        Command::Status => status::status(path),
-        Command::List { domain } => status::list(path, domain.clone()),
-        Command::Forward(args) => forward::forward(path, args, invocation.cli.global.config.as_deref()),
-        Command::Doctor { offline } => doctor::doctor(path, *offline),
-        Command::SendAs => setup::send_as(path),
-        Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(path, args),
+        Command::Setup(args) => setup::setup(ctx, ui, path, args),
+        Command::Status => status::status(ctx, ui, path),
+        Command::List { domain } => status::list(ctx, ui, path, domain.clone()),
+        Command::Forward(args) => forward::forward(ctx, path, args, invocation.cli.global.config.as_deref()),
+        Command::Doctor { offline } => doctor::doctor(ctx, ui, path, *offline),
+        Command::SendAs => setup::send_as(path)?.guide(ctx),
+        Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),
-        Command::Notify(args) => notify::notify(path, args),
-        Command::Config { command: Some(sub) } => config_cmd::run(sub, path),
+        Command::Notify(args) => notify::notify(ctx, ui, path, args),
+        Command::Config { command: Some(sub) } => config_cmd::run(ui, sub, path),
         Command::Config { command: None } => Ok(()),
         Command::Completion { shell } => {
             completion(*shell);

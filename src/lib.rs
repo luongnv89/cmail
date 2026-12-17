@@ -1,19 +1,19 @@
 //! The cmail core: everything the command line and the desktop app share.
 //!
-//! A command that lives here never reads a terminal. It asks, waits and reports through
-//! [`prompt::Prompts`], which each program implements. `forward` is the first one; the other
-//! commands are still in the `cmail` binary.
+//! Code here never touches a terminal. It asks, waits and reports through [`prompt::Prompts`],
+//! which each program implements. Every run has its own [`context::Context`], so one process can
+//! run several at once. `forward` is the first command here; the others are still in the `cmail`
+//! binary.
 
 pub mod cloudflare;
 pub mod config;
+pub mod context;
 pub mod error;
 pub mod forward;
 pub mod godaddy;
 pub mod output;
 pub mod prompt;
 pub mod style;
-pub mod term;
-pub mod ui;
 
 use std::path::PathBuf;
 

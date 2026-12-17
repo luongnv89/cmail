@@ -1,9 +1,11 @@
 //! Terminal state, hidden input, interrupts, and test-observable sleeping.
 
+use crate::ui::Ui;
 use std::io::{self, BufRead, Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Process-wide like the terminal on stdin it belongs to: the signal thread restores it.
 static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
 
 pub fn stdin_is_tty() -> bool {
@@ -78,16 +80,8 @@ pub fn sleep(seconds: u64) {
     std::thread::sleep(Duration::from_secs(seconds));
 }
 
-/// What to print when an interrupt arrives (setup prints its recovery guide).
-pub type InterruptHook = fn();
-static INTERRUPT_HOOK: Mutex<Option<InterruptHook>> = Mutex::new(None);
-
-pub fn set_interrupt_hook(hook: Option<InterruptHook>) {
-    *INTERRUPT_HOOK.lock().unwrap() = hook;
-}
-
-/// SIGINT exits 130 and SIGTERM 143, after restoring echo and running the hook.
-pub fn install_signal_handlers() {
+/// SIGINT exits 130 and SIGTERM 143, after restoring echo and telling `ui`.
+pub fn install_signal_handlers(ui: Arc<Ui>) {
     use signal_hook::consts::{SIGINT, SIGTERM};
     let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGINT, SIGTERM]) else {
         return;
@@ -95,11 +89,7 @@ pub fn install_signal_handlers() {
     std::thread::spawn(move || {
         if let Some(signal) = signals.forever().next() {
             restore_echo();
-            crate::ui::clear_progress();
-            let hook = INTERRUPT_HOOK.lock().ok().and_then(|hook| *hook);
-            if let Some(hook) = hook {
-                hook();
-            }
+            ui.interrupt();
             let _ = io::stderr().flush();
             std::process::exit(if signal == SIGINT { 130 } else { 143 });
         }

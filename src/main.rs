@@ -2,10 +2,21 @@
 
 mod cli;
 mod commands;
+mod term;
 mod terminal;
+mod ui;
+
+#[cfg(test)]
+#[path = "../tests/support/probe.rs"]
+mod probe;
+#[cfg(test)]
+#[allow(dead_code)] // the unit tests need only part of it
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 // Modules here reach the shared core as `crate::ui`, `crate::config` and so on.
-use cmail::{cloudflare, config, error, find_in_path, godaddy, output, style, term, ui};
+use cmail::{cloudflare, config, context, error, find_in_path, godaddy, output, style};
+use std::sync::Arc;
 
 fn env_value(key: &str) -> Option<String> {
     std::env::var(key).ok()
@@ -22,46 +33,42 @@ fn run() -> i32 {
         cli::Parsed::Run(invocation) => invocation,
         cli::Parsed::Done(code, error) => {
             if let Some((message, command)) = error {
-                ui::init(ui::Ctx { command, err: err_mode, ..default_ctx() });
-                return ui::report(&error::Error::Usage(message));
+                let options = ui::Options {
+                    json: false,
+                    verbose: false,
+                    quiet: false,
+                    no_browser: false,
+                    command,
+                    err: err_mode,
+                    out: style::Mode::plain(),
+                };
+                return ui::Ui::new(options).report(&error::Error::Usage(message));
             }
             return code;
         }
     };
-    let wait_timeout = match &invocation.cli.command {
-        Some(cli::Command::Setup(setup)) => setup.wait_timeout,
-        Some(cli::Command::Sending { command: Some(cli::SendingCommand::Enable(args)) }) => args.wait_timeout,
-        _ => 1200,
-    };
-    ui::init(ui::Ctx {
+    let ui = Arc::new(ui::Ui::new(ui::Options {
         json: invocation.json,
-        timeout: invocation.timeout,
-        wait_timeout,
         verbose: invocation.verbose,
         quiet: invocation.quiet,
         no_browser: invocation.cli.global.no_browser,
         command: invocation.command_path.clone(),
         err: err_mode,
         out: style::Mode::detect(&env, term::fd_is_tty(1), invocation.json, no_color, term::fd_columns(1)),
-    });
-    term::install_signal_handlers();
-    match commands::dispatch(&invocation) {
-        Ok(()) => 0,
-        Err(error) => ui::report(&error),
+    }));
+    term::install_signal_handlers(Arc::clone(&ui));
+    let mut ctx = context::Context::new(&*ui);
+    ctx.timeout = invocation.timeout;
+    match &invocation.cli.command {
+        Some(cli::Command::Setup(setup)) => ctx.wait_timeout = setup.wait_timeout,
+        Some(cli::Command::Sending { command: Some(cli::SendingCommand::Enable(args)) }) => {
+            ctx.wait_timeout = args.wait_timeout
+        }
+        _ => {}
     }
-}
-
-fn default_ctx() -> ui::Ctx {
-    ui::Ctx {
-        json: false,
-        timeout: 30,
-        wait_timeout: 1200,
-        verbose: false,
-        quiet: false,
-        no_browser: false,
-        command: String::new(),
-        err: style::Mode::plain(),
-        out: style::Mode::plain(),
+    match commands::dispatch(&ctx, &ui, &invocation) {
+        Ok(()) => 0,
+        Err(error) => ui.report(&error),
     }
 }
 

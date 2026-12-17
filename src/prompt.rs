@@ -50,7 +50,7 @@ pub struct Wait<'a> {
 pub enum Waited {
     /// The time passed; check again.
     Elapsed,
-    /// The user stopped waiting.
+    /// The user stopped waiting. The command stops there, without another check.
     Cancelled,
 }
 
@@ -73,12 +73,16 @@ pub trait Prompts {
     /// Let the user read or do something first; false when they did not continue.
     fn pause(&self) -> bool;
 
+    /// Wait `wait.seconds`, or return [`Waited::Cancelled`] as soon as the user stops it.
     fn wait(&self, wait: &Wait<'_>) -> Waited;
 
     /// Open `url` in a browser if possible, and always show it.
     fn open_link(&self, url: &str);
 
     fn progress(&self, event: Progress<'_>);
+
+    /// A request about to be sent, for a program that can show such detail. Never holds a secret.
+    fn request(&self, _message: &str) {}
 }
 
 /// Typed approval for a charge: true only when the user typed exactly `phrase`. The comparison

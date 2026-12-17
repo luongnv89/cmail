@@ -1,20 +1,11 @@
 //! Result rendering on stdout: JSON envelopes, check lists, and plain records.
 
 use crate::style::{self, boxed, clean, span, Level, Mode, Role};
-use crate::ui;
 use serde_json::{json, Value};
 
 /// `{schema_version:1, command, data}` on one line.
 pub fn envelope(command: &str, data: Value) -> String {
     json!({"schema_version": 1, "command": command, "data": data}).to_string()
-}
-
-pub fn print(text: &str) {
-    ui::clear_progress();
-    print!("{text}");
-    if !text.ends_with('\n') {
-        println!();
-    }
 }
 
 /// One tab-separated record with escaped fields.
@@ -126,15 +117,6 @@ fn checks_footer(mode: &Mode, checks: &[Check], extra: Option<String>) -> String
         footer.push_str(&format!("{sep}{extra}"));
     }
     footer
-}
-
-/// Print checks in the selected format; JSON goes in the command's envelope.
-pub fn print_checks(command: &str, title: &str, checks: &[Check]) {
-    if ui::ctx().json {
-        print(&envelope(command, json!({"checks": checks_json(checks)})));
-    } else {
-        print(&checks_text(&ui::ctx().out, title, checks, None));
-    }
 }
 
 pub fn elapsed(seconds: u64) -> String {

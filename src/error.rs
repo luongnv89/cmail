@@ -8,6 +8,8 @@ pub enum Error {
     Config(String),
     /// Provider, network, or runtime failure (exit 1).
     Fail(String),
+    /// The user stopped a wait (exit 130, as for an interrupt).
+    Cancelled(String),
     /// Diagnostics were already printed; exit with this code.
     Exit(i32),
 }
@@ -20,6 +22,7 @@ impl Error {
             Error::Usage(_) => 2,
             Error::Config(_) => 3,
             Error::Fail(_) => 1,
+            Error::Cancelled(_) => 130,
             Error::Exit(code) => *code,
         }
     }

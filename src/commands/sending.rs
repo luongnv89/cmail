@@ -9,9 +9,11 @@
 use crate::cli::{Dmarc, SendingEnableArgs};
 use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, Cf, Failure, ListError};
 use crate::config::{Config, Overrides};
+use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Result};
-use crate::output::{self, check, checks_json, checks_text, envelope, Check};
-use crate::{term, ui};
+use crate::output::{check, checks_json, checks_text, envelope, Check};
+use crate::term;
+use crate::ui::Ui;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -56,11 +58,11 @@ enum Outcome {
     AddNone,
 }
 
-pub fn enable(path: PathBuf, args: &SendingEnableArgs) -> Result<()> {
+pub fn enable(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SendingEnableArgs) -> Result<()> {
     let mut config = Config::load(path, &Overrides::default())?;
     let dry_run = args.dry_run || config.get("DRY_RUN") == "1";
     // Same order as setup: refuse what cannot finish before any provider or DNS call.
-    if !dry_run && ui::ctx().json {
+    if !dry_run && ui.options.json {
         return usage("JSON sending enable output requires --dry-run");
     }
     if !dry_run && !term::stdin_is_tty() {
@@ -70,53 +72,56 @@ pub fn enable(path: PathBuf, args: &SendingEnableArgs) -> Result<()> {
     let zone = config.get("CF_ZONE_ID").to_string();
     require_sending_token(&config)?;
     if dry_run {
-        return plan(&config, &domain, &zone, args.dmarc);
+        return plan(ctx, ui, &config, &domain, &zone, args.dmarc);
     }
     if domain.is_empty() || zone.is_empty() {
         return config_error("DOMAIN and CF_ZONE_ID are required — run cmail setup first");
     }
     if config.get("CF_SENDING_TOKEN").is_empty() {
-        ensure_token(&mut config, &domain, &zone)?;
+        ensure_token(ctx, &mut config, &domain, &zone)?;
     }
     let cf = Cf::sending(&config)?;
-    ui::step(&format!("Cloudflare Email Sending: {domain}"));
-    let entries = list_before_write(&cf, &zone)?;
+    ctx.step(&format!("Cloudflare Email Sending: {domain}"));
+    let entries = list_before_write(ctx, &cf, &zone)?;
     if find(&entries, &domain, UNCHANGED)?.is_some_and(|(_, enabled)| enabled) {
-        output::print(&format!("sending already enabled for {domain}"));
+        ctx.result(&format!("sending already enabled for {domain}"));
         return Ok(());
     }
     // The spike's order: the records Cloudflare adds first, then the DMARC decision.
-    ui::always(&records_preview(&domain));
-    let state = lookup_dmarc(&domain)?;
+    ctx.text(&records_preview(&domain));
+    let state = lookup_dmarc(ctx, &domain)?;
     let mut outcome = match (&state, args.dmarc) {
         (DmarcState::Present { .. }, _) => Outcome::Keep,
         (DmarcState::Missing, Dmarc::Reject) => Outcome::Reject,
         (DmarcState::Missing, Dmarc::Monitor) => Outcome::AddNone,
         (DmarcState::Missing, Dmarc::Auto) => {
-            ui::warn(&format!("_dmarc.{domain} has no DMARC record"));
-            if ui::confirm(&format!("Do you send as @{domain} from Gmail (cmail send-as) or any other service?")) {
+            ctx.warn(&format!("_dmarc.{domain} has no DMARC record"));
+            if ctx
+                .prompts
+                .confirm(&format!("Do you send as @{domain} from Gmail (cmail send-as) or any other service?"))
+            {
                 Outcome::AddNone
             } else {
                 Outcome::Reject
             }
         }
     };
-    ui::always(&dmarc_preview(&domain, &state, outcome));
+    ctx.text(&dmarc_preview(&domain, &state, outcome));
     if outcome == Outcome::AddNone {
-        ui::always(&none_instructions(&domain));
-        wait_for_dmarc(&domain)?;
+        ctx.text(&none_instructions(&domain));
+        wait_for_dmarc(ctx, &domain)?;
         outcome = Outcome::Keep;
-        ui::ok(&format!("_dmarc.{domain} found — Cloudflare keeps an existing DMARC record unchanged"));
+        ctx.done(&format!("_dmarc.{domain} found — Cloudflare keeps an existing DMARC record unchanged"));
     }
     let question = if outcome == Outcome::Reject {
         format!("Onboard {domain} to Cloudflare Email Sending (Cloudflare adds v=DMARC1; p=reject;)?")
     } else {
         format!("Onboard {domain} to Cloudflare Email Sending?")
     };
-    if !ui::confirm(&question) {
+    if !ctx.prompts.confirm(&question) {
         return die(format!("cancelled — nothing was changed; {domain} is not onboarded for sending"));
     }
-    onboard(&cf, &zone, &domain)
+    onboard(ctx, &cf, &zone, &domain)
 }
 
 /// Refuse CF_SENDING_TOKEN when it is CLOUDFLARE_API_TOKEN: the main token must never reach `/email/sending/*`.
@@ -132,9 +137,9 @@ pub(crate) fn require_sending_token(config: &Config) -> Result<()> {
 
 /// POST once, then trust only the read-back: an error counts as success only when
 /// Cloudflare then lists DOMAIN with `enabled: true`.
-fn onboard(cf: &Cf, zone: &str, domain: &str) -> Result<()> {
+fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
     let path = format!("/zones/{zone}/email/sending/subdomains");
-    let posted = cf.call("POST", &path, Some(&json!({"name": domain})), None)?;
+    let posted = cf.call(ctx, "POST", &path, Some(&json!({"name": domain})), None)?;
     // From here on the write may have happened: every failure says so, with the POST's own answer.
     let after = match &posted {
         Ok(_) => UNCONFIRMED.to_string(),
@@ -144,13 +149,13 @@ fn onboard(cf: &Cf, zone: &str, domain: &str) -> Result<()> {
             codes_text(&error.codes)
         ),
     };
-    let entries = list_after_write(cf, zone, domain, &after)?;
+    let entries = list_after_write(ctx, cf, zone, domain, &after)?;
     let found = find(&entries, domain, &after)?;
     if let Err(error) = posted {
         if !found.is_some_and(|(_, enabled)| enabled) {
-            return cf.fail("POST", &path, error);
+            return cf.fail(ctx, "POST", &path, error);
         }
-        ui::note(&format!(
+        ctx.note(&format!(
             "Cloudflare answered HTTP {} to the request, but {domain} now reads back as enabled",
             error.status
         ));
@@ -162,19 +167,19 @@ fn onboard(cf: &Cf, zone: &str, domain: &str) -> Result<()> {
     };
     let mut lines = vec![format!("Email Sending enabled for {domain}")];
     match subdomain_id(entry) {
-        None => ui::warn(
+        None => ctx.warn(
             "Cloudflare returned no usable subdomain id — skipping the DNS record read-back; see Compute > Email Service > Email Sending in the dashboard",
         ),
         Some(id) => {
             // Onboarding is already confirmed; a failed record listing is reported, not fatal.
             let dns = format!("/zones/{zone}/email/sending/subdomains/{id}/dns");
-            match cf.attempt("GET", &dns, None, None) {
-                Err(failure) => ui::warn(&format!(
+            match cf.attempt(ctx, "GET", &dns, None, None) {
+                Err(failure) => ctx.warn(&format!(
                     "could not read the DNS records Cloudflare manages for sending ({}) — check DNS > Records in the dashboard",
                     failure_text(&failure)
                 )),
                 Ok(response) => match response.get("result").and_then(Value::as_array) {
-                    None => ui::warn(
+                    None => ctx.warn(
                         "Cloudflare returned no DNS record list for the sending subdomain — check DNS > Records in the dashboard",
                     ),
                     Some(records) => {
@@ -185,20 +190,20 @@ fn onboard(cf: &Cf, zone: &str, domain: &str) -> Result<()> {
             }
         }
     }
-    output::print(&lines.join("\n"));
-    ui::note(
+    ctx.result(&lines.join("\n"));
+    ctx.note(
         "DNS can take 5–15 minutes to take effect; then test with cmail notify --subject \"cmail test\" \"it works\"",
     );
     Ok(())
 }
 
 /// The subdomain list before any write: a failure prints its usual hint and changes nothing.
-fn list_before_write(cf: &Cf, zone: &str) -> Result<Vec<Value>> {
-    match cf.sending_subdomains(zone) {
+fn list_before_write(ctx: &Context<'_>, cf: &Cf, zone: &str) -> Result<Vec<Value>> {
+    match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
-        Err(ListError::Failed { path, failure: Failure::Api(error) }) => cf.fail("GET", &path, error),
+        Err(ListError::Failed { path, failure: Failure::Api(error) }) => cf.fail(ctx, "GET", &path, error),
         Err(ListError::Failed { path, failure: Failure::Transport(kind) }) => {
-            warn_transport("GET");
+            warn_transport(ctx, "GET");
             die(format!("Cloudflare request failed: GET {path} ({kind})"))
         }
         Err(ListError::Malformed(reason)) => die(format!("{reason} — {UNCHANGED}")),
@@ -207,15 +212,15 @@ fn list_before_write(cf: &Cf, zone: &str) -> Result<Vec<Value>> {
 
 /// The read-back after the POST: whatever fails, the message says the request was sent
 /// (`after`), because Cloudflare may already have onboarded DOMAIN.
-fn list_after_write(cf: &Cf, zone: &str, domain: &str, after: &str) -> Result<Vec<Value>> {
-    match cf.sending_subdomains(zone) {
+fn list_after_write(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str, after: &str) -> Result<Vec<Value>> {
+    match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
         Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
-            ui::warn(&sending_hint(error.status, &error.codes, domain));
+            ctx.warn(&sending_hint(error.status, &error.codes, domain));
             die(format!("Cloudflare API error: GET {path} (HTTP {}): {} — {after}", error.status, error.detail))
         }
         Err(ListError::Failed { path, failure: Failure::Transport(kind) }) => {
-            warn_transport("GET");
+            warn_transport(ctx, "GET");
             die(format!("Cloudflare request failed: GET {path} ({kind}) — {after}"))
         }
         Err(ListError::Malformed(reason)) => die(format!("{reason} — {after}")),
@@ -328,11 +333,11 @@ Public DNS can cache the missing answer for up to 30 minutes after you add it.
 /// re-check runs at the deadline, so even `--wait-timeout 1` re-checks once. Up to DOH_RETRIES
 /// consecutive unreadable answers are ridden out; only a readable answer showing the record ends
 /// the wait, so an error never counts as found (fail closed).
-fn wait_for_dmarc(domain: &str) -> Result<()> {
-    let limit = ui::ctx().wait_timeout;
+fn wait_for_dmarc(ctx: &Context<'_>, domain: &str) -> Result<()> {
+    let limit = ctx.wait_timeout;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(limit);
-    ui::note(&format!("waiting for _dmarc.{domain} in public DNS (rechecking every 15s, up to {limit}s)…"));
+    ctx.note(&format!("waiting for _dmarc.{domain} in public DNS (rechecking every 15s, up to {limit}s)…"));
     let mut errors = 0;
     let mut last_error = None;
     let rounds = limit.div_ceil(15).max(1);
@@ -343,14 +348,14 @@ fn wait_for_dmarc(domain: &str) -> Result<()> {
             break; // the previous round already re-checked at the deadline
         }
         if left > 0 {
-            ui::wait("_dmarc record", started, limit, "missing", left.min(15));
+            ctx.wait("_dmarc record", started, "missing", left.min(15))?;
         }
-        match read_dmarc(domain)? {
+        match read_dmarc(ctx, domain)? {
             Ok(DmarcState::Present { .. }) => return Ok(()),
             Ok(DmarcState::Missing) => {
                 errors = 0;
                 last_error = None;
-                ui::wait_note("_dmarc still missing — waiting…");
+                ctx.waiting("_dmarc still missing — waiting…");
             }
             Err(reason) => {
                 errors += 1;
@@ -360,7 +365,7 @@ fn wait_for_dmarc(domain: &str) -> Result<()> {
                 // Only promise a retry when another re-check will actually run.
                 let retry = round + 1 < rounds && Instant::now() < deadline;
                 let next = if retry { "retrying" } else { "no time left to retry" };
-                ui::warn(&format!(
+                ctx.warn(&format!(
                     "could not read _dmarc.{domain} from public DNS ({reason}) ({errors}/{DOH_RETRIES}) — {next}"
                 ));
                 last_error = Some(reason);
@@ -370,7 +375,7 @@ fn wait_for_dmarc(domain: &str) -> Result<()> {
     if let Some(reason) = last_error {
         return unreadable(domain, &reason);
     }
-    ui::warn(&format!(
+    ctx.warn(&format!(
         "_dmarc.{domain} is still missing after {limit}s — add the record, then rerun cmail sending enable (public DNS can cache a missing answer for up to 30 minutes). Nothing was changed"
     ));
     Err(Error::Exit(3))
@@ -398,8 +403,8 @@ fn doh_url() -> Result<String> {
 
 /// Read `_dmarc.DOMAIN` TXT over DoH with no credential. Any failure stops: an
 /// unreadable answer must never pass for "missing" or "present".
-fn lookup_dmarc(domain: &str) -> Result<DmarcState> {
-    match read_dmarc(domain)? {
+fn lookup_dmarc(ctx: &Context<'_>, domain: &str) -> Result<DmarcState> {
+    match read_dmarc(ctx, domain)? {
         Ok(state) => Ok(state),
         Err(reason) => unreadable(domain, &reason),
     }
@@ -412,10 +417,10 @@ fn unreadable<T>(domain: &str, reason: &str) -> Result<T> {
 }
 
 /// One DoH lookup. The outer error is a bad CMAIL_DOH_URL; the inner one an unreadable answer.
-fn read_dmarc(domain: &str) -> Result<std::result::Result<DmarcState, String>> {
+fn read_dmarc(ctx: &Context<'_>, domain: &str) -> Result<std::result::Result<DmarcState, String>> {
     let url = format!("{}?name=_dmarc.{domain}&type=TXT", doh_url()?);
-    let seconds = (ui::ctx().timeout as u64).max(1);
-    ui::verbose(&format!("Request: public DNS TXT _dmarc.{domain} (timeout {seconds}s)"));
+    let seconds = (ctx.timeout as u64).max(1);
+    ctx.prompts.request(&format!("Request: public DNS TXT _dmarc.{domain} (timeout {seconds}s)"));
     let timeout = Duration::from_secs(seconds);
     let agent = ureq::AgentBuilder::new().timeout_connect(timeout).timeout(timeout).build();
     let answer = match agent.get(&url).set("Accept", "application/dns-json").call() {
@@ -496,9 +501,9 @@ fn policy(record: &str) -> Option<String> {
 
 /// Guided creation of the sending-only token. A candidate is accepted only after the
 /// subdomain list answers with it; nothing else uses it before then.
-fn ensure_token(config: &mut Config, domain: &str, zone: &str) -> Result<()> {
-    ui::step("Cloudflare sending token");
-    ui::always(&format!(
+fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str) -> Result<()> {
+    ctx.step("Cloudflare sending token");
+    ctx.text(&format!(
         "Email Sending needs its own Cloudflare API token, separate from CLOUDFLARE_API_TOKEN
 (that token keeps its four receiving permissions). Create it now (browser will open):
 
@@ -513,38 +518,38 @@ fn ensure_token(config: &mut Config, domain: &str, zone: &str) -> Result<()> {
 
 "
     ));
-    ui::open_url("https://dash.cloudflare.com/profile/api-tokens");
+    ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
     let path = format!("/zones/{zone}/email/sending/subdomains?per_page=50&page=1");
     loop {
-        let Some(pasted) = ui::ask("paste Cloudflare sending token", true) else {
+        let Some(pasted) = ctx.prompts.ask("paste Cloudflare sending token", true) else {
             return die("no token input — run cmail sending enable in an interactive terminal or set it with cmail config set CF_SENDING_TOKEN --stdin");
         };
         if pasted.is_empty() {
             return die("token required — create a sending-only token at https://dash.cloudflare.com/profile/api-tokens and rerun cmail sending enable");
         }
         if pasted == config.get("CLOUDFLARE_API_TOKEN") {
-            ui::warn("that is CLOUDFLARE_API_TOKEN — create a separate token with only Email Sending · Edit");
+            ctx.warn("that is CLOUDFLARE_API_TOKEN — create a separate token with only Email Sending · Edit");
             continue;
         }
         let mut cf = Cf::sending(config)?;
         cf.set_token(&pasted);
-        match cf.call("GET", &path, None, None)? {
+        match cf.call(ctx, "GET", &path, None, None)? {
             Ok(_) => {
                 config.set("CF_SENDING_TOKEN", &pasted)?;
-                ui::ok("sending token verified and saved to your config");
+                ctx.done("sending token verified and saved to your config");
                 return Ok(());
             }
             Err(error) if error.status == 401 || error.status == 403 => {
-                ui::warn(&sending_hint(error.status, &error.codes, domain));
+                ctx.warn(&sending_hint(error.status, &error.codes, domain));
             }
-            Err(error) => return cf.fail("GET", &path, error),
+            Err(error) => return cf.fail(ctx, "GET", &path, error),
         }
     }
 }
 
 /// Read-only plan: no token flow, writes, prompts, browser or waits. Missing settings
 /// are blocked checks (exit 0, like setup's plan); each lookup runs only when its inputs exist.
-fn plan(config: &Config, domain: &str, zone: &str, mode: Dmarc) -> Result<()> {
+fn plan(ctx: &Context<'_>, ui: &Ui, config: &Config, domain: &str, zone: &str, mode: Dmarc) -> Result<()> {
     let mut actions: Vec<Check> = Vec::new();
     let mut act = |name: &str, state: &str, message: &str, next: &str| actions.push(check(name, state, message, next));
     let missing: Vec<&str> = [("DOMAIN", domain), ("CF_ZONE_ID", zone)]
@@ -573,7 +578,7 @@ fn plan(config: &Config, domain: &str, zone: &str, mode: Dmarc) -> Result<()> {
         act("sending", "manual", "Not checked: Email Sending state needs DOMAIN and CF_ZONE_ID.", "");
     } else {
         let cf = Cf::sending(config)?;
-        let entries = list_before_write(&cf, zone)?;
+        let entries = list_before_write(ctx, &cf, zone)?;
         let state = find(&entries, domain, UNCHANGED)?.map(|(_, enabled)| enabled);
         enabled = Some(state == Some(true));
         if state == Some(true) {
@@ -594,7 +599,7 @@ fn plan(config: &Config, domain: &str, zone: &str, mode: Dmarc) -> Result<()> {
             ),
             "",
         );
-        let state = lookup_dmarc(domain)?;
+        let state = lookup_dmarc(ctx, domain)?;
         match &state {
             DmarcState::Present { policy, record } => {
                 dmarc = json!({"state": "present", "policy": policy, "record": record});
@@ -633,18 +638,18 @@ fn plan(config: &Config, domain: &str, zone: &str, mode: Dmarc) -> Result<()> {
             }
         }
     }
-    if ui::ctx().json {
+    if ui.options.json {
         let blockers: Vec<&str> = actions.iter().filter(|a| a.state == "blocked").map(|a| a.message.as_str()).collect();
         let domain = if domain.is_empty() { Value::Null } else { json!(domain) };
         let data = json!({"dry_run": true, "domain": domain, "dmarc": dmarc, "actions": checks_json(&actions),
                           "blockers": blockers});
-        output::print(&envelope("sending enable", data));
+        ui.print(&envelope("sending enable", data));
     } else {
         let title = match domain {
             "" => "Read-only Email Sending plan (DOMAIN not set)".to_string(),
             _ => format!("Read-only Email Sending plan for {domain}"),
         };
-        output::print(&checks_text(&ui::ctx().out, &title, &actions, None));
+        ui.print(&checks_text(&ui.options.out, &title, &actions, None));
     }
     Ok(())
 }
@@ -655,6 +660,16 @@ mod tests {
 
     fn present(policy: &str, record: &str) -> DmarcState {
         DmarcState::Present { policy: Some(policy.into()), record: record.into() }
+    }
+
+    #[test]
+    fn a_stopped_dmarc_wait_reads_no_dns() {
+        let _fixture = crate::support::Fixture::new(""); // holds the environment for this test
+        std::env::set_var("CMAIL_DOH_URL", "not a loopback URL"); // a lookup would fail with Error::Config
+        let prompts = crate::probe::Probe::new([], 0, &|| ());
+        let result = wait_for_dmarc(&Context::new(&prompts), "example.com");
+        std::env::remove_var("CMAIL_DOH_URL");
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
     }
 
     #[test]

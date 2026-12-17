@@ -3,8 +3,8 @@
 //! Every failure explains what to check next and never prints the token.
 
 use crate::config::Config;
+use crate::context::Context;
 use crate::error::{die, Result};
-use crate::ui;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
@@ -156,15 +156,15 @@ pub fn codes_text(codes: &[i64]) -> String {
 
 /// What printed before a transport failure stops a call: the network checklist, plus the
 /// unknown-outcome warning for a write.
-pub fn warn_transport(method: &str) {
-    ui::warn("check your connection, DNS, proxy and https://www.cloudflarestatus.com/; this is not evidence of an invalid token");
+pub fn warn_transport(ctx: &Context<'_>, method: &str) {
+    ctx.warn("check your connection, DNS, proxy and https://www.cloudflarestatus.com/; this is not evidence of an invalid token");
     if method != "GET" {
-        ui::warn("the write outcome is unknown — inspect the Cloudflare dashboard before retrying");
+        ctx.warn("the write outcome is unknown — inspect the Cloudflare dashboard before retrying");
     }
 }
 
-pub fn account_recovery(domain: &str) {
-    ui::always(&format!(
+pub fn account_recovery(ctx: &Context<'_>, domain: &str) {
+    ctx.text(&format!(
         "To unlock account discovery:
   1. Open https://dash.cloudflare.com/profile/api-tokens and edit your token.
      An active token is not proof of account/zone access. Under Account Resources,
@@ -239,26 +239,33 @@ impl Cf {
     }
 
     /// True only for an active token; errors are silent (doctor reports them).
-    pub fn token_valid(&self) -> bool {
+    pub fn token_valid(&self, ctx: &Context<'_>) -> bool {
         if self.token.is_empty() {
             return false;
         }
-        match self.send("GET", "/user/tokens/verify", None, ui::ctx().timeout as u64) {
+        match self.send("GET", "/user/tokens/verify", None, ctx.timeout as u64) {
             Ok((200..=299, body)) => serde_json::from_str::<Value>(&body)
                 .is_ok_and(|v| v.pointer("/result/status").and_then(Value::as_str) == Some("active")),
             _ => false,
         }
     }
 
-    pub fn get(&self, path: &str) -> Result<Value> {
-        self.request("GET", path, None, None)
+    pub fn get(&self, ctx: &Context<'_>, path: &str) -> Result<Value> {
+        self.request(ctx, "GET", path, None, None)
     }
 
     /// One API call with shared diagnostics. `limit` shortens the timeout for bounded waits.
-    pub fn request(&self, method: &str, path: &str, body: Option<&Value>, limit: Option<u64>) -> Result<Value> {
-        match self.call(method, path, body, limit)? {
+    pub fn request(
+        &self,
+        ctx: &Context<'_>,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        limit: Option<u64>,
+    ) -> Result<Value> {
+        match self.call(ctx, method, path, body, limit)? {
             Ok(value) => Ok(value),
-            Err(error) => self.fail(method, path, error),
+            Err(error) => self.fail(ctx, method, path, error),
         }
     }
 
@@ -266,16 +273,17 @@ impl Cf {
     /// Transport failures still stop here: their outcome is unknown, so no caller may treat them as answers.
     pub fn call(
         &self,
+        ctx: &Context<'_>,
         method: &str,
         path: &str,
         body: Option<&Value>,
         limit: Option<u64>,
     ) -> Result<std::result::Result<Value, ApiError>> {
-        match self.attempt(method, path, body, limit) {
+        match self.attempt(ctx, method, path, body, limit) {
             Ok(value) => Ok(Ok(value)),
             Err(Failure::Api(error)) => Ok(Err(error)),
             Err(Failure::Transport(kind)) => {
-                warn_transport(method);
+                warn_transport(ctx, method);
                 die(format!("Cloudflare request failed: {method} {path} ({kind})"))
             }
         }
@@ -285,14 +293,15 @@ impl Cf {
     /// callers that must explain a failure in their own context (such as after a write).
     pub fn attempt(
         &self,
+        ctx: &Context<'_>,
         method: &str,
         path: &str,
         body: Option<&Value>,
         limit: Option<u64>,
     ) -> std::result::Result<Value, Failure> {
-        let configured = ui::ctx().timeout as u64;
+        let configured = ctx.timeout as u64;
         let seconds = limit.map_or(configured, |l| l.min(configured));
-        ui::verbose(&format!("Request: Cloudflare {method} {path} (timeout {configured}s)"));
+        ctx.prompts.request(&format!("Request: Cloudflare {method} {path} (timeout {configured}s)"));
         let (status, body) = self.send(method, path, body, seconds).map_err(Failure::Transport)?;
         let parsed: Option<Value> = serde_json::from_str(&body).ok();
         let success = parsed.as_ref().is_some_and(|v| v.get("success") == Some(&Value::Bool(true)));
@@ -333,52 +342,52 @@ impl Cf {
     }
 
     /// Print the hint for a failed call and stop with its status and redacted detail.
-    pub fn fail<T>(&self, method: &str, path: &str, error: ApiError) -> Result<T> {
+    pub fn fail<T>(&self, ctx: &Context<'_>, method: &str, path: &str, error: ApiError) -> Result<T> {
         let ApiError { status, codes, detail } = error;
         let domain = if self.domain.is_empty() { "your domain" } else { &self.domain };
         let route = path.split('?').next().unwrap_or(path);
         if route.contains("/email/sending/") {
             // Sending routes use their own token and table; the receive-token hints below would mislead.
-            ui::warn(&sending_hint(status, &codes, domain));
+            ctx.warn(&sending_hint(status, &codes, domain));
             return die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"));
         }
         if status == 401 || status == 403 {
             if route.starts_with("/accounts/") && route.contains("/email/routing/addresses") {
-                ui::warn("check token access to this account and grant Account > Email Routing Addresses > Edit");
+                ctx.warn("check token access to this account and grant Account > Email Routing Addresses > Edit");
             } else if route.starts_with("/zones/") && route.contains("/email/routing/rules") {
-                ui::warn("check token access to this zone and grant Zone > Email Routing Rules > Edit");
+                ctx.warn("check token access to this zone and grant Zone > Email Routing Rules > Edit");
             } else if route.starts_with("/zones/") && route.contains("/email/routing") {
-                ui::warn("check token access to this zone and grant Zone > Zone Settings > Edit");
+                ctx.warn("check token access to this zone and grant Zone > Zone Settings > Edit");
             } else if route == "/accounts" {
-                account_recovery(domain);
+                account_recovery(ctx, domain);
             } else if route == "/zones" && method == "POST" {
-                ui::warn(&format!(
+                ctx.warn(&format!(
                     "this token cannot see {domain}. If it is already on Cloudflare, set Zone Resources -> Specific zone -> {domain} and Account Resources -> its owning account. Only to let cmail add it, grant Zone > Zone > Edit with Zone Resources: All zones from that account"
                 ));
             } else if route == "/zones" || route.starts_with("/zones/") {
-                ui::warn(&format!("check Zone Resources includes {domain}; grant Zone > Zone > Read"));
+                ctx.warn(&format!("check Zone Resources includes {domain}; grant Zone > Zone > Read"));
             } else if route == "/user/tokens/verify" {
-                ui::warn("token rejected: replace CLOUDFLARE_API_TOKEN in your config with an active API token from https://dash.cloudflare.com/profile/api-tokens");
+                ctx.warn("token rejected: replace CLOUDFLARE_API_TOKEN in your config with an active API token from https://dash.cloudflare.com/profile/api-tokens");
             } else {
-                ui::warn(&format!("check token resource access and permissions for {path}"));
+                ctx.warn(&format!("check token resource access and permissions for {path}"));
             }
         }
         if route.starts_with("/zones/") && route.ends_with("/email/routing/dns") {
-            ui::warn(&format!(
+            ctx.warn(&format!(
                 "open Cloudflare > {domain} > Email > Email Routing; check conflicting MX/TXT records. Do not delete an existing mail provider's records without planning the migration"
             ));
         }
         if status == 429 {
-            ui::warn(&format!("Cloudflare rate limit reached — wait before rerunning {} setup", self.cmail));
+            ctx.warn(&format!("Cloudflare rate limit reached — wait before rerunning {} setup", self.cmail));
         } else if (500..600).contains(&status) {
-            ui::warn("Cloudflare service error — check https://www.cloudflarestatus.com/ and retry later; inspect the dashboard first if a write was attempted");
+            ctx.warn("Cloudflare service error — check https://www.cloudflarestatus.com/ and retry later; inspect the dashboard first if a write was attempted");
         }
         die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"))
     }
 
     /// Every Email Sending subdomain of a zone, across all pages. Nothing is printed: the
     /// caller explains a failure, because what it means depends on whether a write already went out.
-    pub fn sending_subdomains(&self, zone: &str) -> std::result::Result<Vec<Value>, ListError> {
+    pub fn sending_subdomains(&self, ctx: &Context<'_>, zone: &str) -> std::result::Result<Vec<Value>, ListError> {
         let mut records = Vec::new();
         let mut page = 1u64;
         loop {
@@ -388,7 +397,7 @@ impl Cf {
                 ));
             }
             let path = format!("/zones/{zone}/email/sending/subdomains?per_page=50&page={page}");
-            let response = match self.attempt("GET", &path, None, None) {
+            let response = match self.attempt(ctx, "GET", &path, None, None) {
                 Ok(response) => response,
                 Err(failure) => return Err(ListError::Failed { path, failure }),
             };
@@ -414,7 +423,7 @@ impl Cf {
     }
 
     /// Every destination address of an account, across all pages.
-    pub fn addresses(&self, account: &str, limit: Option<u64>) -> Result<Vec<Value>> {
+    pub fn addresses(&self, ctx: &Context<'_>, account: &str, limit: Option<u64>) -> Result<Vec<Value>> {
         let mut records = Vec::new();
         let mut page = 1u64;
         loop {
@@ -422,7 +431,7 @@ impl Cf {
                 return die("destination listing exceeded 1000 pages — no complete result available");
             }
             let path = format!("/accounts/{account}/email/routing/addresses?per_page=50&page={page}");
-            let response = self.request("GET", &path, None, limit)?;
+            let response = self.request(ctx, "GET", &path, None, limit)?;
             let batch = match response.get("result").and_then(Value::as_array) {
                 Some(batch)
                     if batch.iter().all(|d| {
@@ -449,14 +458,14 @@ impl Cf {
     }
 
     /// Every routing rule of a zone, across all pages.
-    pub fn rules(&self, zone: &str) -> Result<Vec<Value>> {
+    pub fn rules(&self, ctx: &Context<'_>, zone: &str) -> Result<Vec<Value>> {
         let mut records = Vec::new();
         let mut page = 1u64;
         loop {
             if page > 1000 {
                 return die("forwarding-rule listing exceeded 1000 pages");
             }
-            let response = self.get(&format!("/zones/{zone}/email/routing/rules?per_page=50&page={page}"))?;
+            let response = self.get(ctx, &format!("/zones/{zone}/email/routing/rules?per_page=50&page={page}"))?;
             let Some(batch) = response.get("result").and_then(Value::as_array).cloned() else {
                 return die("Cloudflare returned invalid forwarding rules — no complete result available");
             };
@@ -475,14 +484,14 @@ impl Cf {
     }
 
     /// The saved CF_ZONE_ID, else the single zone named DOMAIN.
-    pub fn zone_id_for_domain(&self, config: &Config) -> Result<String> {
+    pub fn zone_id_for_domain(&self, ctx: &Context<'_>, config: &Config) -> Result<String> {
         let saved = config.get("CF_ZONE_ID");
         if !saved.is_empty() {
             return Ok(saved.to_string());
         }
         let domain = config.get("DOMAIN");
         let cmail = &self.cmail;
-        let response = self.get(&format!("/zones?name={domain}"))?;
+        let response = self.get(ctx, &format!("/zones?name={domain}"))?;
         let found: Option<Vec<&Value>> = response
             .get("result")
             .and_then(Value::as_array)
@@ -502,8 +511,8 @@ impl Cf {
 
     /// Owning account of a zone; never assume the first account owns it. `unchanged` says
     /// what the caller has not done yet when the ID is missing.
-    pub fn account_for_zone(&self, zone: &str, unchanged: &str) -> Result<String> {
-        let response = self.get(&format!("/zones/{zone}"))?;
+    pub fn account_for_zone(&self, ctx: &Context<'_>, zone: &str, unchanged: &str) -> Result<String> {
+        let response = self.get(ctx, &format!("/zones/{zone}"))?;
         match nonempty_str(&response["result"]["account"]["id"]) {
             Some(account) => Ok(account.to_string()),
             None => die(format!("Cloudflare zone is missing its account ID — {unchanged}")),
@@ -511,8 +520,9 @@ impl Cf {
     }
 
     /// Register a destination and send Cloudflare's verification email; never waits.
-    pub fn register_destination(&self, account: &str, email: &str) -> Result<Value> {
+    pub fn register_destination(&self, ctx: &Context<'_>, account: &str, email: &str) -> Result<Value> {
         self.request(
+            ctx,
             "POST",
             &format!("/accounts/{account}/email/routing/addresses"),
             Some(&json!({"email": email})),
@@ -522,7 +532,7 @@ impl Cf {
 
     /// Replace only the forward destination of one rule, then read it back.
     /// PUT replaces the whole rule, so name, matchers, priority and enabled are resent.
-    pub fn update_rule_forward(&self, zone: &str, rule: &Value, destination: &str) -> Result<()> {
+    pub fn update_rule_forward(&self, ctx: &Context<'_>, zone: &str, rule: &Value, destination: &str) -> Result<()> {
         let id =
             rule.get("id").filter(|v| truthy(v)).or_else(|| rule.get("tag")).and_then(Value::as_str).filter(|id| {
                 (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -536,8 +546,8 @@ impl Cf {
         }
         payload.insert("actions".into(), json!([{"type": "forward", "value": [destination]}]));
         let payload = Value::Object(payload);
-        self.request("PUT", &format!("/zones/{zone}/email/routing/rules/{id}"), Some(&payload), None)?;
-        let response = self.get(&format!("/zones/{zone}/email/routing/rules/{id}"))?;
+        self.request(ctx, "PUT", &format!("/zones/{zone}/email/routing/rules/{id}"), Some(&payload), None)?;
+        let response = self.get(ctx, &format!("/zones/{zone}/email/routing/rules/{id}"))?;
         let result = &response["result"];
         if result["actions"] != payload["actions"] || result["matchers"] != payload["matchers"] {
             let domain = if self.domain.is_empty() { "your domain" } else { &self.domain };
@@ -549,20 +559,20 @@ impl Cf {
     }
 
     /// Zone, routing, destination, and rule state for `cmail status`.
-    pub fn status_data(&self, zone_id: &str, domain: &str) -> Result<Value> {
-        let zone = self.get(&format!("/zones/{zone_id}"))?;
+    pub fn status_data(&self, ctx: &Context<'_>, zone_id: &str, domain: &str) -> Result<Value> {
+        let zone = self.get(ctx, &format!("/zones/{zone_id}"))?;
         let z = &zone["result"];
         if z["name"].as_str() != Some(domain) || !z["status"].is_string() || nonempty_str(&z["account"]["id"]).is_none()
         {
             return die("saved zone does not match DOMAIN or returned malformed data; check cmail config and the Cloudflare dashboard");
         }
         let account = z["account"]["id"].as_str().unwrap();
-        let routing = self.get(&format!("/zones/{zone_id}/email/routing"))?;
+        let routing = self.get(ctx, &format!("/zones/{zone_id}/email/routing"))?;
         if !routing["result"]["enabled"].is_boolean() {
             return die("Cloudflare returned invalid Email Routing state");
         }
-        let destinations = self.addresses(account, None)?;
-        let rules = self.rules(zone_id)?;
+        let destinations = self.addresses(ctx, account, None)?;
+        let rules = self.rules(ctx, zone_id)?;
         let pick = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
         Ok(json!({
             "zone": {"id": zone_id, "name": z["name"], "status": z["status"], "account_id": account,
@@ -575,15 +585,15 @@ impl Cf {
     }
 
     /// Every address on a domain and where it forwards, for `cmail list`.
-    pub fn list_data(&self, zone_id: &str, domain: &str) -> Result<Value> {
-        let zone = self.get(&format!("/zones/{zone_id}"))?;
+    pub fn list_data(&self, ctx: &Context<'_>, zone_id: &str, domain: &str) -> Result<Value> {
+        let zone = self.get(ctx, &format!("/zones/{zone_id}"))?;
         let z = &zone["result"];
         if z["name"].as_str() != Some(domain) || nonempty_str(&z["account"]["id"]).is_none() {
             return die("zone does not match DOMAIN or returned malformed data; check cmail config and the Cloudflare dashboard");
         }
-        let destinations = self.addresses(z["account"]["id"].as_str().unwrap(), None)?;
-        let rules = self.rules(zone_id)?;
-        let catch_all = self.get(&format!("/zones/{zone_id}/email/routing/rules/catch_all"))?;
+        let destinations = self.addresses(ctx, z["account"]["id"].as_str().unwrap(), None)?;
+        let rules = self.rules(ctx, zone_id)?;
+        let catch_all = self.get(ctx, &format!("/zones/{zone_id}/email/routing/rules/catch_all"))?;
         let catch_all = catch_all.get("result").cloned().unwrap_or(Value::Null);
         if !(catch_all.is_null() || catch_all.is_object()) {
             return die("Cloudflare returned an invalid catch-all rule");

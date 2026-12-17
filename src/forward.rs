@@ -6,8 +6,9 @@
 
 use crate::cloudflare::{destination, destination_state, nonempty_str, rules_for, Cf};
 use crate::config::{self, Config, Overrides};
+use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Result};
-use crate::prompt::{Progress, Prompts};
+use crate::prompt::Prompts;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -81,33 +82,13 @@ pub fn quoted(value: &str) -> String {
 
 /// What every part of one run needs: who to tell, and the command to rerun.
 struct Run<'a> {
-    prompts: &'a dyn Prompts,
+    ctx: &'a Context<'a>,
     cmail: &'a str,
     address: &'a str,
     domain: Option<&'a str>,
 }
 
 impl Run<'_> {
-    fn warn(&self, message: &str) {
-        self.prompts.progress(Progress::Warn(message));
-    }
-
-    fn note(&self, message: &str) {
-        self.prompts.progress(Progress::Note(message));
-    }
-
-    fn done(&self, message: &str) {
-        self.prompts.progress(Progress::Done(message));
-    }
-
-    fn text(&self, text: &str) {
-        self.prompts.progress(Progress::Text(text));
-    }
-
-    fn result(&self, text: &str) {
-        self.prompts.progress(Progress::Result(text));
-    }
-
     fn forward(&self, option: &str) -> String {
         let on_domain = self.domain.map(|d| format!(" --domain {d}")).unwrap_or_default();
         format!("{} forward {}{option}{on_domain}", self.cmail, self.address)
@@ -185,9 +166,9 @@ fn save(
         inboxes.push(inbox.to_string());
     }
     if inboxes.len() == original_len {
-        run.result(&format!("{inbox} is already saved for {address}; nothing changed."));
+        run.ctx.result(&format!("{inbox} is already saved for {address}; nothing changed."));
         if !old_savable {
-            run.warn(&unsavable(old, run));
+            run.ctx.warn(&unsavable(old, run));
         }
         return Ok(());
     }
@@ -204,16 +185,16 @@ fn save(
         .iter()
         .map(|i| if i.eq_ignore_ascii_case(old) { format!("{i} ({label})") } else { i.clone() })
         .collect();
-    run.result(&format!("Saved inboxes for {address}: {}", list.join(", ")));
+    run.ctx.result(&format!("Saved inboxes for {address}: {}", list.join(", ")));
     if !old_savable {
-        run.warn(&unsavable(old, run));
+        run.ctx.warn(&unsavable(old, run));
     }
     if inboxes.iter().all(|i| i.eq_ignore_ascii_case(old)) {
-        run.result(&format!("Save another inbox to switch to: {}", run.forward(" --save EMAIL")));
+        run.ctx.result(&format!("Save another inbox to switch to: {}", run.forward(" --save EMAIL")));
         return Ok(());
     }
     if !inbox.eq_ignore_ascii_case(old) {
-        run.result(&match destination_state(destinations, inbox) {
+        run.ctx.result(&match destination_state(destinations, inbox) {
             "verified" => format!("{inbox} is verified."),
             state if !enabled => {
                 format!("{inbox} is {state} in Cloudflare. Switching to it explains how to verify it.")
@@ -223,7 +204,7 @@ fn save(
             ),
         });
     }
-    run.result(&format!("Switch with: {}", run.forward("")));
+    run.ctx.result(&format!("Switch with: {}", run.forward("")));
     Ok(())
 }
 
@@ -246,17 +227,17 @@ fn choose(config: &Config, destinations: &[Value], old: &str, enabled: bool, run
     }
     let unsaved = if config::contains_email(&saved, old) { "" } else { ", not saved" };
     let label = if enabled { "active" } else { "configured, rule disabled" };
-    run.text(&format!(
+    run.ctx.text(&format!(
         "Saved inboxes for {address}:\n  *  {old} ({}), {label}{unsaved}\n",
         destination_state(destinations, old)
     ));
     let options: Vec<String> =
         others.iter().map(|inbox| format!("{inbox} ({})", destination_state(destinations, inbox))).collect();
     if let ([only], [option]) = (others.as_slice(), options.as_slice()) {
-        run.text(&format!("     {option}\n"));
+        run.ctx.text(&format!("     {option}\n"));
         return Ok(only.to_string());
     }
-    let chosen = run.prompts.choose(&format!("Which inbox should {address} forward to?"), &options);
+    let chosen = run.ctx.prompts.choose(&format!("Which inbox should {address} forward to?"), &options);
     match chosen.and_then(|index| others.get(index)) {
         Some(inbox) => Ok(inbox.to_string()),
         None => die(format!(
@@ -280,12 +261,17 @@ impl Forward {
         Ok(Forward { request, config, domain })
     }
 
+    /// Run with the default time limits.
     pub fn run(self, prompts: &dyn Prompts) -> Result<()> {
-        forward(self, prompts)
+        self.run_in(&Context::new(prompts))
+    }
+
+    pub fn run_in(self, ctx: &Context<'_>) -> Result<()> {
+        forward(self, ctx)
     }
 }
 
-fn forward(loaded: Forward, prompts: &dyn Prompts) -> Result<()> {
+fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     let Forward { request, mut config, domain } = loaded;
     let Request { address: wanted, domain: other_domain, action, cmail } = request;
     let mut local = wanted.clone();
@@ -300,7 +286,7 @@ fn forward(loaded: Forward, prompts: &dyn Prompts) -> Result<()> {
     }
     let address = format!("{local}@{domain}");
     let switched = !matches!(action, Action::Destination(_));
-    let run = Run { prompts, cmail: &cmail, address: &address, domain: other_domain.as_ref().map(|_| domain.as_str()) };
+    let run = Run { ctx, cmail: &cmail, address: &address, domain: other_domain.as_ref().map(|_| domain.as_str()) };
     match &action {
         // Looser than --save: an inbox the configuration cannot hold still works here.
         Action::Destination(new) if !config::email_shaped(new) => {
@@ -319,8 +305,8 @@ fn forward(loaded: Forward, prompts: &dyn Prompts) -> Result<()> {
 
     let mut cf = Cf::new(&config)?;
     cf.set_cmail(&cmail);
-    let zone_id = cf.zone_id_for_domain(&config)?;
-    let zone = cf.get(&format!("/zones/{zone_id}"))?;
+    let zone_id = cf.zone_id_for_domain(ctx, &config)?;
+    let zone = cf.get(ctx, &format!("/zones/{zone_id}"))?;
     let account = match (&zone["result"]["name"].as_str(), nonempty_str(&zone["result"]["account"]["id"])) {
         (Some(name), Some(account)) if *name == domain => account.to_string(),
         _ => {
@@ -329,7 +315,7 @@ fn forward(loaded: Forward, prompts: &dyn Prompts) -> Result<()> {
             ))
         }
     };
-    let rules = cf.rules(&zone_id)?;
+    let rules = cf.rules(ctx, &zone_id)?;
     let (rule, old, enabled) = match editable(&rules, &address) {
         RuleState::Missing => {
             return die(format!(
@@ -344,16 +330,16 @@ fn forward(loaded: Forward, prompts: &dyn Prompts) -> Result<()> {
         RuleState::Editable { rule, current, enabled } => (rule.clone(), current, enabled),
     };
     let warn_disabled = || {
-        run.warn(&format!(
+        run.ctx.warn(&format!(
             "the rule for {address} is disabled and stays disabled; enable it in Cloudflare > {domain} > Email > Email Routing > Routing rules"
         ));
     };
     if matches!(&action, Action::Destination(new) if old.eq_ignore_ascii_case(new)) {
-        run.result(&format!("{address} already forwards to {old}; nothing changed."));
+        run.ctx.result(&format!("{address} already forwards to {old}; nothing changed."));
         return Ok(());
     }
 
-    let destinations = cf.addresses(&account, None)?;
+    let destinations = cf.addresses(ctx, &account, None)?;
     if switched && !enabled {
         warn_disabled();
     }
@@ -365,19 +351,19 @@ fn forward(loaded: Forward, prompts: &dyn Prompts) -> Result<()> {
     let still = current_target(&address, &old, enabled || !switched, false);
     let unchanged = current_target(&address, &old, enabled || !switched, true);
     let Some(dest) = destination(&destinations, &new) else {
-        run.warn(&format!(
+        run.ctx.warn(&format!(
             "{new} is not a Cloudflare destination address yet; Cloudflare forwards only to verified destinations"
         ));
-        if !prompts.confirm(&format!("Register {new} and send Cloudflare's verification email to it?")) {
+        if !ctx.prompts.confirm(&format!("Register {new} and send Cloudflare's verification email to it?")) {
             return die(format!("nothing was changed; {still}"));
         }
-        let response = cf.register_destination(&account, &new)?;
+        let response = cf.register_destination(ctx, &account, &new)?;
         if response["result"]["email"].as_str().map(str::to_ascii_lowercase) != Some(new.to_ascii_lowercase()) {
             return die(format!(
                 "Cloudflare did not confirm registering {new} — check Email Routing > Destination addresses before retrying"
             ));
         }
-        run.warn(&format!(
+        run.ctx.warn(&format!(
             "{new} registered — click the Cloudflare verification link in {new}'s inbox (check Spam), then rerun: {rerun}. {unchanged}"
         ));
         return Err(Error::Exit(1));
@@ -392,27 +378,28 @@ fn forward(loaded: Forward, prompts: &dyn Prompts) -> Result<()> {
     if !switched && !enabled {
         warn_disabled();
     }
-    run.text(&format!("{address}: {old} -> {new}\n"));
+    run.ctx.text(&format!("{address}: {old} -> {new}\n"));
     let question = if switched && !enabled {
         format!("Change the destination of the disabled rule for {address}?")
     } else {
         format!("Change where {address} forwards?")
     };
-    if !prompts.confirm(&question) {
+    if !ctx.prompts.confirm(&question) {
         return die(format!("cancelled — nothing was changed; {still}"));
     }
-    cf.update_rule_forward(&zone_id, &rule, &new)?;
+    cf.update_rule_forward(ctx, &zone_id, &rule, &new)?;
     sync_config(&mut config, &rules, &rule, &new, switched, &run);
     if switched && !enabled {
-        run.result(&format!("The disabled rule for {address} now points to {new} (was {old}); it remains disabled."));
+        run.ctx
+            .result(&format!("The disabled rule for {address} now points to {new} (was {old}); it remains disabled."));
     } else {
-        run.result(&format!("{address} now forwards to {new} (was {old})"));
-        run.result(&format!(
+        run.ctx.result(&format!("{address} now forwards to {new} (was {old})"));
+        run.ctx.result(&format!(
             "Test it: from a DIFFERENT mailbox (not {new}), send to {address} and check delivery (including Spam)."
         ));
     }
     if switched && !config::contains_email(&config.saved_inboxes(&address), &old) {
-        run.warn(&if config::field_valid("DEST_EMAIL", &old) {
+        run.ctx.warn(&if config::field_valid("DEST_EMAIL", &old) {
             let steps = save_steps(&config, &run, &old);
             format!("{old} is not saved for {address}. To switch back without typing it again, {steps}")
         } else {
@@ -430,7 +417,7 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
         return;
     }
     let Ok(saved) = config::read_file(&config.path) else {
-        run.warn("could not reread the configuration; DEST_EMAIL was not updated");
+        run.ctx.warn("could not reread the configuration; DEST_EMAIL was not updated");
         return;
     };
     let field = |key: &str| saved.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
@@ -438,7 +425,7 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
         (field("DOMAIN").to_ascii_lowercase(), field("ADDRESSES"), field("DEST_EMAIL"));
     let domain = config.get("DOMAIN").to_string();
     if file_domain != domain || file_addresses.is_empty() {
-        run.note(&format!("configuration not changed: {domain} is not the configured domain with ADDRESSES"));
+        run.ctx.note(&format!("configuration not changed: {domain} is not the configured domain with ADDRESSES"));
         return;
     }
     let id = |r: &Value| r.get("id").filter(|v| !v.is_null()).or_else(|| r.get("tag")).cloned();
@@ -455,7 +442,7 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
     let configured: Vec<String> =
         config::address_list(&file_addresses).iter().map(|a| format!("{a}@{domain}").to_ascii_lowercase()).collect();
     if !configured.contains(&address.to_ascii_lowercase()) {
-        run.note(&format!("configuration not changed: {address} is not in ADDRESSES"));
+        run.ctx.note(&format!("configuration not changed: {address} is not in ADDRESSES"));
         return;
     }
     let pending: Vec<&String> = configured
@@ -475,28 +462,28 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
     if !pending.is_empty() {
         let list = pending.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
         if switched {
-            run.note(&format!(
+            run.ctx.note(&format!(
                 "DEST_EMAIL stays {shown}; {cmail} setup stops until every configured address forwards to one inbox"
             ));
             return;
         }
-        run.warn(&format!(
+        run.ctx.warn(&format!(
             "DEST_EMAIL in the configuration stays {shown} because these configured addresses forward elsewhere: {list}. {cmail} setup checks every address against DEST_EMAIL, so it will report them as conflicting until all addresses forward to one inbox (use {cmail} forward for each)"
         ));
     } else if !config::field_valid("DEST_EMAIL", dest) {
-        run.warn(&format!(
+        run.ctx.warn(&format!(
             "the configuration cannot hold {dest}, so DEST_EMAIL stays {shown}. {cmail} setup needs every configured address to forward to DEST_EMAIL, so it will stop until they forward to an inbox the configuration can hold"
         ));
     } else if !file_dest.eq_ignore_ascii_case(dest) {
         config.put("DOMAIN", &file_domain);
         match config.set("DEST_EMAIL", dest) {
             Ok(()) if switched && changed["enabled"] != true => {
-                run.done(&format!("saved DEST_EMAIL={dest}: the rule for {address} remains disabled"))
+                run.ctx.done(&format!("saved DEST_EMAIL={dest}: the rule for {address} remains disabled"))
             }
-            Ok(()) => run.done(&format!("saved DEST_EMAIL={dest}: every configured address now forwards there")),
-            Err(_) => {
-                run.warn(&format!("could not save DEST_EMAIL={dest}; set it with {cmail} config set DEST_EMAIL {dest}"))
-            }
+            Ok(()) => run.ctx.done(&format!("saved DEST_EMAIL={dest}: every configured address now forwards there")),
+            Err(_) => run
+                .ctx
+                .warn(&format!("could not save DEST_EMAIL={dest}; set it with {cmail} config set DEST_EMAIL {dest}")),
         }
     }
 }
