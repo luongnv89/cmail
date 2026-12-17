@@ -63,6 +63,8 @@ impl Panel {
     /// Start `change`, unless one is in progress: there is one dialog for its questions.
     pub fn start(&mut self, workers: &Workers, window: &egui::Context, path: PathBuf, change: Change) {
         if self.running.is_none() {
+            // The last outcome goes, so a screen reader does not read it out again with the new question.
+            self.outcome = None;
             self.running = Some(Operation::start(workers, window, move |ctx| run(ctx, path, change)));
         }
     }
@@ -79,7 +81,7 @@ impl Panel {
                 (Outcome::Done(lines), None)
             }
             Err(error) => {
-                // Said in words too, not only by colour, and read out with the message.
+                // Said in words, not by colour, and read out with the message.
                 let (cue, outcome): (_, fn(_) -> _) = match error {
                     Error::Pending(..) => ("Action needed", Outcome::Notice),
                     _ => ("Not changed", Outcome::Failed),
@@ -189,17 +191,16 @@ impl Panel {
 
     /// What the last change did; read out when it appears, and scrolled into view when it has just ended.
     fn show_outcome(&self, ui: &mut egui::Ui) {
-        let (lines, color) = match &self.outcome {
-            Some(Outcome::Done(lines)) => (lines, None),
-            Some(Outcome::Notice(lines)) => (lines, Some(ui.visuals().warn_fg_color)),
-            Some(Outcome::Failed(lines)) => (lines, Some(ui.visuals().error_fg_color)),
+        // In the text colour: egui's warning and error colours are too faint on the panel to read,
+        // and each line that is not Done already starts by saying so.
+        let lines = match &self.outcome {
+            Some(Outcome::Done(lines) | Outcome::Notice(lines) | Outcome::Failed(lines)) => lines,
             None => return,
         };
         ui.add_space(8.0);
         let mut shown = egui::Rect::NOTHING;
         for line in lines {
-            let text = egui::RichText::new(line);
-            let label = ui.label(color.map_or(text.clone(), |color| text.color(color)));
+            let label = ui.label(line);
             ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
             shown = shown.union(label.rect);
         }
@@ -374,16 +375,18 @@ mod tests {
         harness
     }
 
-    /// Run frames until the change asks a question or ends.
+    /// Run frames until the change asks a question or ends, and the window has settled after it.
+    /// The worker's message and its repaint can arrive in the middle of a run, so a run that is
+    /// still repainting then is not a failure: the next one goes on from there.
     fn settle(window: &mut Harness<'_, Window>) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            window.run();
+            let settled = window.run_ok().is_some();
             let state = window.state();
-            if state.dialog.is_some() || state.panel.running.is_none() {
+            if settled && (state.dialog.is_some() || state.panel.running.is_none()) {
                 return;
             }
-            assert!(Instant::now() < deadline, "the change neither asked nor ended");
+            assert!(Instant::now() < deadline, "the change neither asked nor ended, or the window never settled");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -499,6 +502,22 @@ mod tests {
         );
         assert_eq!(typed(&window), "new@example.net");
         window.get_by_label("example.com");
+    }
+
+    #[test]
+    fn a_new_change_does_not_read_out_the_last_outcome_again() {
+        let mut window = open(&[], "new@example.net");
+        let cancelled =
+            "Not changed: cancelled — nothing was changed; hello@example.com still forwards to owner@example.net";
+        choose(&mut window, "hello@example.com", "new@example.net");
+        press(&mut window, CHANGE);
+        press(&mut window, "No");
+        announced(&window, cancelled);
+        press(&mut window, CHANGE);
+        window.get_by_label("Change where hello@example.com forwards?");
+        assert_eq!(window.query_all_by_label(cancelled).count(), 0, "the last outcome goes when a change starts");
+        press(&mut window, "No");
+        announced(&window, cancelled);
     }
 
     #[test]
