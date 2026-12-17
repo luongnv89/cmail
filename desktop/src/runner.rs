@@ -6,7 +6,7 @@
 //! previous question, so a change is always shown together with the question that approves it.
 //! A window that goes away answers no: nothing the user did not approve is written.
 //!
-//! For now the app runs one operation, the read-only address listing. Every screen that writes
+//! For now the app runs only read-only operations: the address listing and the inboxes. Every screen that writes
 //! must start its core operation here, so the change is shown and asked first. `domains add`
 //! and `domains import` write without asking in the core: a screen that offers them needs its
 //! own confirm dialog before it starts them.
@@ -320,7 +320,7 @@ pub fn describe(error: &Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::tests::{environment, TempDir};
     use cmail::forward::{Action, Forward, Request};
@@ -356,7 +356,7 @@ mod tests {
     }
 
     /// A loopback Cloudflare: answers `METHOD /path` from `routes` and records every request.
-    fn cloudflare(routes: HashMap<String, Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub fn cloudflare(routes: HashMap<String, Value>) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));

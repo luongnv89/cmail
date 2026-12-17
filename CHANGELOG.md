@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The desktop app has an Inboxes screen (#88). It shows the destination inboxes of
+  every configured domain, grouped by the Cloudflare account that owns the
+  domain, because one verification covers every domain in that account. Each
+  inbox shows whether it is verified and which addresses forward to it. A domain
+  whose file cannot be used or whose Cloudflare data cannot be read is named
+  with the reason, and the others still show. The screen changes nothing.
 - Added `cmail app`, which opens the desktop app, `cmail-app`, from next to
   `cmail` or from `PATH` (#85). On Linux without a display it says so and exits 1;
   the other commands still work. The app now links the cmail core instead of
