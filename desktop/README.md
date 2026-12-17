@@ -1,11 +1,16 @@
 # cmail desktop trial
 
-A small [egui](https://github.com/emilk/egui) window, `cmail-app`, that shows what
-`cmail list` reports for the domain in your config: each address, where it forwards
-and whether it is enabled. It is part of v0.8.0 (#73) and is not released yet.
+A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with two screens.
+**Addresses** shows what `cmail list` reports for the domain in your config: each
+address, where it forwards and whether it is enabled. **Inboxes** shows the
+destination inboxes of every domain `cmail domains list` shows, grouped by the
+Cloudflare account that owns the domain (one verification covers every domain in
+that account), with each inbox's state and the addresses that forward to it. It is
+part of v0.8.0 (#73) and is not released yet.
 
-The app links the cmail core (the `cmail` library crate) and loads the list in its
-own process. It reads only its configuration file: settings exported in the
+The app links the cmail core (the `cmail` library crate) and loads both screens in its
+own process. It reads only its configuration files, the one given and the domain
+files in `domains/` beside it: settings exported in the
 environment, such as `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG` or
 `ENV_FILE`, are ignored. Above the list it names the file and says which tokens it
 sets, never their values. Every core operation runs on a worker thread; when it asks

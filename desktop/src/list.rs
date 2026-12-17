@@ -34,16 +34,22 @@ impl Listing {
 /// Every address of the domain in the configuration file at `path`, from Cloudflare.
 pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Listing> {
     let config = Config::saved(path)?;
+    required(&config)?;
+    let cf = Cf::new(&config)?;
+    let zone = cf.zone_id_for_domain(ctx, &config)?;
+    let data = cf.list_data(ctx, &zone, config.get("DOMAIN"))?;
+    listing(&data).or_else(|_| die("Cloudflare returned a list this app does not understand"))
+}
+
+/// A file the app can read Cloudflare with: valid, with a domain and a token.
+pub fn required(config: &Config) -> Result<()> {
     config.validate()?;
     if config.get("DOMAIN").is_empty() || config.get("CLOUDFLARE_API_TOKEN").is_empty() {
         return config_error(
             Problem::with(Input::DomainAndToken, "are required").next("; ", "run ").step(Step::Setup).and(" first"),
         );
     }
-    let cf = Cf::new(&config)?;
-    let zone = cf.zone_id_for_domain(ctx, &config)?;
-    let data = cf.list_data(ctx, &zone, config.get("DOMAIN"))?;
-    listing(&data).or_else(|_| die("Cloudflare returned a list this app does not understand"))
+    Ok(())
 }
 
 /// The window's rows from the data of `cmail list --format json`.
