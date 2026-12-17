@@ -130,7 +130,7 @@ esac''')
                  ('-v','-q','status'), ('--quiet=yes','status'), ('completion','powershell'),
                  ('config','wat'), ('config','set','DOMAIN'), ('setup','--registrar','namecheap'),
                  ('setup','--registrar='), ('setup','--registrar'), ('status','--registrar','manual'),
-                 ('doctor','--registrar=godaddy'), ('status','--domain','example.org'), ('list','extra'),
+                 ('doctor','--registrar=godaddy'), ('completion','bash','--domain','example.org'), ('list','extra'),
                  ('list','--registrar','manual'), ('list','--destination','a@example.net'), ('list','--dry-run'),
                  ('list','--domain='), ('status','--destination','a@example.net'),
                  ('forward','hello'), ('forward','--destination','a@example.net'),

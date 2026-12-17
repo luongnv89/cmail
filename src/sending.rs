@@ -10,12 +10,11 @@
 //! a program can refuse in between (the command line does, without a terminal).
 
 use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, ApiError, Cf, Failure, ListError};
-use crate::config::{Config, Overrides};
+use crate::config::{Config, Source};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::output::{check, Check};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Public DNS-over-HTTPS JSON endpoint; tests point CMAIL_DOH_URL at a loopback fixture.
@@ -72,8 +71,9 @@ pub struct Plan {
 }
 
 impl Enable {
-    pub fn load(path: PathBuf, dmarc: Dmarc) -> Result<Enable> {
-        Ok(Enable { config: Config::load(path, &Overrides::default())?, dmarc })
+    pub fn load(source: impl Into<Source>, dmarc: Dmarc) -> Result<Enable> {
+        let source = source.into();
+        Ok(Enable { config: Config::load(source.path.clone(), &source.overrides())?, dmarc })
     }
 
     /// True when the configuration allows only the read-only plan (`DRY_RUN=1`).

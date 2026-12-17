@@ -1,16 +1,16 @@
 //! `cmail send-as`: the optional manual guide to sending from a custom address in Gmail.
 
-use crate::config::{Config, Overrides};
+use crate::config::{Config, Source};
 use crate::context::Context;
 use crate::error::{config_error, Problem, Result, Step};
-use std::path::PathBuf;
 
 /// The guide with its configuration loaded and checked.
 pub struct SendAs(Config);
 
 impl SendAs {
-    pub fn load(path: PathBuf) -> Result<SendAs> {
-        let config = Config::load(path, &Overrides::default())?;
+    pub fn load(source: impl Into<Source>) -> Result<SendAs> {
+        let source = source.into();
+        let config = Config::load(source.path.clone(), &source.overrides())?;
         for key in ["DOMAIN", "DEST_EMAIL", "ADDRESSES"] {
             if config.get(key).is_empty() {
                 return config_error(

@@ -137,7 +137,7 @@ cmail config check</code></pre>
           </tbody>
         </table></div>
         <p><strong>Precedence:</strong> command option → environment variable → config file → default. Pick another file with <code>--config PATH</code> or <code>CMAIL_CONFIG</code>.</p>
-        <p><strong>More than one domain:</strong> give each further domain its own file, <code>~/.config/cmail/domains/&lt;domain&gt;.env</code>, with <code>cmail domains add DOMAIN</code> or <code>cmail domains import FILE</code>. <code>setup</code>, <code>list</code> and <code>forward</code> use it with <code>--domain</code>; other commands need <code>--config</code>.</p>
+        <p><strong>More than one domain:</strong> give each further domain its own file, <code>~/.config/cmail/domains/&lt;domain&gt;.env</code>, with <code>cmail domains add DOMAIN</code> or <code>cmail domains import FILE</code>. <code>cmail setup --domain DOMAIN</code> creates it too. Every command uses it with <code>--domain</code>, and cmail names exported variables that replace a value in it.</p>
         <p class="callout">Values are plain literals. Shell commands and <code>$(…)</code> expansions are rejected. Secrets never go on the command line.</p>
       </section>
 
@@ -167,6 +167,7 @@ cmail doctor --offline --format json</code></pre>
         <h2 id="options-h">Global options</h2>
         <div class="table-wrap"><table class="cmd-table">
           <tbody>
+            <tr><td><code>--domain DOMAIN</code></td><td>Domain to use, with its own config file if it has one</td></tr>
             <tr><td><code>-c, --config PATH</code></td><td>Use a specific config file</td></tr>
             <tr><td><code>-f, --format text|json</code></td><td>Report format</td></tr>
             <tr><td><code>-v, --verbose</code> / <code>-q, --quiet</code></td><td>More (redacted) detail / less progress</td></tr>

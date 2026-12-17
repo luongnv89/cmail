@@ -154,7 +154,7 @@ forwarding is separate.
 | `cmail completion bash\|zsh\|fish` | Print a shell completion script |
 
 Every command has `--help`. Global options work before or after the command:
-`-c/--config PATH`, `-f/--format text|json`, `-v/--verbose`, `-q/--quiet`,
+`--domain DOMAIN`, `-c/--config PATH`, `-f/--format text|json`, `-v/--verbose`, `-q/--quiet`,
 `--no-color`, `--no-browser`, `--timeout SECONDS`.
 
 **Output.** On a terminal, reports are drawn as boxes in a btop-inspired style.
@@ -185,10 +185,10 @@ Each further domain can have a file of its own in the same format,
 `~/.config/cmail/domains/<domain>.env`, with its own token and settings:
 
 ```bash
-cmail domains add example.org                 # creates the file
-cmail setup --domain example.org              # uses that file, because it exists
-cmail list --domain example.org
-cmail domains import .env-example.net         # or copy a file you already have
+cmail setup --domain example.org              # creates the file and sets the domain up
+cmail list --domain example.org               # every command takes --domain
+cmail domains add example.net                 # or only create the file
+cmail domains import .env-example.edu         # or copy a file you already have
 cmail domains list                            # every file, and whether it is ready
 cmail domains remove example.net              # deletes the file; asks first
 ```
@@ -197,10 +197,15 @@ cmail domains remove example.net              # deletes the file; asks first
 it is. `remove` deletes only the local file: nothing changes at Cloudflare, and mail is
 still forwarded.
 
-`setup`, `list` and `forward` use the domain's file when you pass `--domain`; the
-other commands need `--config` with its path. Without `--domain`, or when the default file is
-for the same domain, cmail uses the default file, so an existing `.env` keeps working
-as it is. A file chosen with `--config`, `CMAIL_CONFIG` or `ENV_FILE` always goes first.
+Every command that works on a domain uses its file when you pass `--domain`. `setup`
+creates the file when the default one is for another domain, and leaves the other files
+as they are. `status`, `list` and `forward` work without a file too, with the token in
+the default file; the others stop and say how to create one. cmail names the exported
+variables, such as `CLOUDFLARE_API_TOKEN`, that replace a value in a domain's file.
+
+Without `--domain`, or when the default file is for the same domain, cmail uses the
+default file, so an existing `.env` keeps working as it is. A file chosen with
+`--config`, `CMAIL_CONFIG` or `ENV_FILE` always goes first.
 
 The file holds literal `NAME=value` lines. cmail parses it and never evaluates it:
 expansions, commands and unquoted shell syntax are rejected. It must be a regular

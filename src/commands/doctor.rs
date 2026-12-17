@@ -1,27 +1,31 @@
 //! `cmail doctor`: read-only configuration, tool, and authentication checks.
 
 use crate::cloudflare::Cf;
-use crate::config::{Config, Overrides};
+use crate::config::{self, Config, Source};
 use crate::context::Context;
 use crate::error::{Error, Result};
 use crate::find_in_path;
 use crate::godaddy;
 use crate::output::{check, Check};
 use crate::ui::Ui;
-use std::path::PathBuf;
 
-pub fn doctor(ctx: &Context<'_>, ui: &Ui, path: PathBuf, offline: bool) -> Result<()> {
+pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, offline: bool) -> Result<()> {
     let mut checks: Vec<Check> = Vec::new();
     let mut invalid = false;
     let mut failed = false;
     let env_registrar = std::env::var("REGISTRAR").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| "manual".into());
     let mut config: Option<Config> = None;
     let mut registrar = env_registrar.clone();
-    if std::fs::symlink_metadata(&path).is_err() {
-        checks.push(check("config", "fail", "configuration missing", "Run cmail config init."));
+    let incomplete = format!("Run {} config check.", ui.options.program);
+    if !config::exists_or_link(&source.path) {
+        let next = match &source.domain {
+            Some(domain) => format!("Run cmail config init --domain {}.", domain.to_ascii_lowercase()),
+            None => "Run cmail config init.".into(),
+        };
+        checks.push(check("config", "fail", "configuration missing", &next));
         invalid = true;
     } else {
-        match Config::read(path, &Overrides::default()) {
+        match Config::read(source.path.clone(), &source.overrides()) {
             Ok(loaded) => {
                 registrar = loaded.registrar().to_string();
                 match loaded.ready() {
@@ -31,14 +35,14 @@ pub fn doctor(ctx: &Context<'_>, ui: &Ui, path: PathBuf, offline: bool) -> Resul
                     }
                     Err(error) => {
                         report(ui, &error);
-                        checks.push(check("config", "fail", "configuration incomplete", "Run cmail config check."));
+                        checks.push(check("config", "fail", "configuration incomplete", &incomplete));
                         invalid = true;
                     }
                 }
             }
             Err(error) => {
                 report(ui, &error);
-                checks.push(check("config", "fail", "configuration incomplete", "Run cmail config check."));
+                checks.push(check("config", "fail", "configuration incomplete", &incomplete));
                 invalid = true;
             }
         }

@@ -21,9 +21,9 @@ pub fn run(ctx: &Context<'_>, ui: &Ui, command: &DomainsCommand, default: &Path)
     }
     match command {
         DomainsCommand::List => list(ui, default),
-        DomainsCommand::Add { domain } => add(ui, default, domain),
+        DomainsCommand::Add { name } => add(ui, default, name),
         DomainsCommand::Import { files } => import(ui, default, files),
-        DomainsCommand::Remove { domain, yes } => {
+        DomainsCommand::Remove { name: domain, yes } => {
             if !yes && !term::stdin_is_tty() {
                 return usage("domains remove asks before it deletes — run it in a terminal, or add --yes");
             }

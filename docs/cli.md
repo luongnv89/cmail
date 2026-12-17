@@ -39,6 +39,7 @@ Configuration defaults to `~/.config/cmail/.env` (`$XDG_CONFIG_HOME/cmail/.env` 
 | Command | What it does |
 |---|---|
 | `cmail setup` | Guided receiving setup in a terminal |
+| `cmail setup --domain DOMAIN` | Set up a further domain in a configuration file of its own |
 | `cmail setup --dry-run` | Read-only provider inspection and plan with blockers |
 | `cmail status` | Zone, routing, destinations, and rules report |
 | `cmail` | With no command: same as `cmail list` for the configured domain; help until `DOMAIN` and the token are set |
@@ -185,7 +186,18 @@ Precedence: explicit command options → environment values → configuration fi
 
 Select a config with `--config PATH`; otherwise `CMAIL_CONFIG`, legacy `ENV_FILE`, and `${XDG_CONFIG_HOME:-~/.config}/cmail/.env` are tried in order. Global environment settings are `CMAIL_FORMAT`, `CMAIL_TIMEOUT`, `CMAIL_VERBOSE`, and `CMAIL_QUIET` (boolean settings use 0 or 1). Explicit global flags override those settings.
 
-A domain can have a file of its own, `domains/<domain>.env` in the directory of the default file (normally `~/.config/cmail/domains/example.org.env`, with the domain in lowercase). It has the same format and the same safety checks. `setup`, `list` and `forward` use it when you pass `--domain example.org`, unless you chose a file with `--config`, `CMAIL_CONFIG` or `ENV_FILE`, or the default file has that `DOMAIN`. If the domain has no file of its own, they use the default file as before. The other commands use a domain's file only with `--config`. Create one with `cmail domains add example.org`. The commands that error messages suggest for such a domain include `--config` with its file.
+A domain can have a file of its own, `domains/<domain>.env` in the directory of the default file (normally `~/.config/cmail/domains/example.org.env`, with the domain in lowercase). It has the same format and the same safety checks. Every command that works on a domain takes `--domain example.org` and then uses that file, unless you chose a file with `--config`, `CMAIL_CONFIG` or `ENV_FILE`, or the default file has that `DOMAIN`. `--domain` also goes before an exported `DOMAIN`. The commands that error messages suggest for a domain's own file include `--config` with its path.
+
+If the domain has no file of its own:
+
+- `setup` creates it, unless the default file is missing or has no `DOMAIN` yet: then the domain goes there. The other files are not changed, and setup asks for the inbox and the token again. Before this version, setup replaced the domain in the default file; `cmail setup --config ~/.config/cmail/.env --domain example.org` still does. A preview creates nothing and uses the settings in the default file.
+- `status`, `list` and `forward` use the default file, so they also work for another zone its token can read.
+- `config init` creates it with `DOMAIN` set, and so does `domains add`. `config path` prints where it would be, and `doctor` reports it as missing.
+- The other commands stop with exit 3 and say how to create it.
+
+`config set` refuses to change a file that is for another domain than `--domain`. `domains` and `completion` do not accept the option.
+
+Environment values go before a domain's file as before any other, so a variable exported for one domain also applies to the next. When one replaces a value in a domain's file, cmail names the variable on stderr, never its value. It does not warn for the default file used without `--domain`.
 
 `cmail domains` manages these files. It never contacts a provider and works on the default location, whatever `CMAIL_CONFIG` or `ENV_FILE` says; `--config` is refused (exit 2).
 
