@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The desktop app has a Domains screen (#86). It lists every configured domain
+  with its setup state (`ready`, `incomplete`, `invalid` or `unused`, as
+  `cmail domains list` says), its zone status and its Email Routing, in the
+  words of `cmail status`, and what needs attention. A domain whose file cannot
+  be used or whose Cloudflare data cannot be read says why in its own row, and
+  the others still show. An unused file is listed but needs nothing. The screen
+  changes nothing.
 - The desktop app has an Inboxes screen (#88). It shows the destination inboxes of
   every configured domain, grouped by the Cloudflare account that owns the
   domain, because one verification covers every domain in that account. Each

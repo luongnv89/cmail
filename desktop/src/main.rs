@@ -1,15 +1,18 @@
 //! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them,
-//! and the inboxes of every configured domain by Cloudflare account.
+//! the inboxes of every configured domain by Cloudflare account, and an overview of every configured
+//! domain.
 //!
 //! It links the cmail core and reads only its configuration file. Every core operation runs
 //! through [`runner`], whose dialogs show what a change does and ask first.
 
+mod domains;
 mod inboxes;
 mod list;
 mod runner;
 mod startup;
 
 use cmail::config::{self, Config};
+use domains::Overview;
 use eframe::egui;
 use egui::accesskit::{Live, Role};
 use inboxes::Inboxes;
@@ -20,9 +23,10 @@ use std::sync::{Arc, Mutex};
 
 const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
 
-Shows the addresses of the domain in your cmail configuration file, and the
-inboxes of every configured domain by Cloudflare account. Settings exported in
-the environment, such as DOMAIN, are ignored: only the files count.
+Shows the addresses of the domain in your cmail configuration file, the inboxes
+of every configured domain by Cloudflare account, and every configured domain
+with its setup, zone and Email Routing. Settings exported in the environment,
+such as DOMAIN, are ignored: only the files count.
 
   --config FILE      configuration file (default: ~/.config/cmail/.env)
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
@@ -93,6 +97,7 @@ enum State<T = Listing> {
 enum Screen {
     Addresses,
     Inboxes,
+    Domains,
 }
 
 /// How a --screenshot run ended; None until it has.
@@ -108,6 +113,9 @@ struct App {
     /// None until the Inboxes screen is first shown.
     inboxes: Option<State<Inboxes>>,
     loading_inboxes: Option<Operation<Inboxes>>,
+    /// None until the Domains screen is first shown.
+    domains: Option<State<Overview>>,
+    loading_domains: Option<Operation<Overview>>,
     /// The question on screen and what has been typed into it.
     dialog: Option<(Question, String)>,
     workers: Workers,
@@ -134,6 +142,8 @@ impl App {
             loading: None,
             inboxes: None,
             loading_inboxes: None,
+            domains: None,
+            loading_domains: None,
             dialog: None,
             workers,
             screenshot,
@@ -159,11 +169,19 @@ impl App {
         self.loading_inboxes = Some(Operation::start(&self.workers, ctx, move |run| inboxes::load(run, path)));
     }
 
+    fn load_domains(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.domains = Some(State::Loading);
+        self.loading_domains = Some(Operation::start(&self.workers, ctx, move |run| domains::load(run, path)));
+    }
+
     /// Whether the screen on show is loading.
     fn busy(&self) -> bool {
         match self.screen {
             Screen::Addresses => self.loading.is_some(),
             Screen::Inboxes => self.loading_inboxes.is_some(),
+            Screen::Domains => self.loading_domains.is_some(),
         }
     }
 }
@@ -190,6 +208,9 @@ impl eframe::App for App {
         if let Some(answer) = finished(&mut self.loading_inboxes, &mut self.dialog) {
             self.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
+        if let Some(answer) = finished(&mut self.loading_domains, &mut self.dialog) {
+            self.domains = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
         let Some(answer) = finished(&mut self.loading, &mut self.dialog) else { return };
         let summary = answer.as_ref().map(summary).map_err(String::clone);
         self.state = answer.map_or_else(State::Failed, State::Loaded);
@@ -207,15 +228,21 @@ impl eframe::App for App {
         let waiting = match self.screen {
             Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting),
             Screen::Inboxes => self.loading_inboxes.as_ref().and_then(Operation::waiting),
+            Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
         };
         let mut screen = self.screen;
         let (reload, stop) = egui::CentralPanel::default()
             .show(ui, |ui| {
                 switcher(ui, &mut screen);
-                let reload = match (screen, &self.inboxes) {
-                    (Screen::Addresses, _) => view(ui, &self.state, &self.header, &mut self.refocus),
-                    (Screen::Inboxes, Some(state)) => inboxes_view(ui, state, &self.header, &mut self.refocus),
-                    (Screen::Inboxes, None) => inboxes_view(ui, &State::Loading, &self.header, &mut self.refocus),
+                let (header, refocus) = (&self.header, &mut self.refocus);
+                let reload = match screen {
+                    Screen::Addresses => view(ui, &self.state, header, refocus),
+                    Screen::Inboxes => {
+                        inboxes_view(ui, self.inboxes.as_ref().unwrap_or(&State::Loading), header, refocus)
+                    }
+                    Screen::Domains => {
+                        domains_view(ui, self.domains.as_ref().unwrap_or(&State::Loading), header, refocus)
+                    }
                 };
                 let stop = waiting.is_some_and(|text| {
                     ui.label(text);
@@ -228,15 +255,19 @@ impl eframe::App for App {
             match self.screen {
                 Screen::Addresses => self.loading.iter().for_each(Operation::stop_waiting),
                 Screen::Inboxes => self.loading_inboxes.iter().for_each(Operation::stop_waiting),
+                Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
             }
         }
         self.screen = screen;
         if screen == Screen::Inboxes && self.inboxes.is_none() {
             self.load_inboxes(ui.ctx());
+        } else if screen == Screen::Domains && self.domains.is_none() {
+            self.load_domains(ui.ctx());
         } else if reload && !self.busy() {
             match screen {
                 Screen::Addresses => self.load(ui.ctx()),
                 Screen::Inboxes => self.load_inboxes(ui.ctx()),
+                Screen::Domains => self.load_domains(ui.ctx()),
             }
         }
         let answer = match &mut self.dialog {
@@ -255,6 +286,7 @@ impl eframe::App for App {
         self.dialog = None;
         self.loading = None;
         self.loading_inboxes = None;
+        self.loading_domains = None;
     }
 }
 
@@ -370,7 +402,9 @@ const TITLE: &str = "cmail";
 /// Choose a screen. Addresses comes first and is shown at start.
 fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
     ui.horizontal(|ui| {
-        for (value, name) in [(Screen::Addresses, "Addresses"), (Screen::Inboxes, "Inboxes")] {
+        for (value, name) in
+            [(Screen::Addresses, "Addresses"), (Screen::Inboxes, "Inboxes"), (Screen::Domains, "Domains")]
+        {
             ui.selectable_value(screen, value, name);
         }
     });
@@ -420,6 +454,25 @@ fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, header: &Header, refo
         |ui, loaded| {
             egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
                 inboxes::view(ui, loaded);
+                scroll_with_keys(ui);
+            });
+        },
+    )
+}
+
+/// Draw the Domains screen; true when the user asked to reload.
+fn domains_view(ui: &mut egui::Ui, state: &State<Overview>, header: &Header, refocus: &mut bool) -> bool {
+    let words = Words { loading: ("Domains", "Loading domains…"), failed: "Could not load domains" };
+    screen(
+        ui,
+        state,
+        header,
+        refocus,
+        words,
+        |loaded| ("Domains".into(), loaded.summary()),
+        |ui, loaded| {
+            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                domains::view(ui, loaded);
                 scroll_with_keys(ui);
             });
         },
@@ -541,7 +594,7 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
 
 /// One grid row, also a table row for a screen reader: it can then say which address a
 /// status belongs to. egui::Grid itself adds no row or cell to the accessibility tree.
-fn table_row(ui: &mut egui::Ui, index: usize, role: Role, cells: [egui::WidgetText; 3]) {
+fn table_row<const N: usize>(ui: &mut egui::Ui, index: usize, role: Role, cells: [egui::WidgetText; N]) {
     // Takes no space: the row's node only groups the cells drawn into the grid below.
     let row = ui.new_child(egui::UiBuilder::new().accessibility_role(Role::Row)).unique_id();
     let mut bounds = egui::Rect::NOTHING;
@@ -848,6 +901,104 @@ mod tests {
         }
     }
 
+    fn sample_overview() -> Overview {
+        use cmail::domains::State as Setup;
+        use domains::{Lookup, Routing, Row};
+        let row = |domain: &str, default, setup, problem: &str, zone, routing| Row {
+            domain: domain.into(),
+            default,
+            setup,
+            problem: problem.into(),
+            zone,
+            routing,
+        };
+        let routing = |enabled| Lookup::Found(Routing { enabled, status: "ready".into() });
+        Overview {
+            rows: vec![
+                row("example.com", true, Setup::Ready, "", Lookup::Found("active".into()), routing(true)),
+                row("example.org", false, Setup::Ready, "", Lookup::Failed("HTTP 500".into()), Lookup::Skipped),
+                row(
+                    "example.dev",
+                    false,
+                    Setup::Incomplete,
+                    "DEST_EMAIL is required",
+                    Lookup::Found("pending".into()),
+                    routing(false),
+                ),
+                row(
+                    "broken.example",
+                    false,
+                    Setup::Invalid,
+                    "DOMAIN is other.example",
+                    Lookup::Skipped,
+                    Lookup::Skipped,
+                ),
+            ],
+        }
+    }
+
+    /// The texts of the cells in the row that holds `text`, in column order.
+    fn row_of(window: &Harness<'_>, text: &str) -> Vec<String> {
+        let cell = window.get_by_label(text).accesskit_node().parent().unwrap();
+        let row = cell.parent().unwrap();
+        assert_eq!(row.role(), Role::Row, "{text}");
+        row.children()
+            .map(|cell| cell.children().filter_map(|node| node.label().or(node.value())).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn the_domains_screen_lists_every_domain_with_its_setup_zone_and_routing() {
+        let mut window = Harness::new_ui(move |ui| {
+            domains_view(ui, &State::Loaded(sample_overview()), &header(), &mut false);
+        });
+        window.run();
+        for text in ["Domains", "4 domains, 3 need attention", "Reload"] {
+            window.get_by_label(text);
+        }
+        let table = window.get_by_label("Configured domains").accesskit_node();
+        assert_eq!(
+            (table.role(), table.data().row_count(), table.data().column_count()),
+            (Role::Table, Some(5), Some(5))
+        );
+        assert_eq!(row_of(&window, "Needs attention"), ["Domain", "Setup", "Zone", "Email Routing", "Needs attention"]);
+        assert_eq!(
+            row_of(&window, "example.com (default)"),
+            ["example.com (default)", "ready", "active", "enabled (ready)", "nothing"]
+        );
+        // The domain that could not be read says why in its own row, beside the others.
+        assert_eq!(row_of(&window, "example.org"), ["example.org", "ready", "could not read", "not read", "HTTP 500"]);
+        assert_eq!(
+            row_of(&window, "example.dev"),
+            [
+                "example.dev",
+                "incomplete",
+                "pending",
+                "disabled (ready)",
+                "DEST_EMAIL is required; the zone is pending; Email Routing is disabled"
+            ]
+        );
+        assert_eq!(
+            row_of(&window, "broken.example"),
+            ["broken.example", "invalid", "not read", "not read", "DOMAIN is other.example"]
+        );
+    }
+
+    #[test]
+    fn the_domains_screen_says_while_it_loads_and_when_it_fails() {
+        for (state, heading, status) in [
+            (State::Loading, "Domains", "Loading domains…"),
+            (State::Failed("no network".into()), "Could not load domains", "no network"),
+        ] {
+            let mut window = Harness::new_ui(move |ui| {
+                domains_view(ui, &state, &header(), &mut false);
+            });
+            window.run();
+            assert_eq!(window.get_by_label(heading).accesskit_node().role(), Role::Heading);
+            window.get_by_label(status);
+        }
+    }
+
     #[test]
     fn the_switcher_starts_on_addresses_and_chooses_inboxes() {
         let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
@@ -859,6 +1010,9 @@ mod tests {
         window.get_by_label("Addresses").click();
         window.run();
         assert_eq!(window.state(), &Screen::Addresses);
+        window.get_by_label("Domains").click();
+        window.run();
+        assert_eq!(window.state(), &Screen::Domains);
     }
 
     #[test]
