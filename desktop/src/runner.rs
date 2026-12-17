@@ -6,10 +6,10 @@
 //! previous question, so a change is always shown together with the question that approves it.
 //! A window that goes away answers no: nothing the user did not approve is written.
 //!
-//! For now the app runs only read-only operations: the address listing and the inboxes. Every screen that writes
-//! must start its core operation here, so the change is shown and asked first. `domains add`
-//! and `domains import` write without asking in the core: a screen that offers them needs its
-//! own confirm dialog before it starts them.
+//! Every screen that writes must start its core operation here, so the change is shown and asked
+//! first. `Config::set`, `domains add` and `domains import` write without asking in the core: a
+//! screen that offers them asks a Confirm question in its operation before it starts them, as the
+//! Settings screen does. A Confirm answered yes also makes the app wait for the write when it closes.
 
 use cmail::context::Context;
 use cmail::error::{die, Error, Input, Result, Step, Words};
@@ -278,8 +278,8 @@ impl<T: Send> Prompts for Dialogs<T> {
     }
 }
 
-/// How the app names what an error tells the user to do. It has no screens for these yet, so
-/// most still point to the command line.
+/// How the app names what an error tells the user to do: a screen when it has one, else the
+/// command line.
 pub struct AppWords;
 
 impl Words for AppWords {
@@ -289,9 +289,9 @@ impl Words for AppWords {
             Step::EnableSending | Step::AnswerSending | Step::StartSending => {
                 "cmail sending enable in a terminal".into()
             }
-            Step::Settings => "the configuration file".into(),
+            Step::Settings => "the Settings screen".into(),
             Step::CreateSettings => "cmail config init in a terminal".into(),
-            Step::Set(key) => format!("{key} in the configuration file"),
+            Step::Set(key) => format!("{key} on the Settings screen"),
             Step::Forward(rerun) => rerun.command("cmail"),
             Step::VerifyInbox => "cmail forward or cmail setup in a terminal".into(),
             Step::Give(input) => format!("enter {}", self.input(*input)),
@@ -341,14 +341,14 @@ pub mod tests {
         }
     }
 
-    fn question<T>(operation: &Operation<T>) -> Question {
+    pub fn question<T>(operation: &Operation<T>) -> Question {
         match next(operation) {
             Message::Ask(question) => question,
             Message::Done(..) => panic!("the operation ended without asking"),
         }
     }
 
-    fn done<T>(operation: &Operation<T>) -> (Result<T>, Vec<String>) {
+    pub fn done<T>(operation: &Operation<T>) -> (Result<T>, Vec<String>) {
         match next(operation) {
             Message::Done(result, lines) => (result, lines),
             Message::Ask(question) => panic!("unexpected question {:?}", question.kind),
@@ -542,8 +542,9 @@ pub mod tests {
     fn next_steps_name_what_the_app_has_or_a_terminal_command() {
         for (step, words) in [
             (Step::Setup, "cmail setup in a terminal"),
-            (Step::Settings, "the configuration file"),
-            (Step::Set("CF_ZONE_ID"), "CF_ZONE_ID in the configuration file"),
+            (Step::Settings, "the Settings screen"),
+            (Step::Set("CF_ZONE_ID"), "CF_ZONE_ID on the Settings screen"),
+            (Step::CreateSettings, "cmail config init in a terminal"),
             (Step::Give(Input::Domain), "enter the domain"),
         ] {
             assert_eq!(AppWords.step(&step), words);
