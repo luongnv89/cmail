@@ -130,7 +130,9 @@ impl Fixture {
             std::env::remove_var(key);
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        std::env::set_var("CMAIL_CF_API", format!("http://{}", listener.local_addr().unwrap()));
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::env::set_var("CMAIL_CF_API", &url);
+        std::env::set_var("CMAIL_DOH_URL", format!("{url}/dns-query"));
         let (routes, requests) = (Arc::default(), Arc::default());
         let fixture = Fixture {
             directory: tempfile::tempdir().unwrap(),
@@ -164,8 +166,12 @@ impl Fixture {
 
     /// Answer each `METHOD /path` with the next of `results`, then keep giving the last one.
     pub fn route_each(&self, request: &str, results: impl IntoIterator<Item = Value>) {
-        let answers = results.into_iter().map(|result| json!({"success": true, "result": result})).collect();
-        self.routes.lock().unwrap().insert(request.into(), answers);
+        self.route_raw(request, results.into_iter().map(|result| json!({"success": true, "result": result})));
+    }
+
+    /// Like `route_each`, with whole answers instead of Cloudflare results, such as those of public DNS.
+    pub fn route_raw(&self, request: &str, answers: impl IntoIterator<Item = Value>) {
+        self.routes.lock().unwrap().insert(request.into(), answers.into_iter().collect());
     }
 
     /// How many requests arrived, reads included.

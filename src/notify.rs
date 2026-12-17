@@ -1,0 +1,272 @@
+//! `cmail notify`: send a plain-text message through Cloudflare Email Sending to the
+//! owner's own verified destination inbox. It never prompts, so cron can run it.
+//!
+//! The send uses CF_SENDING_TOKEN only. CLOUDFLARE_API_TOKEN (when set) reads the zone,
+//! the owning account and the destination list, and is never sent to `/email/sending/*`.
+//!
+//! `Options::new` checks what the user chose, `Notify::load` adds the text and the configuration, and
+//! `Notify::run_in` sends, so a program can read the text in between (the command line reads stdin).
+
+use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
+use crate::config::{self, Config, Overrides};
+use crate::context::Context;
+use crate::error::{config_error, die, usage, Error, Result};
+use crate::sending::{failure_text, find, require_sending_token};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+const DEFAULT_SUBJECT: &str = "cmail notification";
+
+/// Cloudflare's subject limit, in characters.
+const MAX_SUBJECT: usize = 998;
+
+const FREE_PLAN: &str = "On the Workers Free plan Cloudflare sends only to verified destination addresses";
+
+/// Whether DOMAIN has an enabled Email Sending entry, as far as cmail could tell.
+#[derive(Clone, Copy, PartialEq)]
+enum Onboarding {
+    Enabled,
+    Missing,
+    Unknown,
+}
+
+/// How to send a message, checked; nothing has been read or sent yet.
+#[derive(Debug)]
+pub struct Options {
+    subject: String,
+    to: Option<String>,
+    from: Option<String>,
+}
+
+impl Options {
+    /// The default subject, recipient (DEST_EMAIL) and sender (NOTIFY_FROM, else the first address)
+    /// apply where nothing is given. `from` is a local part.
+    pub fn new(subject: Option<String>, to: Option<String>, from: Option<String>) -> Result<Options> {
+        if let Some(to) = &to {
+            if !config::field_valid("DEST_EMAIL", to) {
+                return usage("--to must be an email address such as you@example.net");
+            }
+        }
+        if let Some(from) = &from {
+            if !config::local_valid(from) {
+                return usage("--from must be a local part such as hello (cmail adds @DOMAIN)");
+            }
+        }
+        let subject = subject.unwrap_or_else(|| DEFAULT_SUBJECT.into());
+        if subject.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            return usage("--subject must be a single line");
+        }
+        if subject.chars().any(|c| c.is_control() && c != '\t') {
+            return usage("--subject must be printable text: no control characters other than tab");
+        }
+        if subject.trim().is_empty() {
+            return usage("--subject must not be blank");
+        }
+        if subject.chars().count() > MAX_SUBJECT {
+            return usage(format!("--subject must be at most {MAX_SUBJECT} characters"));
+        }
+        Ok(Options { subject, to, from })
+    }
+}
+
+/// A message with its configuration loaded and checked; nothing has been sent yet.
+pub struct Notify {
+    config: Config,
+    domain: String,
+    from: String,
+    to: String,
+    subject: String,
+    text: String,
+}
+
+/// Cloudflare's answer for a message it delivered or queued.
+#[derive(Debug, PartialEq)]
+pub struct Sent {
+    pub message_id: Option<String>,
+    pub delivered: Vec<String>,
+    pub queued: Vec<String>,
+}
+
+impl Notify {
+    pub fn load(path: PathBuf, options: Options, text: String) -> Result<Notify> {
+        if text.trim().is_empty() {
+            return config_error("the message is empty — pass MESSAGE or pipe text to --stdin; nothing was sent");
+        }
+        let config = Config::load(path, &Overrides::default())?;
+        let domain = config.get("DOMAIN").to_string();
+        if domain.is_empty() {
+            return config_error("DOMAIN is required — run cmail setup first");
+        }
+        if config.get("CF_SENDING_TOKEN").is_empty() {
+            return config_error(
+                "CF_SENDING_TOKEN is not set — run cmail sending enable in a terminal, or set it with cmail config set CF_SENDING_TOKEN --stdin",
+            );
+        }
+        require_sending_token(&config)?;
+        let to = match &options.to {
+            Some(to) => to.clone(),
+            None if !config.get("DEST_EMAIL").is_empty() => config.get("DEST_EMAIL").to_string(),
+            None => {
+                return config_error(
+                    "no recipient — pass --to EMAIL, or set DEST_EMAIL (cmail config set DEST_EMAIL EMAIL)",
+                )
+            }
+        };
+        let local = match (&options.from, config.get("NOTIFY_FROM"), config.addresses().first()) {
+            (Some(from), _, _) => from.clone(),
+            (None, from, _) if !from.is_empty() => from.to_string(),
+            (None, _, Some(first)) => first.clone(),
+            (None, _, None) => {
+                return config_error("no sender — pass --from LOCAL, or set NOTIFY_FROM or ADDRESSES");
+            }
+        };
+        let from = format!("{local}@{domain}");
+        Ok(Notify { config, domain, from, to, subject: options.subject, text })
+    }
+
+    pub fn recipient(&self) -> &str {
+        &self.to
+    }
+
+    /// Check the recipient and send. It asks nothing.
+    pub fn run_in(&self, ctx: &Context<'_>) -> Result<Sent> {
+        let Notify { config, domain, from, to, subject, text } = self;
+        let main = if config.get("CLOUDFLARE_API_TOKEN").is_empty() { None } else { Some(Cf::new(config)?) };
+        let zone = match (config.get("CF_ZONE_ID"), &main) {
+            (saved, _) if !saved.is_empty() => Some(saved.to_string()),
+            (_, Some(cf)) => Some(cf.zone_id_for_domain(ctx, config)?),
+            (_, None) => None,
+        };
+        let account = match (config.get("CF_ACCOUNT_ID"), &main, &zone) {
+            (saved, _, _) if !saved.is_empty() => saved.to_string(),
+            (_, Some(cf), Some(zone)) => cf.account_for_zone(ctx, zone, "nothing was sent")?,
+            _ => {
+                return config_error(
+                    "the Cloudflare account is unknown — set CF_ACCOUNT_ID, or CLOUDFLARE_API_TOKEN and CF_ZONE_ID (run cmail setup); nothing was sent",
+                )
+            }
+        };
+
+        match &main {
+            Some(cf) => check_recipient(ctx, cf, &account, to)?,
+            None => ctx.warn(&format!(
+                "CLOUDFLARE_API_TOKEN is not set, so cmail can't check that {to} is a verified destination address; Cloudflare refuses an unverified recipient on the Workers Free plan (HTTP 403, error code 10208)"
+            )),
+        }
+
+        let sending = Cf::sending(config)?;
+        let onboarding = onboarding(ctx, &sending, zone.as_deref(), domain)?;
+        let path = format!("/accounts/{account}/email/sending/send");
+        let payload = json!({"from": from, "to": [to], "subject": subject, "text": text});
+        let response = match sending.call(ctx, "POST", &path, Some(&payload), None)? {
+            Ok(response) => response,
+            Err(error) => {
+                match send_hint(error.status, &error.codes, &error.detail, domain, to) {
+                    Some(hint) => ctx.warn(&hint),
+                    // Only an answer cmail has no documented hint for can mean "not onboarded".
+                    None => {
+                        ctx.warn(&sending_hint(error.status, &error.codes, domain));
+                        if onboarding == Onboarding::Missing && matches!(error.status, 403 | 404) {
+                            ctx.warn("onboard first: cmail sending enable");
+                        }
+                    }
+                }
+                return die(format!(
+                    "Cloudflare API error: POST {path} (HTTP {} with {}): {}",
+                    error.status,
+                    codes_text(&error.codes),
+                    error.detail
+                ));
+            }
+        };
+        sent(&response)
+    }
+}
+
+/// Refuse a recipient Cloudflare would not send to for free, before any send.
+fn check_recipient(ctx: &Context<'_>, cf: &Cf, account: &str, to: &str) -> Result<()> {
+    let destinations = cf.addresses(ctx, account, None)?;
+    match destination(&destinations, to) {
+        None => config_error(format!(
+            "{to} is not a Cloudflare destination address, so nothing was sent. {FREE_PLAN}: add and verify it with cmail forward or cmail setup, or in the dashboard (Email > Email Routing > Destination addresses), then rerun"
+        )),
+        Some(found) if found["verified"].is_null() => config_error(format!(
+            "{to} is registered but not verified yet, so nothing was sent. {FREE_PLAN}: click the Cloudflare verification link in {to}'s inbox (check Spam; resend it from Email > Email Routing > Destination addresses), then rerun"
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Advisory only: Cloudflare documents a legacy path for routing-only domains, so the
+/// send is tried whatever this finds; the answer only shapes the warnings.
+fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str) -> Result<Onboarding> {
+    const ANYWAY: &str = "trying the send anyway";
+    let Some(zone) = zone else {
+        ctx.warn(&format!(
+            "CF_ZONE_ID is not set, so cmail can't check whether {domain} is onboarded to Email Sending — {ANYWAY}"
+        ));
+        return Ok(Onboarding::Unknown);
+    };
+    let entries = match sending.sending_subdomains(ctx, zone) {
+        Ok(entries) => entries,
+        Err(ListError::Failed { path, failure }) => {
+            ctx.warn(&format!(
+                "couldn't read the Email Sending list (GET {path}: {}) — {ANYWAY}",
+                failure_text(&failure)
+            ));
+            return Ok(Onboarding::Unknown);
+        }
+        Err(ListError::Malformed(reason)) => {
+            ctx.warn(&format!("couldn't read the Email Sending list ({reason}) — {ANYWAY}"));
+            return Ok(Onboarding::Unknown);
+        }
+    };
+    // `find` stops on a malformed entry; here that only means the state is unknown.
+    match find(&entries, domain, ANYWAY) {
+        Ok(Some((_, true))) => Ok(Onboarding::Enabled),
+        Ok(_) => {
+            ctx.warn(&format!(
+                "{domain} is not onboarded to Email Sending — using Cloudflare's legacy routing path; run cmail sending enable"
+            ));
+            Ok(Onboarding::Missing)
+        }
+        Err(Error::Fail(message)) => {
+            ctx.warn(&format!("couldn't read the Email Sending list: {message}"));
+            Ok(Onboarding::Unknown)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Success only when Cloudflare reports the message delivered or queued. No field of the
+/// answer is assumed present: a missing or mistyped one reads as absent.
+fn sent(response: &Value) -> Result<Sent> {
+    let result = response.get("result");
+    let list = |key: &str| -> Vec<String> {
+        result
+            .and_then(|r| r.get(key))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let message_id = result.and_then(|r| r.get("message_id")).and_then(nonempty_str);
+    let (delivered, queued) = (list("delivered"), list("queued"));
+    if !delivered.is_empty() || !queued.is_empty() {
+        return Ok(Sent { message_id: message_id.map(str::to_string), delivered, queued });
+    }
+    let suppressed = list("suppressed_recipients");
+    if !suppressed.is_empty() {
+        return die(format!(
+            "Cloudflare suppressed {} after a bounce or complaint, so nothing was delivered — check Compute > Email Service > Email Sending > Suppressions; hard bounces expire after 7 days",
+            suppressed.join(", ")
+        ));
+    }
+    let bounced = list("permanent_bounces");
+    if !bounced.is_empty() {
+        return die(format!(
+            "Cloudflare reported a permanent bounce for {}, so nothing was delivered — check that the address exists and its mailbox accepts mail",
+            bounced.join(", ")
+        ));
+    }
+    die("Cloudflare accepted the request but reported no delivered or queued recipient — check Compute > Email Service > Email Sending in the dashboard before retrying")
+}

@@ -2,8 +2,8 @@
 //!
 //! Code here never touches a terminal. It asks, waits and reports through [`prompt::Prompts`],
 //! which each program implements. Every run has its own [`context::Context`], so one process can
-//! run several at once. `forward`, `setup` and `send_as` are commands; the others are still in the
-//! `cmail` binary.
+//! run several at once. `forward`, `setup`, `send_as`, `sending` and `notify` are commands; the
+//! others ask nothing and are still in the `cmail` binary.
 
 pub mod cloudflare;
 pub mod config;
@@ -11,11 +11,24 @@ pub mod context;
 pub mod error;
 pub mod forward;
 pub mod godaddy;
+pub mod notify;
 pub mod output;
 pub mod prompt;
 pub mod send_as;
+pub mod sending;
 pub mod setup;
 pub mod style;
+
+// The test helpers are shared with the binary and the integration tests, which call this crate `cmail`.
+#[cfg(test)]
+extern crate self as cmail;
+#[cfg(test)]
+#[path = "../tests/support/probe.rs"]
+mod probe;
+#[cfg(test)]
+#[allow(dead_code)] // the unit tests need only part of it
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 use std::path::PathBuf;
 
