@@ -151,6 +151,7 @@ forwarding is separate.
 | `cmail notify [MESSAGE] [--stdin] [--subject TEXT] [--to EMAIL] [--from LOCAL]` | Send a plain-text message to your own verified inbox (default `DEST_EMAIL`) with `CF_SENDING_TOKEN`; never prompts, so cron can run it. With `CLOUDFLARE_API_TOKEN` set, refuses an unverified or unregistered recipient before sending; without it, cmail warns and sends, and Cloudflare's Workers Free plan refuses an unverified recipient (HTTP 403, error code 10208) |
 | `cmail config init\|show\|check\|set\|path` | Manage the private configuration |
 | `cmail domains list\|add\|import\|remove` | Manage one configuration file per domain: list them, create one, copy existing files such as `.env-example.org`, or delete one. Never contacts Cloudflare |
+| `cmail app` | Open the desktop app, `cmail-app`, when it is installed next to `cmail` or on `PATH`. It reads only its configuration file, never exported settings, and asks before every change. On Linux it needs a graphical session; the other commands work without one |
 | `cmail completion bash\|zsh\|fish` | Print a shell completion script |
 
 Every command has `--help`. Global options work before or after the command:

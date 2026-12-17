@@ -63,6 +63,7 @@ Configuration defaults to `~/.config/cmail/.env` (`$XDG_CONFIG_HOME/cmail/.env` 
 | `cmail domains add DOMAIN` | Create a mode-600 configuration file for a domain; preserve an existing one |
 | `cmail domains import FILE...` | Copy existing configuration files, each to the file for its `DOMAIN` |
 | `cmail domains remove DOMAIN [--yes]` | Delete a domain's local configuration file; changes nothing at Cloudflare |
+| `cmail app` | Open the desktop app, `cmail-app`, when it is installed next to `cmail` or on `PATH` |
 | `cmail completion bash\|zsh\|fish` | Print shell completions |
 | `cmail help config set` | Help for any command path |
 
@@ -288,6 +289,10 @@ This is an illustrative example, not a measured live setup. The timer starts whe
 | 3 | Invalid/incomplete input or configuration |
 | 130 | Interrupted with Ctrl+C |
 | 143 | Terminated (SIGTERM) |
+
+## Desktop app
+
+`cmail app` starts `cmail-app`: the one next to `cmail`, else the one on `PATH`. Without it, `cmail app` exits 1 and says so. On Linux it needs a graphical session (`DISPLAY` or `WAYLAND_DISPLAY`); without one it exits 1, and the other commands work as before. `cmail --config FILE app` opens that file; otherwise the app uses the default file. The app reads only its configuration file, never exported settings such as `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG` or `ENV_FILE`, and shows tokens only as set or not set. `--domain` and `--format json` are refused (exit 2). `cmail-app --version` prints the same version as `cmail --version`.
 
 ## Shell completions
 
