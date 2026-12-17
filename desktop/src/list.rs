@@ -137,6 +137,27 @@ pub mod tests {
     }
 
     #[test]
+    fn a_forward_without_a_destination_is_named() {
+        let rule = r#"{"type":"forward","destinations":[]}"#;
+        assert_eq!(target(&serde_json::from_str(rule).unwrap()), "forward (no destination)");
+        let json = SAMPLE.replace(r#"{"email":"owner@example.net","state":"verified"}"#, "");
+        assert_eq!(parse(json.as_bytes()).unwrap().rows[2].target, "forward (no destination)");
+    }
+
+    #[test]
+    fn a_cli_that_fails_without_a_message_gets_one() {
+        let error = load(&Cli { program: "false".into(), config: None, check_api: None }).unwrap_err();
+        assert_eq!(error, "cmail list failed (exit status: 1)");
+    }
+
+    #[test]
+    fn rule_names_keep_quotes_markup_and_non_ascii() {
+        let json = SAMPLE.replace("odd rule", r#"Zoë's \"sales\" <b>&amp;</b> 東京"#);
+        let listing = parse(json.as_bytes()).unwrap();
+        assert_eq!(listing.rows[3].address, r#"custom matcher (Zoë's "sales" <b>&amp;</b> 東京)"#);
+    }
+
+    #[test]
     fn rejects_an_answer_it_does_not_know() {
         for text in ["", "{}", "not json", &SAMPLE.replace("\"schema_version\":1", "\"schema_version\":2")] {
             assert!(parse(text.as_bytes()).is_err(), "{text}");

@@ -1,6 +1,7 @@
 //! Trial window for cmail: the addresses of the configured domain, as `cmail list` reports them.
 
 mod list;
+mod startup;
 
 use eframe::egui;
 use list::{Cli, Listing};
@@ -226,11 +227,18 @@ fn main() {
     };
     let for_app = outcome.clone();
     let app = move |cc: &eframe::CreationContext<'_>| App::new(&cc.egui_ctx, cli, args.screenshot, for_app);
-    let ran = eframe::run_native("cmail", options, Box::new(|cc| Ok(Box::new(app(cc)))));
+    let ran = startup::catch_startup(|started| {
+        let app = move |cc: &eframe::CreationContext<'_>| {
+            started();
+            Ok(Box::new(app(cc)) as Box<dyn eframe::App>)
+        };
+        eframe::run_native("cmail", options, Box::new(app))
+    });
     let result = match ran {
-        Err(error) => Err(format!("could not open the window: {error}")),
-        Ok(()) if !checking => return,
-        Ok(()) => outcome.lock().unwrap().take().unwrap_or(Err("closed before the screenshot".into())),
+        Err(error) => Err(error),
+        Ok(Err(error)) => Err(format!("could not open the window: {error}")),
+        Ok(Ok(())) if !checking => return,
+        Ok(Ok(())) => outcome.lock().unwrap().take().unwrap_or(Err("closed before the screenshot".into())),
     };
     match result {
         Ok(summary) => println!("{summary}"),
@@ -316,6 +324,55 @@ mod tests {
         }
         let height = |text| window.get_by_label(text).rect().height();
         assert!(height(long) > 1.5 * height("owner@example.net (verified)"), "the destinations must wrap");
+    }
+
+    #[test]
+    fn a_domain_without_a_catch_all_says_it_is_not_configured() {
+        let json = list::tests::SAMPLE
+            .replace(r#""catch_all":{"enabled":false,"actions":[{"type":"drop","value":[]}]}"#, r#""catch_all":null"#);
+        let listing = list::parse(json.as_bytes()).unwrap();
+        assert_eq!(listing.catch_all, None);
+        let window = window(State::Loaded(listing));
+        let row = |text| window.get_by_label(text).rect().center().y;
+        assert_eq!(row("catch-all"), row("not configured"), "the two cells must share a row");
+        assert_eq!(
+            window.query_all_by_label("disabled").count(),
+            1,
+            "no catch-all status beside the one disabled address"
+        );
+    }
+
+    #[test]
+    fn a_single_address_is_counted_in_the_singular() {
+        let mut listing = list::parse(list::tests::SAMPLE.as_bytes()).unwrap();
+        listing.rows.truncate(1);
+        let window = window(State::Loaded(listing));
+        window.get_by_label("1 address, 1 enabled");
+        assert_eq!(window.query_all_by_label("1 addresses, 1 enabled").count(), 0);
+    }
+
+    #[test]
+    fn a_forward_without_a_destination_says_so() {
+        let json = list::tests::SAMPLE.replace(r#"{"email":"owner@example.net","state":"verified"}"#, "");
+        let window = window(State::Loaded(list::parse(json.as_bytes()).unwrap()));
+        let row = |text| window.get_by_label(text).rect().center().y;
+        assert_eq!(row("hello@example.com"), row("forward (no destination)"));
+    }
+
+    #[test]
+    fn a_cli_that_fails_silently_still_explains_itself() {
+        let message = list::load(&Cli { program: "false".into(), config: None, check_api: None }).unwrap_err();
+        assert_eq!(message, "cmail list failed (exit status: 1)");
+        window(State::Failed(message.clone())).get_by_label(&message);
+    }
+
+    #[test]
+    fn a_rule_name_with_quotes_markup_and_accents_is_shown_unchanged() {
+        // Only characters the bundled fonts can draw: the harness fails on a missing glyph.
+        let name = r#"Zoë's "sales" <b>&amp;</b> Ünïcødé"#;
+        let json = list::tests::SAMPLE.replace("odd rule", &name.replace('"', "\\\""));
+        let window = window(State::Loaded(list::parse(json.as_bytes()).unwrap()));
+        window.get_by_label(&format!("custom matcher ({name})"));
     }
 
     #[test]

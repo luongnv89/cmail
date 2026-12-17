@@ -8,6 +8,9 @@
 - Added a trial Homebrew formula, `packaging/homebrew/cmail-trial.rb`, that
   installs the CLI and the trial window together (#76). It is not published;
   `desktop/README.md` has the install times, macOS behaviour and Linux libraries.
+- The trial formula signs `cmail` inside the app bundle before the bundle itself,
+  so the install no longer stops at its `codesign` step on Intel Macs, where the
+  linker leaves programs unsigned (#110). `brew test` now checks the signature.
 - Each further domain can have a configuration file of its own,
   `~/.config/cmail/domains/<domain>.env`, in the same format as the default one
   (#82). An existing `.env` stays the default and needs no change.
