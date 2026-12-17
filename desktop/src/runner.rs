@@ -8,10 +8,10 @@
 //!
 //! Every screen that writes must start its core operation here, so the change is shown and asked
 //! first. `forward` asks before it changes a rule or registers an inbox, but saves an inbox with
-//! `--save` without asking, and `domains add` and `domains import` write without asking: a screen
-//! that offers them asks a Confirm question in its operation before it starts them, as the
-//! Addresses screen does for saving an inbox. A Confirm answered yes also makes the app wait for the
-//! write when it closes.
+//! `--save` without asking, and `Config::set`, `domains add` and `domains import` write without
+//! asking in the core: a screen that offers them asks a Confirm question in its operation before it
+//! starts them, as the Addresses screen does for saving an inbox and the Settings screen does for a
+//! setting. A Confirm answered yes also makes the app wait for the write when it closes.
 
 use crate::addresses::{CHANGE, SAVE, SWITCH};
 use cmail::context::Context;
@@ -282,8 +282,8 @@ impl<T: Send> Prompts for Dialogs<T> {
     }
 }
 
-/// How the app names what an error tells the user to do: the Addresses screen for where an address
-/// forwards, else mostly the command line, as the app has no screens for the rest yet.
+/// How the app names what an error tells the user to do: a screen when it has one (the Addresses
+/// screen for where an address forwards, the Settings screen for a setting), else the command line.
 pub struct AppWords;
 
 impl Words for AppWords {
@@ -293,9 +293,9 @@ impl Words for AppWords {
             Step::EnableSending | Step::AnswerSending | Step::StartSending => {
                 "cmail sending enable in a terminal".into()
             }
-            Step::Settings => "the configuration file".into(),
+            Step::Settings => "the Settings screen".into(),
             Step::CreateSettings => "cmail config init in a terminal".into(),
-            Step::Set(key) => format!("{key} in the configuration file"),
+            Step::Set(key) => format!("{key} on the Settings screen"),
             Step::Forward(rerun) => match &rerun.action {
                 Action::Destination(inbox) => format!("{CHANGE} with {inbox} on the Addresses screen"),
                 Action::Save(_) => format!("{SAVE} on the Addresses screen"),
@@ -349,14 +349,14 @@ pub mod tests {
         }
     }
 
-    fn question<T>(operation: &Operation<T>) -> Question {
+    pub fn question<T>(operation: &Operation<T>) -> Question {
         match next(operation) {
             Message::Ask(question) => question,
             Message::Done(..) => panic!("the operation ended without asking"),
         }
     }
 
-    fn done<T>(operation: &Operation<T>) -> (Result<T>, Vec<String>) {
+    pub fn done<T>(operation: &Operation<T>) -> (Result<T>, Vec<String>) {
         match next(operation) {
             Message::Done(result, lines) => (result, lines),
             Message::Ask(question) => panic!("unexpected question {:?}", question.kind),
@@ -551,8 +551,9 @@ pub mod tests {
     fn next_steps_name_what_the_app_has_or_a_terminal_command() {
         for (step, words) in [
             (Step::Setup, "cmail setup in a terminal"),
-            (Step::Settings, "the configuration file"),
-            (Step::Set("CF_ZONE_ID"), "CF_ZONE_ID in the configuration file"),
+            (Step::Settings, "the Settings screen"),
+            (Step::Set("CF_ZONE_ID"), "CF_ZONE_ID on the Settings screen"),
+            (Step::CreateSettings, "cmail config init in a terminal"),
             (Step::Give(Input::Domain), "enter the domain"),
             (Step::VerifyInbox, "Change to this inbox on the Addresses screen"),
         ] {

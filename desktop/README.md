@@ -1,6 +1,6 @@
 # cmail desktop trial
 
-A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with two screens.
+A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with five screens.
 **Addresses** shows what `cmail list` reports for the domain in your config: each
 address, where it forwards and whether it is enabled. A panel beside the list shows
 where the chosen address forwards, whether each inbox is verified, and the inboxes
@@ -8,11 +8,23 @@ saved for it. It changes the address to a typed inbox, saves an inbox, or switch
 to a saved one, as `cmail forward` does. **Inboxes** shows the
 destination inboxes of every domain `cmail domains list` shows, grouped by the
 Cloudflare account that owns the domain (one verification covers every domain in
-that account), with each inbox's state and the addresses that forward to it. It is
-part of v0.8.0 (#73) and is not released yet.
+that account), with each inbox's state and the addresses that forward to it.
+**Domains** lists every file `cmail domains list` shows with its setup state, its
+zone status and its Email Routing, in the words of `cmail status`, and what needs
+attention. A domain that cannot be read says why in its own row, and the others
+still show.
+**Health** runs the checks of `cmail doctor` on your config and shows each result
+with its next step; with **Offline** on, it asks nothing of Cloudflare or GoDaddy, as
+`cmail doctor --offline` does. **Settings** shows every setting and changes one with
+the checks of `cmail config set`. A token shows only as set or not set: **Replace**
+opens an empty masked field, which is emptied when you save, so a token is never
+shown or read back. **Import** copies existing `.env-*` files, given by their full
+paths, as `cmail domains import` does, into `domains/` beside your config. Each
+change asks first, and No changes nothing. It is part of v0.8.0 (#73) and is not
+released yet.
 
-The app links the cmail core (the `cmail` library crate) and loads both screens in its
-own process. It reads only its configuration files, the one given and the domain
+The app links the cmail core (the `cmail` library crate) and loads every screen in its
+own process. It uses only its configuration files, the one given and the domain
 files in `domains/` beside it: settings exported in the
 environment, such as `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG` or
 `ENV_FILE`, are ignored. Above the list it names the file and says which tokens it
@@ -36,7 +48,8 @@ cargo run --manifest-path desktop/Cargo.toml
 ```
 
 This uses your default config file. Loading makes read-only Cloudflare requests; the
-Addresses panel writes only after you answer yes. Add
+Addresses panel writes only after you answer yes, and the Settings screen changes the
+file only after you answer Yes. Add
 `--config FILE` for another file. `cmail-app --version` prints the same version
 as `cmail --version` and opens no window. With `cmail-app` installed next to
 `cmail` or on `PATH`, `cmail app` opens it too.

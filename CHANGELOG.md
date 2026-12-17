@@ -11,6 +11,25 @@
   verification email; the panel then says to click its link. Saving an inbox
   asks first, so a closing app waits for a save that was approved (#142). The
   catch-all is shown but not changed.
+
+- The desktop app has a Domains screen (#86). It lists every configured domain
+  with its setup state (`ready`, `incomplete`, `invalid` or `unused`, as
+  `cmail domains list` says), its zone status and its Email Routing, in the
+  words of `cmail status`, and what needs attention. A domain whose file cannot
+  be used or whose Cloudflare data cannot be read says why in its own row, and
+  the others still show. An unused file is listed but needs nothing. The screen
+  changes nothing.
+
+- The desktop app has Health and Settings screens (#89). Health shows each check
+  of `cmail doctor` with its result and next step, and an Offline switch leaves
+  out Cloudflare and GoDaddy. Settings shows every setting and changes one with
+  the checks of `cmail config set`. Tokens show only as set or not set; a new one
+  is typed into an empty masked field and never shown. Settings also imports
+  existing `.env-*` files, as `cmail domains import` does. Each change asks
+  first, and No changes nothing. Next steps in the app's errors now name the
+  Settings screen instead of the configuration file. `cmail doctor` and
+  `cmail config set` are unchanged.
+
 - The desktop app has an Inboxes screen (#88). It shows the destination inboxes of
   every configured domain, grouped by the Cloudflare account that owns the
   domain, because one verification covers every domain in that account. Each
