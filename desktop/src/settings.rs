@@ -223,6 +223,8 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
                 let verb = if setting.secret { "Replace" } else { "Change" };
                 let name = format!("{verb} {}", setting.key);
                 let refocus = form.refocus && form.opened == Some(setting.key);
+                // After Cancel the button is scrolled to; when a change ends, its outcome is instead.
+                let scroll = refocus && !form.reveal;
                 let value: egui::WidgetText = wrapped(ui, &setting.shown, value_width).into();
                 let mut clicked = false;
                 row(
@@ -237,6 +239,9 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
                             let button = ui.button(verb);
                             if refocus {
                                 button.request_focus();
+                            }
+                            if scroll {
+                                button.scroll_to_me(None);
                             }
                             ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(name.as_str()));
                             clicked = button.clicked();
@@ -736,6 +741,18 @@ mod tests {
         window.get_by_label("Updated DEST_EMAIL (value hidden).");
         assert_eq!(window.query_all_by_role(Role::TextInput).count(), 0, "the field goes once saved");
         assert!(window.get_by_label("Change DEST_EMAIL").is_focused(), "after a saved change");
+    }
+
+    #[test]
+    fn at_the_default_size_cancel_gives_the_keyboard_back_to_a_button_in_view() {
+        let directory = TempDir::new();
+        let mut window = app(&file(&directory), DEFAULT_SIZE);
+        window.get_by_label("Change DOMAIN").click();
+        window.run();
+        window.get_by_label("Cancel").click();
+        window.run();
+        assert!(window.get_by_label("Change DOMAIN").is_focused());
+        assert!(in_view(&window, "Change DOMAIN"), "{:?}", window.get_by_label("Change DOMAIN").rect());
     }
 
     /// A source file at `mode` in a directory of its own.
