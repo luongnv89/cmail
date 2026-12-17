@@ -4,13 +4,14 @@
 //! The file is `KEY=value` lines with shell-style quoting, mode 600, owned by
 //! the user, and never a symlink. Writes replace it by a same-directory rename.
 
+use crate::context::Context;
 use crate::error::{config_error, die, Result};
-use crate::ui;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 pub const KEYS: [&str; 13] = [
     "DOMAIN",
@@ -471,7 +472,12 @@ fn temp_path(dir: &Path) -> PathBuf {
     dir.join(format!(".cmail-config.{:08x}{:x}", nanos ^ std::process::id().rotate_left(16), std::process::id()))
 }
 
+/// One write at a time in this process: two runs may save to the same file, and each write
+/// copies the lines it does not change.
+static WRITING: Mutex<()> = Mutex::new(());
+
 fn write_setting(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let current = fs::read(path)?;
     let dir = path.parent().unwrap_or(Path::new("/"));
     let tmp = temp_path(dir);
@@ -528,7 +534,7 @@ pub fn init(path: &Path) -> Result<String> {
 }
 
 /// Setup-only creation and permission repair (the old `env_init`).
-pub fn ensure_file(path: &Path) -> Result<()> {
+pub fn ensure_file(ctx: &Context<'_>, path: &Path) -> Result<()> {
     if !exists_or_link(path) {
         let created = path.parent().map_or(Ok(()), create_private_dir).and_then(|_| create_from_template(path));
         if created.is_err() {
@@ -537,7 +543,7 @@ pub fn ensure_file(path: &Path) -> Result<()> {
                 path.display()
             ));
         }
-        ui::log(&format!("created {}", path.display()));
+        ctx.info(&format!("created {}", path.display()));
     }
     let meta = fs::symlink_metadata(path);
     if !meta.as_ref().is_ok_and(|m| m.file_type().is_file() && m.uid() == unsafe { libc::geteuid() }) {
@@ -758,6 +764,26 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         let reread = read_file(&path).unwrap();
         assert!(reread.contains(&("GDDY_PAT".into(), "it's secret".into())));
+    }
+
+    #[test]
+    fn concurrent_writes_to_one_file_all_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "# keep\n");
+        std::thread::scope(|scope| {
+            for key in ["DOMAIN", "ADDRESSES", "NOTIFY_FROM"] {
+                let path = &path;
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        let value = format!("{key}{round}");
+                        write_setting(path, key, &value).unwrap();
+                        // Only this thread changes this key, so no other write may bring back an old value.
+                        let saved = read_file(path).unwrap();
+                        assert!(saved.contains(&(key.into(), value)), "{key} {round}: {saved:?}");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

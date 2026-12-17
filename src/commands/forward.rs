@@ -1,13 +1,13 @@
 //! `cmail forward ADDRESS` at a terminal; the command itself is [`cmail::forward`].
 
 use crate::cli::ForwardArgs;
+use crate::context::Context;
 use crate::error::{usage, Result};
 use crate::term;
-use crate::terminal::Terminal;
 use cmail::forward::{quoted, Action, Forward, Request};
 use std::path::PathBuf;
 
-pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> Result<()> {
+pub fn forward(ctx: &Context<'_>, path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> Result<()> {
     let action = match (&args.destination, &args.save) {
         (Some(new), _) => Action::Destination(new.clone()),
         (None, Some(inbox)) => Action::Save(inbox.clone()),
@@ -23,5 +23,5 @@ pub fn forward(path: PathBuf, args: &ForwardArgs, config_arg: Option<&str>) -> R
     if !term::stdin_is_tty() {
         return usage("forward requires terminal input to confirm the change; run it interactively");
     }
-    forward.run(&Terminal)
+    forward.run_in(ctx)
 }

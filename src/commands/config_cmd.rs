@@ -3,31 +3,32 @@
 use crate::cli::ConfigCommand;
 use crate::config::{self, Config, Overrides, KEYS};
 use crate::error::{config_error, usage, Error, Result};
-use crate::output::{self, check, envelope, record};
+use crate::output::{check, envelope, record};
 use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mode, Role};
-use crate::{term, ui};
+use crate::term;
+use crate::ui::Ui;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-pub fn run(command: &ConfigCommand, path: PathBuf) -> Result<()> {
+pub fn run(ui: &Ui, command: &ConfigCommand, path: PathBuf) -> Result<()> {
     match command {
         ConfigCommand::Init => {
-            output::print(&config::init(&path)?);
+            ui.print(&config::init(&path)?);
             Ok(())
         }
-        ConfigCommand::Show => show(path),
-        ConfigCommand::Check => check_ready(path),
-        ConfigCommand::Set { key, value, stdin } => set(path, key, value.as_deref(), *stdin),
+        ConfigCommand::Show => show(ui, path),
+        ConfigCommand::Check => check_ready(ui, path),
+        ConfigCommand::Set { key, value, stdin } => set(ui, path, key, value.as_deref(), *stdin),
         ConfigCommand::Path => {
-            output::print(&path.display().to_string());
+            ui.print(&path.display().to_string());
             Ok(())
         }
     }
 }
 
-fn show(path: PathBuf) -> Result<()> {
+fn show(ui: &Ui, path: PathBuf) -> Result<()> {
     let config = Config::load(path, &Overrides::default())?;
-    let c = ui::ctx();
+    let c = &ui.options;
     let mut settings = Map::new();
     let mut secrets = Map::new();
     let mut rows: Vec<Vec<Line>> = Vec::new();
@@ -50,12 +51,12 @@ fn show(path: PathBuf) -> Result<()> {
     if c.json {
         let data =
             serde_json::json!({"path": config.path.display().to_string(), "settings": settings, "secrets": secrets});
-        output::print(&envelope("config show", data));
+        ui.print(&envelope("config show", data));
     } else if c.out.styled {
         let home = std::env::var("HOME").unwrap_or_default();
-        output::print(&render_show(&c.out, &rows, &shown_path(&config.path.display().to_string(), &home)));
+        ui.print(&render_show(&c.out, &rows, &shown_path(&config.path.display().to_string(), &home)));
     } else {
-        output::print(&plain.join("\n"));
+        ui.print(&plain.join("\n"));
     }
     Ok(())
 }
@@ -117,7 +118,7 @@ fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
     boxed(mode, "cmail config", Some(&footer), &[body])
 }
 
-fn check_ready(path: PathBuf) -> Result<()> {
+fn check_ready(ui: &Ui, path: PathBuf) -> Result<()> {
     let ready = Config::load(path, &Overrides::default()).and_then(|config| config.ready());
     let checks = match &ready {
         Ok(()) => {
@@ -125,7 +126,7 @@ fn check_ready(path: PathBuf) -> Result<()> {
         }
         Err(error) => {
             if let Error::Config(message) = error {
-                ui::print_config_error(message);
+                ui.print_config_error(message);
             }
             vec![check(
                 "config",
@@ -135,11 +136,11 @@ fn check_ready(path: PathBuf) -> Result<()> {
             )]
         }
     };
-    output::print_checks("config check", "cmail config check", &checks);
+    ui.print_checks("config check", "cmail config check", &checks);
     ready.map_err(|_| Error::Exit(3))
 }
 
-fn set(path: PathBuf, key: &str, value: Option<&str>, stdin: bool) -> Result<()> {
+fn set(ui: &Ui, path: PathBuf, key: &str, value: Option<&str>, stdin: bool) -> Result<()> {
     if config::is_secret(key) && !stdin {
         return usage("secret settings require --stdin; pipe from a private source, never pass a token as an argument");
     }
@@ -175,7 +176,7 @@ fn set(path: PathBuf, key: &str, value: Option<&str>, stdin: bool) -> Result<()>
         config.put("DOMAIN", &domain);
     }
     config.set(key, &value)?;
-    output::print(&format!("Updated {key} (value hidden)."));
+    ui.print(&format!("Updated {key} (value hidden)."));
     Ok(())
 }
 

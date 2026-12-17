@@ -8,9 +8,11 @@ use crate::cli::NotifyArgs;
 use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
 use crate::commands::sending::{failure_text, find, require_sending_token};
 use crate::config::{self, Config, Overrides};
+use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Result};
-use crate::output::{self, envelope};
-use crate::{term, ui};
+use crate::output::envelope;
+use crate::term;
+use crate::ui::Ui;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -32,7 +34,7 @@ enum Onboarding {
     Unknown,
 }
 
-pub fn notify(path: PathBuf, args: &NotifyArgs) -> Result<()> {
+pub fn notify(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &NotifyArgs) -> Result<()> {
     // Arguments first (exit 2), then the body (exit 3), then configuration (exit 3):
     // each refusal comes before any provider request.
     if args.stdin && term::stdin_is_tty() {
@@ -63,7 +65,7 @@ pub fn notify(path: PathBuf, args: &NotifyArgs) -> Result<()> {
     }
     let body = match &args.message {
         Some(message) => message.clone(),
-        None => read_body()?,
+        None => read_body(ui)?,
     };
     if body.trim().is_empty() {
         return config_error("the message is empty — pass MESSAGE or pipe text to --stdin; nothing was sent");
@@ -102,12 +104,12 @@ pub fn notify(path: PathBuf, args: &NotifyArgs) -> Result<()> {
     let main = if config.get("CLOUDFLARE_API_TOKEN").is_empty() { None } else { Some(Cf::new(&config)?) };
     let zone = match (config.get("CF_ZONE_ID"), &main) {
         (saved, _) if !saved.is_empty() => Some(saved.to_string()),
-        (_, Some(cf)) => Some(cf.zone_id_for_domain(&config)?),
+        (_, Some(cf)) => Some(cf.zone_id_for_domain(ctx, &config)?),
         (_, None) => None,
     };
     let account = match (config.get("CF_ACCOUNT_ID"), &main, &zone) {
         (saved, _, _) if !saved.is_empty() => saved.to_string(),
-        (_, Some(cf), Some(zone)) => cf.account_for_zone(zone, "nothing was sent")?,
+        (_, Some(cf), Some(zone)) => cf.account_for_zone(ctx, zone, "nothing was sent")?,
         _ => {
             return config_error(
                 "the Cloudflare account is unknown — set CF_ACCOUNT_ID, or CLOUDFLARE_API_TOKEN and CF_ZONE_ID (run cmail setup); nothing was sent",
@@ -116,26 +118,26 @@ pub fn notify(path: PathBuf, args: &NotifyArgs) -> Result<()> {
     };
 
     match &main {
-        Some(cf) => check_recipient(cf, &account, &to)?,
-        None => ui::warn(&format!(
+        Some(cf) => check_recipient(ctx, cf, &account, &to)?,
+        None => ctx.warn(&format!(
             "CLOUDFLARE_API_TOKEN is not set, so cmail can't check that {to} is a verified destination address; Cloudflare refuses an unverified recipient on the Workers Free plan (HTTP 403, error code 10208)"
         )),
     }
 
     let sending = Cf::sending(&config)?;
-    let onboarding = onboarding(&sending, zone.as_deref(), &domain)?;
+    let onboarding = onboarding(ctx, &sending, zone.as_deref(), &domain)?;
     let path = format!("/accounts/{account}/email/sending/send");
     let payload = json!({"from": from, "to": [to], "subject": subject, "text": body});
-    let response = match sending.call("POST", &path, Some(&payload), None)? {
+    let response = match sending.call(ctx, "POST", &path, Some(&payload), None)? {
         Ok(response) => response,
         Err(error) => {
             match send_hint(error.status, &error.codes, &error.detail, &domain, &to) {
-                Some(hint) => ui::warn(&hint),
+                Some(hint) => ctx.warn(&hint),
                 // Only an answer cmail has no documented hint for can mean "not onboarded".
                 None => {
-                    ui::warn(&sending_hint(error.status, &error.codes, &domain));
+                    ctx.warn(&sending_hint(error.status, &error.codes, &domain));
                     if onboarding == Onboarding::Missing && matches!(error.status, 403 | 404) {
-                        ui::warn("onboard first: cmail sending enable");
+                        ctx.warn("onboard first: cmail sending enable");
                     }
                 }
             }
@@ -147,12 +149,12 @@ pub fn notify(path: PathBuf, args: &NotifyArgs) -> Result<()> {
             ));
         }
     };
-    report(&response, &to)
+    report(ui, &response, &to)
 }
 
 /// The message from stdin: UTF-8 text without NUL, at most MAX_BODY bytes once one
 /// trailing line ending (LF, or CRLF as a unit) is dropped.
-fn read_body() -> Result<String> {
+fn read_body(ui: &Ui) -> Result<String> {
     // Up to two bytes may be dropped, so reading one more keeps any oversize input above the cap.
     let mut bytes = term::read_stdin_bytes(MAX_BODY + 3);
     if bytes.ends_with(b"\r\n") {
@@ -162,7 +164,7 @@ fn read_body() -> Result<String> {
     }
     // Still exit 3 (invalid input), but the config hint would point at the wrong thing.
     let invalid = || {
-        ui::print_input_error(
+        ui.print_input_error(
             &format!("stdin must be UTF-8 text without NUL, at most {MAX_BODY} bytes; nothing was sent"),
             &format!("pipe plain UTF-8 text without NUL bytes, at most {MAX_BODY} bytes"),
         );
@@ -175,8 +177,8 @@ fn read_body() -> Result<String> {
 }
 
 /// Refuse a recipient Cloudflare would not send to for free, before any send.
-fn check_recipient(cf: &Cf, account: &str, to: &str) -> Result<()> {
-    let destinations = cf.addresses(account, None)?;
+fn check_recipient(ctx: &Context<'_>, cf: &Cf, account: &str, to: &str) -> Result<()> {
+    let destinations = cf.addresses(ctx, account, None)?;
     match destination(&destinations, to) {
         None => config_error(format!(
             "{to} is not a Cloudflare destination address, so nothing was sent. {FREE_PLAN}: add and verify it with cmail forward or cmail setup, or in the dashboard (Email > Email Routing > Destination addresses), then rerun"
@@ -190,25 +192,25 @@ fn check_recipient(cf: &Cf, account: &str, to: &str) -> Result<()> {
 
 /// Advisory only: Cloudflare documents a legacy path for routing-only domains, so the
 /// send is tried whatever this finds; the answer only shapes the warnings.
-fn onboarding(sending: &Cf, zone: Option<&str>, domain: &str) -> Result<Onboarding> {
+fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str) -> Result<Onboarding> {
     const ANYWAY: &str = "trying the send anyway";
     let Some(zone) = zone else {
-        ui::warn(&format!(
+        ctx.warn(&format!(
             "CF_ZONE_ID is not set, so cmail can't check whether {domain} is onboarded to Email Sending — {ANYWAY}"
         ));
         return Ok(Onboarding::Unknown);
     };
-    let entries = match sending.sending_subdomains(zone) {
+    let entries = match sending.sending_subdomains(ctx, zone) {
         Ok(entries) => entries,
         Err(ListError::Failed { path, failure }) => {
-            ui::warn(&format!(
+            ctx.warn(&format!(
                 "couldn't read the Email Sending list (GET {path}: {}) — {ANYWAY}",
                 failure_text(&failure)
             ));
             return Ok(Onboarding::Unknown);
         }
         Err(ListError::Malformed(reason)) => {
-            ui::warn(&format!("couldn't read the Email Sending list ({reason}) — {ANYWAY}"));
+            ctx.warn(&format!("couldn't read the Email Sending list ({reason}) — {ANYWAY}"));
             return Ok(Onboarding::Unknown);
         }
     };
@@ -216,13 +218,13 @@ fn onboarding(sending: &Cf, zone: Option<&str>, domain: &str) -> Result<Onboardi
     match find(&entries, domain, ANYWAY) {
         Ok(Some((_, true))) => Ok(Onboarding::Enabled),
         Ok(_) => {
-            ui::warn(&format!(
+            ctx.warn(&format!(
                 "{domain} is not onboarded to Email Sending — using Cloudflare's legacy routing path; run cmail sending enable"
             ));
             Ok(Onboarding::Missing)
         }
         Err(Error::Fail(message)) => {
-            ui::warn(&format!("couldn't read the Email Sending list: {message}"));
+            ctx.warn(&format!("couldn't read the Email Sending list: {message}"));
             Ok(Onboarding::Unknown)
         }
         Err(other) => Err(other),
@@ -231,7 +233,7 @@ fn onboarding(sending: &Cf, zone: Option<&str>, domain: &str) -> Result<Onboardi
 
 /// Success only when Cloudflare reports the message delivered or queued. No field of the
 /// answer is assumed present: a missing or mistyped one reads as absent.
-fn report(response: &Value, to: &str) -> Result<()> {
+fn report(ui: &Ui, response: &Value, to: &str) -> Result<()> {
     let result = response.get("result");
     let list = |key: &str| -> Vec<String> {
         result
@@ -243,13 +245,10 @@ fn report(response: &Value, to: &str) -> Result<()> {
     let message_id = result.and_then(|r| r.get("message_id")).and_then(nonempty_str);
     let (delivered, queued) = (list("delivered"), list("queued"));
     if !delivered.is_empty() || !queued.is_empty() {
-        if ui::ctx().json {
-            output::print(&envelope(
-                "notify",
-                json!({"message_id": message_id, "delivered": delivered, "queued": queued}),
-            ));
+        if ui.options.json {
+            ui.print(&envelope("notify", json!({"message_id": message_id, "delivered": delivered, "queued": queued})));
         } else {
-            output::print(&format!("sent (message_id {}) to {to}", message_id.unwrap_or("unknown")));
+            ui.print(&format!("sent (message_id {}) to {to}", message_id.unwrap_or("unknown")));
         }
         return Ok(());
     }

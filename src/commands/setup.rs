@@ -4,29 +4,22 @@
 use crate::cli::SetupArgs;
 use crate::cloudflare::{account_recovery, nonempty_str, Cf};
 use crate::config::{self, Config, Overrides};
+use crate::context::{Context, Nameservers, Trail, SETUP_STEPS};
 use crate::error::{config_error, die, usage, Error, Result};
 use crate::godaddy::{self, normalize_nameservers, Io};
 use crate::output::{self, check, checks_json, checks_text, envelope, Check};
 use crate::style::{boxed, clean, span, table, Role};
-use crate::{find_in_path, term, ui};
+use crate::ui::Ui;
+use crate::{find_in_path, term};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-static STARTED: OnceLock<Instant> = OnceLock::new();
-/// 0: no nameserver step yet; 1: GoDaddy update reached; 2: manual delegation (never changed by cmail).
-static DNS_CHECKPOINT: AtomicU8 = AtomicU8::new(0);
-
-fn elapsed_seconds() -> u64 {
-    STARTED.get().map_or(0, |s| s.elapsed().as_secs())
-}
-
-/// Printed once when setup stops early, including interrupts. Never prints
+/// Printed once when setup stops early, including interrupts. Never holds
 /// failed commands or values: they may contain credentials.
-fn recovery() {
-    let step = ui::current_step();
+fn recovery(trail: &Trail) -> String {
+    let step = trail.step();
     let next = if step.starts_with("Dependencies") {
         "Next: install the missing tool using your OS package manager; check network/sudo access and PATH.".to_string()
     } else if step.starts_with("Configuration") {
@@ -55,40 +48,35 @@ fn recovery() {
     } else {
         "Next: check the error above, configuration file permissions and required tools.".into()
     };
-    let dns = match DNS_CHECKPOINT.load(Ordering::SeqCst) {
-        1 => "Nameserver step was reached; delegation may already have changed. No rollback was attempted.",
-        2 => "cmail never changes nameservers in manual registrar mode; only changes you made at your registrar apply. No rollback was attempted.",
-        _ => "This run has not attempted a nameserver update. Earlier resources/configuration may have been saved.",
+    let dns = match trail.nameservers() {
+        Nameservers::Update => "Nameserver step was reached; delegation may already have changed. No rollback was attempted.",
+        Nameservers::Manual => "cmail never changes nameservers in manual registrar mode; only changes you made at your registrar apply. No rollback was attempted.",
+        Nameservers::NotReached => "This run has not attempted a nameserver update. Earlier resources/configuration may have been saved.",
     };
-    ui::always(&format!(
-        "\nSetup stopped at: {step}\n    {next}\n    {dns}\n    After fixing the cause, rerun cmail setup. Use cmail status to inspect saved Cloudflare state; never share your config or tokens.\n"
-    ));
+    format!(
+        "\nSetup stopped at: {step}\n    {next}\n    {dns}\n    After fixing the cause, rerun cmail setup. Use cmail status to inspect saved Cloudflare state; never share your config or tokens.\nElapsed time: {}\n",
+        output::elapsed(trail.elapsed_seconds())
+    )
 }
 
-fn interrupted() {
-    recovery();
-    ui::always(&format!("Elapsed time: {}\n", output::elapsed(elapsed_seconds())));
-}
-
-pub fn setup(path: PathBuf, args: &SetupArgs) -> Result<()> {
-    let _ = STARTED.set(Instant::now());
-    ui::step_silently("Configuration file");
-    term::set_interrupt_hook(Some(interrupted));
-    let result = run(path, args);
-    term::set_interrupt_hook(None);
+pub fn setup(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Result<()> {
+    ctx.step_silently("Configuration file");
+    let trail = Arc::clone(ctx.trail());
+    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&recovery(&trail)))));
+    let result = run(ctx, ui, path, args);
+    ui.on_interrupt(None);
     match result {
         Ok(()) => Ok(()),
         Err(error @ Error::Usage(_)) => Err(error),
         Err(error) => {
-            let code = ui::report(&error);
-            recovery();
-            ui::always(&format!("Elapsed time: {}\n", output::elapsed(elapsed_seconds())));
+            let code = ui.report(&error);
+            ctx.text(&recovery(ctx.trail()));
             Err(Error::Exit(if matches!(code, 2 | 3 | 130 | 143) { code } else { 1 }))
         }
     }
 }
 
-fn run(path: PathBuf, args: &SetupArgs) -> Result<()> {
+fn run(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Result<()> {
     let overrides = Overrides {
         domain: args.domain.clone(),
         destination: args.destination.clone(),
@@ -98,42 +86,42 @@ fn run(path: PathBuf, args: &SetupArgs) -> Result<()> {
     let mut config = match Config::load(path.clone(), &overrides) {
         Ok(config) => config,
         Err(error) => {
-            ui::report(&error);
-            ui::always("cmail: could not load config; correct the selected private configuration.\n");
+            ui.report(&error);
+            ctx.text("cmail: could not load config; correct the selected private configuration.\n");
             return Err(Error::Exit(3));
         }
     };
     if args.dry_run || config.get("DRY_RUN") == "1" {
-        return plan(&config);
+        return plan(ctx, ui, &config);
     }
-    if ui::ctx().json {
+    if ui.options.json {
         return usage("JSON setup output requires --dry-run");
     }
     if !term::stdin_is_tty() {
         return usage("setup requires terminal input; run it interactively, or use setup --dry-run in scripts");
     }
     let godaddy = config.registrar() == "godaddy";
-    if godaddy && ui::ctx().no_browser && config.get("GDDY_PAT").is_empty() {
+    if godaddy && ui.options.no_browser && config.get("GDDY_PAT").is_empty() {
         return config_error("--no-browser setup requires an existing GDDY_PAT to prevent automatic GoDaddy OAuth");
     }
-    ui::log("Setting up RECEIVING: your custom addresses will forward to an inbox you already use.");
-    ui::note("Sending is optional and not part of this setup (cmail send-as, only if you want it).");
-    ui::step_of(1, ui::SETUP_STEPS, "Dependencies");
+    ctx.info("Setting up RECEIVING: your custom addresses will forward to an inbox you already use.");
+    ctx.note("Sending is optional and not part of this setup (cmail send-as, only if you want it).");
+    ctx.step_of(1, SETUP_STEPS, "Dependencies");
     if godaddy {
         if find_in_path("gddy").is_none() {
             return die("gddy missing — Install manually: https://developer.godaddy.com/en/docs/api-users/cli/set-up; check GitHub/network access, add ~/.local/bin to PATH, then re-run cmail setup");
         }
-        ui::ok("gddy present");
+        ctx.done("gddy present");
     } else {
-        ui::ok("no external tools needed in manual registrar mode");
+        ctx.done("no external tools needed in manual registrar mode");
     }
-    ui::step_of(2, ui::SETUP_STEPS, "Configuration");
-    config::ensure_file(&path)?;
+    ctx.step_of(2, SETUP_STEPS, "Configuration");
+    config::ensure_file(ctx, &path)?;
     config = match Config::load(path, &overrides) {
         Ok(config) => config,
         Err(error) => {
-            ui::report(&error);
-            ui::always("cmail: could not load config; use literal NAME=value assignments and valid shell assignment syntax, without sharing secrets; re-run cmail setup.\n");
+            ui.report(&error);
+            ctx.text("cmail: could not load config; use literal NAME=value assignments and valid shell assignment syntax, without sharing secrets; re-run cmail setup.\n");
             return Err(Error::Exit(3));
         }
     };
@@ -151,40 +139,40 @@ fn run(path: PathBuf, args: &SetupArgs) -> Result<()> {
         config.set("ADDRESSES", addresses)?;
     }
     // Collect what we're building early, so all prompts happen up front.
-    require(&mut config, "DEST_EMAIL", "email address to receive forwarded mail (any provider)", false)?;
-    require(&mut config, "ADDRESSES", "addresses to create, comma-separated (e.g. hello,contact,me)", false)?;
+    require(ctx, &mut config, "DEST_EMAIL", "email address to receive forwarded mail (any provider)", false)?;
+    require(ctx, &mut config, "ADDRESSES", "addresses to create, comma-separated (e.g. hello,contact,me)", false)?;
     if godaddy {
         // Opt-in registrar automation; the only path that can offer a domain purchase.
-        godaddy::ensure_auth(&config)?;
-        godaddy::pick_domain(&mut config)?;
+        godaddy::ensure_auth(ctx, &config)?;
+        godaddy::pick_domain(ctx, &mut config)?;
     } else {
         // Default: an existing domain at any registrar; no gddy or GoDaddy login.
-        require(&mut config, "DOMAIN", "domain you already own, at any registrar (e.g. example.com)", false)?;
+        require(ctx, &mut config, "DOMAIN", "domain you already own, at any registrar (e.g. example.com)", false)?;
     }
     let mut cf = Cf::new(&config)?;
-    ensure_token(&mut config, &mut cf)?;
-    let (zone, nameservers) = zone_ensure(&config, &cf)?;
+    ensure_token(ctx, &mut config, &mut cf)?;
+    let (zone, nameservers) = zone_ensure(ctx, &config, &cf)?;
     config.set("CF_ZONE_ID", &zone)?;
     if godaddy {
-        DNS_CHECKPOINT.store(1, Ordering::SeqCst);
-        godaddy::set_nameservers(&config, &nameservers)?;
+        ctx.reached_nameservers(Nameservers::Update);
+        godaddy::set_nameservers(ctx, &config, &nameservers)?;
     } else {
-        DNS_CHECKPOINT.store(2, Ordering::SeqCst); // instructions only: cmail never changes delegation here
-        manual_delegation(&config, &cf, &zone)?;
+        ctx.reached_nameservers(Nameservers::Manual); // instructions only: cmail never changes delegation here
+        manual_delegation(ctx, &config, &cf, &zone)?;
     }
-    wait_active(&cf, &zone, &nameservers)?;
-    email_enable(&cf, &zone)?;
-    destination_ensure(&config, &cf, &zone)?;
-    rules_ensure(&config, &cf, &zone)?;
-    summary(&config);
+    wait_active(ctx, &cf, &zone, &nameservers)?;
+    email_enable(ctx, &cf, &zone)?;
+    destination_ensure(ctx, &config, &cf, &zone)?;
+    rules_ensure(ctx, &config, &cf, &zone)?;
+    Screen { ctx, ui }.summary(&config);
     Ok(())
 }
 
-fn require(config: &mut Config, key: &str, prompt: &str, secret: bool) -> Result<()> {
+fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secret: bool) -> Result<()> {
     if !config.get(key).is_empty() {
         return Ok(());
     }
-    let Some(value) = ui::ask(prompt, secret) else {
+    let Some(value) = ctx.prompts.ask(prompt, secret) else {
         return die(format!(
             "{key} input unavailable — run cmail setup in an interactive terminal, or set {key} in your private config first"
         ));
@@ -205,21 +193,21 @@ fn require(config: &mut Config, key: &str, prompt: &str, secret: bool) -> Result
     config.set(key, &value)
 }
 
-fn ensure_token(config: &mut Config, cf: &mut Cf) -> Result<()> {
-    ui::step_of(3, ui::SETUP_STEPS, "Cloudflare API token");
+fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf) -> Result<()> {
+    ctx.step_of(3, SETUP_STEPS, "Cloudflare API token");
     let mut token = config.get("CLOUDFLARE_API_TOKEN").to_string();
     loop {
         if !token.is_empty() {
-            let response = cf.get("/user/tokens/verify")?;
+            let response = cf.get(ctx, "/user/tokens/verify")?;
             let Some(state) = nonempty_str(&response["result"]["status"]) else {
                 return die("Cloudflare returned no token status — check https://www.cloudflarestatus.com/ before replacing credentials");
             };
             if state == "active" {
                 break;
             }
-            ui::warn(&format!("token is '{state}' — create an active replacement token"));
+            ctx.warn(&format!("token is '{state}' — create an active replacement token"));
         }
-        ui::always(
+        ctx.text(
             "Cloudflare has no self-service OAuth for scripts — a scoped API token is
 needed once. Create it now (browser will open):
 
@@ -239,8 +227,8 @@ needed once. Create it now (browser will open):
 
 ",
         );
-        ui::open_url("https://dash.cloudflare.com/profile/api-tokens");
-        let Some(pasted) = ui::ask("paste Cloudflare API token", true) else {
+        ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
+        let Some(pasted) = ctx.prompts.ask("paste Cloudflare API token", true) else {
             return die("no token input — run cmail setup in an interactive terminal or set CLOUDFLARE_API_TOKEN with cmail config set CLOUDFLARE_API_TOKEN --stdin");
         };
         if pasted.is_empty() {
@@ -250,8 +238,8 @@ needed once. Create it now (browser will open):
         cf.set_token(&token);
     }
     config.set("CLOUDFLARE_API_TOKEN", &token)?;
-    ui::ok("Cloudflare token verified and saved to .env");
-    ui::note("Token is active; account/zone permissions are checked by the following steps.");
+    ctx.done("Cloudflare token verified and saved to .env");
+    ctx.note("Token is active; account/zone permissions are checked by the following steps.");
     Ok(())
 }
 
@@ -263,10 +251,10 @@ fn valid_nameservers(zone: &Value) -> Option<Vec<String>> {
     Some(list.iter().map(|n| n.as_str().unwrap().to_string()).collect())
 }
 
-fn zone_ensure(config: &Config, cf: &Cf) -> Result<(String, Vec<String>)> {
+fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, Vec<String>)> {
     let domain = config.get("DOMAIN");
-    ui::step_of(4, ui::SETUP_STEPS, &format!("Cloudflare zone: {domain}"));
-    let response = cf.get(&format!("/zones?name={domain}"))?;
+    ctx.step_of(4, SETUP_STEPS, &format!("Cloudflare zone: {domain}"));
+    let response = cf.get(ctx, &format!("/zones?name={domain}"))?;
     let Some(zones) = response["result"].as_array() else {
         return die("Cloudflare returned an invalid zone list — no zone created or nameservers changed");
     };
@@ -274,26 +262,26 @@ fn zone_ensure(config: &Config, cf: &Cf) -> Result<(String, Vec<String>)> {
     if zone_id.is_empty() {
         let mut account = config.get("CF_ACCOUNT_ID").to_string();
         if account.is_empty() {
-            let response = cf.get("/accounts")?;
+            let response = cf.get(ctx, "/accounts")?;
             let Some(accounts) = response["result"].as_array() else {
                 return die("Cloudflare returned an invalid account list — no zone created or nameservers changed");
             };
             match accounts.len() {
                 0 => {
-                    account_recovery(domain);
+                    account_recovery(ctx, domain);
                     return die("no Cloudflare account visible to token — no zone created or nameservers changed");
                 }
                 1 => {}
                 _ => {
-                    ui::warn("multiple Cloudflare accounts visible; refusing to choose one automatically");
+                    ctx.warn("multiple Cloudflare accounts visible; refusing to choose one automatically");
                     let listed: String = accounts
                         .iter()
                         .map(|a| {
                             format!("  {}: {}\n", a["name"].as_str().unwrap_or(""), a["id"].as_str().unwrap_or(""))
                         })
                         .collect();
-                    ui::always(&listed);
-                    account_recovery(domain);
+                    ctx.text(&listed);
+                    account_recovery(ctx, domain);
                     return die("set CF_ACCOUNT_ID to the intended account — no zone created or nameservers changed");
                 }
             }
@@ -307,20 +295,21 @@ fn zone_ensure(config: &Config, cf: &Cf) -> Result<(String, Vec<String>)> {
                 "CF_ACCOUNT_ID must be the 32-character account ID from the Cloudflare dashboard, not the account name",
             );
         }
-        ui::log(&format!("creating zone {domain} in account {account}"));
-        let created = cf.request("POST", "/zones", Some(&json!({"name": domain, "account": {"id": account}})), None)?;
+        ctx.info(&format!("creating zone {domain} in account {account}"));
+        let created =
+            cf.request(ctx, "POST", "/zones", Some(&json!({"name": domain, "account": {"id": account}})), None)?;
         zone_id = match nonempty_str(&created["result"]["id"]) {
             Some(id) => id.to_string(),
             None => return die("Cloudflare did not confirm zone creation — check the dashboard before retrying"),
         };
     } else {
-        ui::ok("zone already exists");
+        ctx.done("zone already exists");
     }
-    let zone = cf.get(&format!("/zones/{zone_id}"))?;
+    let zone = cf.get(ctx, &format!("/zones/{zone_id}"))?;
     let Some(nameservers) = valid_nameservers(&zone) else {
         return die("Cloudflare returned no valid nameservers — open the domain Overview in Cloudflare; no nameserver change applied");
     };
-    ui::ok(&format!("zone {zone_id} — nameservers: {}", nameservers.join(" ")));
+    ctx.done(&format!("zone {zone_id} — nameservers: {}", nameservers.join(" ")));
     Ok((zone_id, nameservers))
 }
 
@@ -332,25 +321,25 @@ fn zone_status(zone: &Value) -> Result<String> {
 }
 
 /// Registrar-independent instructions; cmail never changes delegation here.
-fn manual_delegation(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
+fn manual_delegation(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
     let domain = config.get("DOMAIN");
-    ui::step_of(5, ui::SETUP_STEPS, &format!("Registrar nameservers: {domain}"));
-    let zone = cf.get(&format!("/zones/{zone_id}"))?;
+    ctx.step_of(5, SETUP_STEPS, &format!("Registrar nameservers: {domain}"));
+    let zone = cf.get(ctx, &format!("/zones/{zone_id}"))?;
     let status = zone_status(&zone)?;
     if status == "active" {
-        ui::ok("zone already active on Cloudflare — no registrar changes needed");
+        ctx.done("zone already active on Cloudflare — no registrar changes needed");
         return Ok(());
     }
     let Some(nameservers) = valid_nameservers(&zone) else {
         return die("Cloudflare returned no valid nameservers — open the domain Overview in Cloudflare; no nameserver change applied");
     };
-    ui::warn(&format!(
+    ctx.warn(&format!(
         "zone is '{status}' — update the nameservers at your domain registrar yourself (cmail does not change them)"
     ));
     let listed: String = nameservers.iter().map(|n| format!("  {n}\n")).collect();
-    let wait = ui::ctx().wait_timeout;
+    let wait = ctx.wait_timeout;
     // Printed even with --quiet: the user must act on these instructions.
-    ui::always(&format!(
+    ctx.text(&format!(
         "
 Cloudflare assigned these nameservers to {domain}:
 {listed}
@@ -373,9 +362,9 @@ fn remaining(deadline: Instant) -> u64 {
     deadline.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64
 }
 
-fn wait_active(cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
-    ui::step_of(6, ui::SETUP_STEPS, "Waiting for zone activation (nameserver propagation)");
-    let limit = ui::ctx().wait_timeout;
+fn wait_active(ctx: &Context<'_>, cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
+    ctx.step_of(6, SETUP_STEPS, "Waiting for zone activation (nameserver propagation)");
+    let limit = ctx.wait_timeout;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(limit);
     let mut status = String::new();
@@ -384,11 +373,11 @@ fn wait_active(cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
         if left == 0 {
             break;
         }
-        let zone = cf.request("GET", &format!("/zones/{zone_id}"), None, Some(left))?;
+        let zone = cf.request(ctx, "GET", &format!("/zones/{zone_id}"), None, Some(left))?;
         status = zone_status(&zone)?;
         match status.as_str() {
             "active" => {
-                ui::ok("zone active");
+                ctx.done("zone active");
                 return Ok(());
             }
             "pending" | "initializing" => {}
@@ -403,8 +392,8 @@ fn wait_active(cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
             break;
         }
         let delay = left.min(20);
-        ui::wait_note(&format!("status: {status} — retrying in {delay}s"));
-        ui::wait("activation", started, limit, &status, delay);
+        ctx.waiting(&format!("status: {status} — retrying in {delay}s"));
+        ctx.wait("activation", started, &status, delay)?;
     }
     let shown = if nameservers.is_empty() { "see dashboard".to_string() } else { nameservers.join(" ") };
     die(format!(
@@ -412,62 +401,62 @@ fn wait_active(cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
     ))
 }
 
-fn email_enable(cf: &Cf, zone_id: &str) -> Result<()> {
-    ui::step_of(7, ui::SETUP_STEPS, "Enable Cloudflare Email Routing");
-    let routing = cf.get(&format!("/zones/{zone_id}/email/routing"))?;
+fn email_enable(ctx: &Context<'_>, cf: &Cf, zone_id: &str) -> Result<()> {
+    ctx.step_of(7, SETUP_STEPS, "Enable Cloudflare Email Routing");
+    let routing = cf.get(ctx, &format!("/zones/{zone_id}/email/routing"))?;
     let Some(enabled) = routing["result"]["enabled"].as_bool() else {
         return die("Cloudflare Email Routing settings missing a valid enabled state — no change applied");
     };
     if enabled {
-        ui::ok("email routing already enabled");
+        ctx.done("email routing already enabled");
         return Ok(());
     }
     // https://developers.cloudflare.com/api/resources/email_routing/subresources/dns/methods/create/
-    let response = cf.request("POST", &format!("/zones/{zone_id}/email/routing/dns"), Some(&json!({})), None)?;
+    let response = cf.request(ctx, "POST", &format!("/zones/{zone_id}/email/routing/dns"), Some(&json!({})), None)?;
     if response["result"]["enabled"] != true {
         return die("Cloudflare did not confirm Email Routing is enabled — check the zone in the dashboard");
     }
-    ui::ok("email routing enabled (Cloudflare routing DNS records added and locked)");
+    ctx.done("email routing enabled (Cloudflare routing DNS records added and locked)");
     Ok(())
 }
 
 /// Register the destination if needed and wait for the user to click Cloudflare's link.
-fn destination_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
+fn destination_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
     let dest = config.get("DEST_EMAIL");
     let domain = config.get("DOMAIN");
-    ui::step_of(8, ui::SETUP_STEPS, &format!("Destination address: {dest}"));
-    let account = cf.account_for_zone(zone_id, "no destination change applied")?;
+    ctx.step_of(8, SETUP_STEPS, &format!("Destination address: {dest}"));
+    let account = cf.account_for_zone(ctx, zone_id, "no destination change applied")?;
     let find = |list: &[Value]| list.iter().find(|d| d["email"].as_str() == Some(dest)).cloned();
-    let destination = match find(&cf.addresses(&account, None)?) {
+    let destination = match find(&cf.addresses(ctx, &account, None)?) {
         Some(found) => {
             if found["verified"].is_null() {
-                ui::warn(&format!(
+                ctx.warn(&format!(
                     "{dest} already registered but unverified — click the existing Cloudflare verification email"
                 ));
             }
             found
         }
         None => {
-            let response = cf.register_destination(&account, dest)?;
+            let response = cf.register_destination(ctx, &account, dest)?;
             let r = &response["result"];
             if r["email"].as_str() != Some(dest) || !(r["verified"].is_null() || nonempty_str(&r["verified"]).is_some())
             {
                 return die("Cloudflare did not confirm destination registration");
             }
-            ui::warn(&format!("verification email sent to {dest} — click the Cloudflare link"));
+            ctx.warn(&format!("verification email sent to {dest} — click the Cloudflare link"));
             r.clone()
         }
     };
     let mut verified = nonempty_str(&destination["verified"]).is_some();
     if !verified {
-        ui::note(&format!("Sign into the {dest} mailbox and check Inbox and Spam for Cloudflare's verification link."));
-        ui::note(&format!(
+        ctx.note(&format!("Sign into the {dest} mailbox and check Inbox and Spam for Cloudflare's verification link."));
+        ctx.note(&format!(
             "Missing or expired link? Open Cloudflare > {domain} > Email > Email Routing > Destination addresses and resend verification."
         ));
         if dest.ends_with("@gmail.com") || dest.ends_with("@googlemail.com") {
-            ui::open_url("https://mail.google.com/");
+            ctx.prompts.open_link("https://mail.google.com/");
         }
-        let limit = ui::ctx().wait_timeout;
+        let limit = ctx.wait_timeout;
         let started = Instant::now();
         let deadline = started + Duration::from_secs(limit);
         for _ in 0..limit.div_ceil(15) {
@@ -475,17 +464,17 @@ fn destination_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
             if left == 0 {
                 break;
             }
-            ui::wait("verification", started, limit, "unverified", left.min(15));
+            ctx.wait("verification", started, "unverified", left.min(15))?;
             let left = remaining(deadline);
             if left == 0 {
                 break;
             }
             verified =
-                find(&cf.addresses(&account, Some(left))?).is_some_and(|d| nonempty_str(&d["verified"]).is_some());
+                find(&cf.addresses(ctx, &account, Some(left))?).is_some_and(|d| nonempty_str(&d["verified"]).is_some());
             if verified {
                 break;
             }
-            ui::wait_note("still unverified — waiting (click the email link)…");
+            ctx.waiting("still unverified — waiting (click the email link)…");
         }
         if !verified {
             return die(format!(
@@ -493,7 +482,7 @@ fn destination_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
             ));
         }
     }
-    ui::ok(&format!("{dest} verified"));
+    ctx.done(&format!("{dest} verified"));
     Ok(())
 }
 
@@ -511,10 +500,10 @@ fn rule_is_ready(matches: &[&Value], address: &str, dest: &str) -> bool {
         && r["actions"] == json!([{"type": "forward", "value": [dest]}]))
 }
 
-fn rules_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
+fn rules_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
     let (domain, dest) = (config.get("DOMAIN"), config.get("DEST_EMAIL"));
-    ui::step_of(9, ui::SETUP_STEPS, &format!("Forwarding addresses ({} -> {dest})", config.get("ADDRESSES")));
-    let mut rules = cf.rules(zone_id)?;
+    ctx.step_of(9, SETUP_STEPS, &format!("Forwarding addresses ({} -> {dest})", config.get("ADDRESSES")));
+    let mut rules = cf.rules(ctx, zone_id)?;
     let mut priority = 0;
     for local in config.addresses() {
         let address = format!("{local}@{domain}");
@@ -525,7 +514,7 @@ fn rules_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
                     "{address} has an existing disabled, conflicting, or different forwarding rule — open Cloudflare > {domain} > Email > Email Routing > Routing rules and enable/correct it to forward to {dest}, then rerun cmail setup. Existing rules were not overwritten"
                 ));
             }
-            ui::ok(&format!("{address} already exists"));
+            ctx.done(&format!("{address} already exists"));
             continue;
         }
         let payload = json!({
@@ -533,48 +522,59 @@ fn rules_ensure(config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
             "matchers": [{"type": "literal", "field": "to", "value": address}],
             "actions": [{"type": "forward", "value": [dest]}],
         });
-        cf.request("POST", &format!("/zones/{zone_id}/email/routing/rules"), Some(&payload), None)?;
+        cf.request(ctx, "POST", &format!("/zones/{zone_id}/email/routing/rules"), Some(&payload), None)?;
         rules.push(payload);
-        ui::ok(&format!("{address} -> {dest}"));
+        ctx.done(&format!("{address} -> {dest}"));
         priority += 1;
     }
     Ok(())
 }
 
-fn summary(config: &Config) {
-    let (domain, dest) = (config.get("DOMAIN"), config.get("DEST_EMAIL"));
-    let addresses = config.addresses();
-    let first = addresses.first().cloned().unwrap_or_default();
-    let elapsed = output::elapsed(elapsed_seconds());
-    let mode = ui::ctx().out;
-    if mode.styled {
-        let rows: Vec<_> = addresses
-            .iter()
-            .map(|a| {
-                vec![
-                    vec![span(Role::Text, clean(&format!("{a}@{domain}"), false))],
-                    vec![span(Role::Dim, mode.g().arrow)],
-                    vec![span(Role::Text, clean(dest, false))],
-                ]
-            })
-            .collect();
-        print!("\n{}", boxed(&mode, "Receiving is set up", Some(&format!("Elapsed time: {elapsed}")), &[table(&rows)]));
-    } else {
-        let mut text = String::from("\nReceiving is set up\n");
-        for a in &addresses {
-            text.push_str(&format!("  {a}@{domain} -> {dest}\n"));
+/// Where the closing summary goes.
+struct Screen<'a> {
+    ctx: &'a Context<'a>,
+    ui: &'a Ui,
+}
+
+impl Screen<'_> {
+    fn summary(&self, config: &Config) {
+        let (domain, dest) = (config.get("DOMAIN"), config.get("DEST_EMAIL"));
+        let addresses = config.addresses();
+        let first = addresses.first().cloned().unwrap_or_default();
+        let elapsed = output::elapsed(self.ctx.trail().elapsed_seconds());
+        let mode = self.ui.options.out;
+        if mode.styled {
+            let rows: Vec<_> = addresses
+                .iter()
+                .map(|a| {
+                    vec![
+                        vec![span(Role::Text, clean(&format!("{a}@{domain}"), false))],
+                        vec![span(Role::Dim, mode.g().arrow)],
+                        vec![span(Role::Text, clean(dest, false))],
+                    ]
+                })
+                .collect();
+            print!(
+                "\n{}",
+                boxed(&mode, "Receiving is set up", Some(&format!("Elapsed time: {elapsed}")), &[table(&rows)])
+            );
+        } else {
+            let mut text = String::from("\nReceiving is set up\n");
+            for a in &addresses {
+                text.push_str(&format!("  {a}@{domain} -> {dest}\n"));
+            }
+            text.push_str(&format!("\nElapsed time: {elapsed}\n"));
+            print!("{text}");
         }
-        text.push_str(&format!("\nElapsed time: {elapsed}\n"));
-        print!("{text}");
-    }
-    println!(
+        println!(
         "Test it: from a DIFFERENT mailbox (not {dest}), send to {first}@{domain} and check delivery (including Spam)."
     );
-    println!("Delivery is not verified automatically. Sending is optional: cmail send-as");
+        println!("Delivery is not verified automatically. Sending is optional: cmail send-as");
+    }
 }
 
 /// Read-only setup plan: no authentication flows, writes, prompts, or browser calls.
-fn plan(config: &Config) -> Result<()> {
+fn plan(ctx: &Context<'_>, ui: &Ui, config: &Config) -> Result<()> {
     config.ready()?;
     let cf = Cf::new(config)?;
     let (domain, dest) = (config.get("DOMAIN").to_string(), config.get("DEST_EMAIL").to_string());
@@ -587,7 +587,7 @@ fn plan(config: &Config) -> Result<()> {
         "Setup will save explicit settings and discovered resource IDs in private configuration.",
         "",
     );
-    let token = cf.get("/user/tokens/verify")?;
+    let token = cf.get(ctx, "/user/tokens/verify")?;
     let Some(state) = token["result"]["status"].as_str() else { return die("Cloudflare token status missing") };
     if state != "active" {
         return die("Cloudflare token is not active; replace it locally before setup");
@@ -608,7 +608,7 @@ fn plan(config: &Config) -> Result<()> {
             return die("gddy missing; install it before checking GoDaddy domain access");
         }
         let env = config.get("GDDY_ENV").to_string();
-        let (ok, out) = godaddy::gddy(config, &["domain", "get", &domain, "--env", &env, "--json"], Io::Capture);
+        let (ok, out) = godaddy::gddy(ctx, config, &["domain", "get", &domain, "--env", &env, "--json"], Io::Capture);
         if ok {
             match godaddy::current_nameservers(&out) {
                 Some(list) => current = list,
@@ -631,7 +631,7 @@ fn plan(config: &Config) -> Result<()> {
             "Set GDDY_PAT privately, or check current nameservers in the dashboard. Guided setup supports browser OAuth.",
         );
     }
-    let listing = cf.get(&format!("/zones?name={domain}"))?;
+    let listing = cf.get(ctx, &format!("/zones?name={domain}"))?;
     let named: Option<Vec<&Value>> = listing["result"]
         .as_array()
         .map(|zones| zones.iter().filter(|z| z["name"].as_str() == Some(&domain)).collect());
@@ -643,7 +643,7 @@ fn plan(config: &Config) -> Result<()> {
     let (mut account, mut desired, mut zone_state, mut enabled, mut rules) =
         (String::new(), Vec::new(), String::new(), false, Vec::new());
     if !zone_id.is_empty() {
-        let zone = cf.get(&format!("/zones/{zone_id}"))?;
+        let zone = cf.get(ctx, &format!("/zones/{zone_id}"))?;
         let z = &zone["result"];
         if z["name"].as_str() != Some(&domain)
             || !z["status"].is_string()
@@ -658,17 +658,17 @@ fn plan(config: &Config) -> Result<()> {
         };
         zone_state = z["status"].as_str().unwrap().to_string();
         act("zone", "ready", "Reuse the existing Cloudflare zone.", "");
-        let routing = cf.get(&format!("/zones/{zone_id}/email/routing"))?;
+        let routing = cf.get(ctx, &format!("/zones/{zone_id}/email/routing"))?;
         enabled = match routing["result"]["enabled"].as_bool() {
             Some(enabled) => enabled,
             None => return die("Cloudflare returned invalid Email Routing state"),
         };
-        rules = cf.rules(&zone_id)?;
+        rules = cf.rules(ctx, &zone_id)?;
     } else {
         if !config.get("CF_ACCOUNT_ID").is_empty() {
             account = config.get("CF_ACCOUNT_ID").to_string();
         } else {
-            let accounts = cf.get("/accounts")?;
+            let accounts = cf.get(ctx, "/accounts")?;
             let Some(list) = accounts["result"].as_array() else { return die("Cloudflare returned invalid accounts") };
             if list.len() == 1 {
                 account = match nonempty_str(&list[0]["id"]) {
@@ -725,7 +725,7 @@ fn plan(config: &Config) -> Result<()> {
         act("routing", "planned", "Enable Email Routing after reviewing existing mail DNS records.", "");
     }
     if !account.is_empty() {
-        let destinations = cf.addresses(&account, None)?;
+        let destinations = cf.addresses(ctx, &account, None)?;
         let found = destinations.iter().find(|d| d["email"].as_str() == Some(&dest));
         match found {
             Some(d) if nonempty_str(&d["verified"]).is_some() => {
@@ -769,45 +769,54 @@ fn plan(config: &Config) -> Result<()> {
         }
     }
     act("delivery", "manual", "Send from a different mailbox to verify receiving after setup.", "");
-    let seconds = elapsed_seconds();
-    if ui::ctx().json {
+    let seconds = ctx.trail().elapsed_seconds();
+    if ui.options.json {
         let blockers: Vec<&str> = actions.iter().filter(|a| a.state == "blocked").map(|a| a.message.as_str()).collect();
         let data = json!({"dry_run": true, "domain": domain, "destination": dest, "registrar": registrar,
                           "actions": checks_json(&actions), "blockers": blockers, "elapsed_seconds": seconds});
-        output::print(&envelope("setup", data));
+        ui.print(&envelope("setup", data));
     } else {
-        let mode = ui::ctx().out;
+        let mode = ui.options.out;
         let title = format!("Read-only setup plan for {domain} (registrar: {registrar})");
         if mode.styled {
-            output::print(&checks_text(
+            ui.print(&checks_text(
                 &mode,
                 &title,
                 &actions,
                 Some(format!("Elapsed time: {}", output::elapsed(seconds))),
             ));
         } else {
-            output::print(&checks_text(&mode, &title, &actions, None));
-            ui::always(&format!("Elapsed time: {}\n", output::elapsed(seconds)));
+            ui.print(&checks_text(&mode, &title, &actions, None));
+            ctx.text(&format!("Elapsed time: {}\n", output::elapsed(seconds)));
         }
     }
     Ok(())
 }
 
-pub fn send_as(path: PathBuf) -> Result<()> {
+/// `cmail send-as` with its configuration loaded and checked.
+pub struct SendAs(Config);
+
+pub fn send_as(path: PathBuf) -> Result<SendAs> {
     let config = Config::load(path, &Overrides::default())?;
     for key in ["DOMAIN", "DEST_EMAIL", "ADDRESSES"] {
         if config.get(key).is_empty() {
             return config_error(format!("no {key} in config — run cmail setup first so receiving works"));
         }
     }
-    if !term::stdin_is_tty() {
-        return usage("send-as requires terminal input; run it interactively to follow the manual guide");
-    }
-    let (dest, domain) = (config.get("DEST_EMAIL"), config.get("DOMAIN"));
-    let first = config.addresses().first().cloned().unwrap_or_default();
-    ui::step("Send FROM your custom address (optional, manual, ~5 min)");
-    print!(
-        "Only needed if you want to SEND from your custom address. Receiving already
+    Ok(SendAs(config))
+}
+
+impl SendAs {
+    pub fn guide(&self, ctx: &Context<'_>) -> Result<()> {
+        let config = &self.0;
+        if !term::stdin_is_tty() {
+            return usage("send-as requires terminal input; run it interactively to follow the manual guide");
+        }
+        let (dest, domain) = (config.get("DEST_EMAIL"), config.get("DOMAIN"));
+        let first = config.addresses().first().cloned().unwrap_or_default();
+        ctx.step("Send FROM your custom address (optional, manual, ~5 min)");
+        print!(
+            "Only needed if you want to SEND from your custom address. Receiving already
 works without it. This guide needs {dest} to be a Gmail/Google account
 that can use App Passwords.
 
@@ -848,14 +857,77 @@ Verify from a DIFFERENT mailbox (not {dest}):
   - Send from Gmail using the custom From address to that different mailbox;
     check delivery, the From address, Spam and replies back to your alias.
 "
-    );
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-    ui::open_url("https://myaccount.google.com/apppasswords");
-    ui::open_url("https://mail.google.com/mail/u/0/#settings/accounts");
-    if !ui::pause() {
-        return die("Gmail guide paused without input — finish the manual steps in Gmail settings, then run cmail send-as in an interactive terminal to resume; confirmation and mailbox tests are not automatically verified");
+        );
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        ctx.prompts.open_link("https://myaccount.google.com/apppasswords");
+        ctx.prompts.open_link("https://mail.google.com/mail/u/0/#settings/accounts");
+        if !ctx.prompts.pause() {
+            return die("Gmail guide paused without input — finish the manual steps in Gmail settings, then run cmail send-as in an interactive terminal to resume; confirmation and mailbox tests are not automatically verified");
+        }
+        ctx.note("manual Gmail setup is not automatically verified — complete confirmation and both mailbox tests above; re-open Gmail settings to resume if needed");
+        Ok(())
     }
-    ui::note("manual Gmail setup is not automatically verified — complete confirmation and both mailbox tests above; re-open Gmail settings to resume if needed");
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::Probe;
+    use crate::support::Fixture;
+
+    const CONFIG: &str = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\n";
+
+    /// A pending zone, and a destination nobody has verified yet.
+    fn pending() -> (Fixture, Config, Cf) {
+        let fixture = Fixture::new(CONFIG);
+        fixture.route("GET /zones/z", json!({"status": "pending", "account": {"id": "acc"}}));
+        fixture.route(
+            "GET /accounts/acc/email/routing/addresses?per_page=50&page=1",
+            json!([{"email": "owner@example.net", "verified": null}]),
+        );
+        let config = Config::load(fixture.config_path(), &Overrides::default()).unwrap();
+        let cf = Cf::new(&config).unwrap();
+        (fixture, config, cf)
+    }
+
+    #[test]
+    fn a_stopped_activation_wait_checks_nothing_more() {
+        let (fixture, _, cf) = pending();
+        let prompts = Probe::new([], 1, &|| ());
+        let ctx = Context::new(&prompts);
+        let result = wait_active(&ctx, &cf, "z", &[]);
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        // One check before each of the two waits, none after the second one was stopped.
+        assert_eq!(fixture.requests(), 2);
+        assert!(recovery(ctx.trail()).starts_with("\nSetup stopped at: Waiting for zone activation"));
+    }
+
+    #[test]
+    fn a_stopped_verification_wait_checks_nothing_more() {
+        let (fixture, config, cf) = pending();
+        let prompts = Probe::new([], 1, &|| ());
+        let result = destination_ensure(&Context::new(&prompts), &config, &cf, "z");
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        // The zone, the first look at the destination, and one recheck after the first wait.
+        assert_eq!(fixture.requests(), 3);
+        assert_eq!(fixture.writes(), []);
+    }
+
+    #[test]
+    fn recovery_describes_its_own_run() {
+        let prompts = Probe::new([], 0, &|| ());
+        let (manual, godaddy) = (Context::new(&prompts), Context::new(&prompts));
+        manual.step_silently("Registrar nameservers: example.com");
+        manual.reached_nameservers(Nameservers::Manual);
+        godaddy.step_silently("GoDaddy: point example.org nameservers at Cloudflare");
+        godaddy.reached_nameservers(Nameservers::Update);
+        // Read on another thread, as an interrupt does.
+        let read = |trail: Arc<Trail>| std::thread::spawn(move || recovery(&trail)).join().unwrap();
+        let (manual, godaddy) = (read(Arc::clone(manual.trail())), read(Arc::clone(godaddy.trail())));
+        assert!(manual.contains("stopped at: Registrar nameservers: example.com\n"), "{manual}");
+        assert!(manual.contains("cmail never changes nameservers in manual registrar mode"), "{manual}");
+        assert!(godaddy.contains("stopped at: GoDaddy: point example.org"), "{godaddy}");
+        assert!(godaddy.contains("delegation may already have changed"), "{godaddy}");
+    }
 }

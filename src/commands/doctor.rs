@@ -2,13 +2,15 @@
 
 use crate::cloudflare::Cf;
 use crate::config::{Config, Overrides};
+use crate::context::Context;
 use crate::error::{Error, Result};
+use crate::find_in_path;
 use crate::godaddy;
-use crate::output::{check, print_checks, Check};
-use crate::{find_in_path, ui};
+use crate::output::{check, Check};
+use crate::ui::Ui;
 use std::path::PathBuf;
 
-pub fn doctor(path: PathBuf, offline: bool) -> Result<()> {
+pub fn doctor(ctx: &Context<'_>, ui: &Ui, path: PathBuf, offline: bool) -> Result<()> {
     let mut checks: Vec<Check> = Vec::new();
     let mut invalid = false;
     let mut failed = false;
@@ -28,14 +30,14 @@ pub fn doctor(path: PathBuf, offline: bool) -> Result<()> {
                         config = Some(loaded);
                     }
                     Err(error) => {
-                        report(&error);
+                        report(ui, &error);
                         checks.push(check("config", "fail", "configuration incomplete", "Run cmail config check."));
                         invalid = true;
                     }
                 }
             }
             Err(error) => {
-                report(&error);
+                report(ui, &error);
                 checks.push(check("config", "fail", "configuration incomplete", "Run cmail config check."));
                 invalid = true;
             }
@@ -58,7 +60,7 @@ pub fn doctor(path: PathBuf, offline: bool) -> Result<()> {
         checks.push(check("registrar", "pass", "manual registrar mode; gddy not required", ""));
     }
     if let (false, false, false, Some(config)) = (offline, invalid, failed, &config) {
-        if Cf::new(config)?.token_valid() {
+        if Cf::new(config)?.token_valid(ctx) {
             checks.push(check("cloudflare", "pass", "Cloudflare token active", ""));
         } else {
             checks.push(check(
@@ -77,7 +79,7 @@ pub fn doctor(path: PathBuf, offline: bool) -> Result<()> {
                     "GoDaddy PAT present; provider access not verified",
                     "Use setup --dry-run to check domain access.",
                 ));
-            } else if godaddy::auth_available(config) {
+            } else if godaddy::auth_available(ctx, config) {
                 checks.push(check("godaddy", "pass", "GoDaddy authentication available", ""));
             } else {
                 checks.push(check(
@@ -90,7 +92,7 @@ pub fn doctor(path: PathBuf, offline: bool) -> Result<()> {
             }
         }
     }
-    print_checks("doctor", "cmail doctor", &checks);
+    ui.print_checks("doctor", "cmail doctor", &checks);
     if invalid {
         Err(Error::Exit(3))
     } else if failed {
@@ -100,8 +102,8 @@ pub fn doctor(path: PathBuf, offline: bool) -> Result<()> {
     }
 }
 
-fn report(error: &Error) {
+fn report(ui: &Ui, error: &Error) {
     if let Error::Config(message) = error {
-        ui::print_config_error(message);
+        ui.print_config_error(message);
     }
 }

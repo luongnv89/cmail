@@ -1,0 +1,133 @@
+//! What one run of a command carries: who to tell, how long to wait, and how far it got.
+//!
+//! Every run gets its own [`Context`], so one process can run several at once. State that belongs
+//! to a run lives here or in the program's [`Prompts`], never in a `static`.
+
+use crate::error::{Error, Result};
+use crate::prompt::{Progress, Prompts, Wait, Waited};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+/// Numbered steps of `cmail setup`.
+pub const SETUP_STEPS: usize = 9;
+
+pub struct Context<'a> {
+    pub prompts: &'a dyn Prompts,
+    /// How long one request to a provider may take, in seconds.
+    pub timeout: u32,
+    /// How long one wait for something outside cmail may take in all, in seconds.
+    pub wait_timeout: u64,
+    trail: Arc<Trail>,
+}
+
+/// How far a run has come with the nameservers of its domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nameservers {
+    /// No nameserver step yet.
+    NotReached,
+    /// The GoDaddy update was reached, so they may have changed.
+    Update,
+    /// The user changes them at the registrar; cmail never does.
+    Manual,
+}
+
+/// How far a run got, for recovery guidance. It is shared, so that another thread can read it
+/// when the run is interrupted.
+pub struct Trail {
+    started: Instant,
+    reached: Mutex<(String, Nameservers)>,
+}
+
+impl Trail {
+    fn reached(&self) -> MutexGuard<'_, (String, Nameservers)> {
+        self.reached.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The step the run is at, or `startup`.
+    pub fn step(&self) -> String {
+        match self.reached().0.as_str() {
+            "" => "startup".into(),
+            step => step.to_string(),
+        }
+    }
+
+    pub fn nameservers(&self) -> Nameservers {
+        self.reached().1
+    }
+
+    pub fn elapsed_seconds(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+}
+
+impl<'a> Context<'a> {
+    /// A run that starts now, with the default time limits.
+    pub fn new(prompts: &'a dyn Prompts) -> Context<'a> {
+        let reached = Mutex::new((String::new(), Nameservers::NotReached));
+        let trail = Arc::new(Trail { started: Instant::now(), reached });
+        Context { prompts, timeout: 30, wait_timeout: 1200, trail }
+    }
+
+    pub fn trail(&self) -> &Arc<Trail> {
+        &self.trail
+    }
+
+    /// Start a named step; recovery guidance reports the step a run stopped at.
+    pub fn step(&self, title: &str) {
+        self.step_silently(title);
+        self.prompts.progress(Progress::Step { title, place: None });
+    }
+
+    /// Start step `n` of `total`. Recovery still reports the title.
+    pub fn step_of(&self, n: usize, total: usize, title: &str) {
+        self.step_silently(title);
+        self.prompts.progress(Progress::Step { title, place: Some((n, total)) });
+    }
+
+    /// Record the step for recovery guidance without announcing it.
+    pub fn step_silently(&self, title: &str) {
+        self.trail.reached().0 = title.to_string();
+    }
+
+    pub fn reached_nameservers(&self, nameservers: Nameservers) {
+        self.trail.reached().1 = nameservers;
+    }
+
+    pub fn info(&self, message: &str) {
+        self.prompts.progress(Progress::Info(message));
+    }
+
+    pub fn done(&self, message: &str) {
+        self.prompts.progress(Progress::Done(message));
+    }
+
+    pub fn note(&self, message: &str) {
+        self.prompts.progress(Progress::Note(message));
+    }
+
+    pub fn waiting(&self, message: &str) {
+        self.prompts.progress(Progress::Waiting(message));
+    }
+
+    pub fn warn(&self, message: &str) {
+        self.prompts.progress(Progress::Warn(message));
+    }
+
+    pub fn text(&self, text: &str) {
+        self.prompts.progress(Progress::Text(text));
+    }
+
+    pub fn result(&self, text: &str) {
+        self.prompts.progress(Progress::Result(text));
+    }
+
+    /// Wait `seconds` of a wait that began at `started` and may take `wait_timeout` in all.
+    /// When the user stops it the run ends here with [`Error::Cancelled`]: pass the error on, so
+    /// that nothing more is checked or changed.
+    pub fn wait(&self, label: &str, started: Instant, status: &str, seconds: u64) -> Result<()> {
+        match self.prompts.wait(&Wait { label, status, started, limit: self.wait_timeout, seconds }) {
+            Waited::Elapsed => Ok(()),
+            Waited::Cancelled => Err(Error::Cancelled(format!("stopped waiting for {label}"))),
+        }
+    }
+}
