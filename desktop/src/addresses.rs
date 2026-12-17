@@ -242,7 +242,7 @@ pub fn screen(
 
 /// Make `change` as `cmail forward` makes it, then load the addresses again. An error
 /// when nothing was changed, or when the user must act first.
-fn run(ctx: &Context<'_>, path: PathBuf, change: Change) -> Result<Result<Listing>> {
+pub(crate) fn run(ctx: &Context<'_>, path: PathBuf, change: Change) -> Result<Result<Listing>> {
     let Change { address, action } = change;
     let request = Request { address: address.clone(), domain: None, action: action.clone(), cmail: program(&path) };
     let forward = Forward::load(path.clone(), request)?;

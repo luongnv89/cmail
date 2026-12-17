@@ -12,6 +12,8 @@ mod domains;
 mod health;
 mod inboxes;
 mod list;
+#[cfg(test)]
+mod parity;
 mod runner;
 mod settings;
 mod startup;
