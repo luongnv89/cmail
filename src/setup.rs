@@ -524,6 +524,8 @@ fn remaining(deadline: Instant) -> u64 {
 }
 
 /// Step 6: check the zone until Cloudflare activates it, for up to `wait_timeout`.
+/// Public only for the unit tests in src/commands/setup.rs; programs call [`Setup::run_in`].
+#[doc(hidden)]
 pub fn wait_active(ctx: &Context<'_>, cf: &Cf, zone_id: &str, nameservers: &[String]) -> Result<()> {
     ctx.step_of(6, SETUP_STEPS, "Waiting for zone activation (nameserver propagation)");
     let limit = ctx.wait_timeout;
@@ -583,6 +585,8 @@ fn email_enable(ctx: &Context<'_>, cf: &Cf, zone_id: &str) -> Result<()> {
 }
 
 /// Step 8: register the destination if needed and wait for the user to click Cloudflare's link.
+/// Public only for the unit tests in src/commands/setup.rs; programs call [`Setup::run_in`].
+#[doc(hidden)]
 pub fn destination_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str) -> Result<()> {
     let dest = config.get("DEST_EMAIL");
     let domain = config.get("DOMAIN");
