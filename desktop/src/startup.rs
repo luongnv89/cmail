@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 /// Runs `run`, which calls `started` once the window is up. A panic before that,
 /// such as winit's when libxkbcommon-x11 is missing, comes back as an error with no
-/// panic output. A panic after it is a bug: it prints and unwinds as usual.
+/// panic output. A panic after it, or on another thread, is a bug: it prints as usual.
 pub fn catch_startup<T>(run: impl FnOnce(&dyn Fn()) -> T) -> Result<T, String> {
     let started = Arc::new(AtomicBool::new(false));
     let previous = Arc::new(panic::take_hook());
-    let (up, report) = (started.clone(), previous.clone());
+    let (up, report, caller) = (started.clone(), previous.clone(), std::thread::current().id());
     panic::set_hook(Box::new(move |info| {
-        if up.load(Ordering::SeqCst) {
+        if up.load(Ordering::SeqCst) || std::thread::current().id() != caller {
             report(info);
         }
     }));
