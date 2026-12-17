@@ -57,16 +57,24 @@ fn chosen_path(cli: Option<&str>) -> Option<String> {
 /// `--config` > `CMAIL_CONFIG` > `ENV_FILE` > `${XDG_CONFIG_HOME:-~/.config}/cmail/.env`.
 /// Relative paths resolve against the working directory. Empty values count as unset.
 pub fn resolve_path(cli: Option<&str>) -> PathBuf {
-    let path = match chosen_path(cli) {
-        Some(path) => PathBuf::from(path),
-        None => {
-            let base = nonempty_env("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| PathBuf::from(nonempty_env("HOME").unwrap_or_else(|| "/".into())).join(".config"));
-            base.join("cmail").join(".env")
-        }
-    };
+    chosen_path(cli).map_or_else(default_path, |path| absolute(PathBuf::from(path)))
+}
+
+/// The file used when the user chooses none: `${XDG_CONFIG_HOME:-~/.config}/cmail/.env`.
+pub fn default_path() -> PathBuf {
+    let base = nonempty_env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(nonempty_env("HOME").unwrap_or_else(|| "/".into())).join(".config"));
+    absolute(base.join("cmail").join(".env"))
+}
+
+/// The environment variable that chooses a file instead of the default one, if any.
+pub fn chosen_by() -> Option<&'static str> {
+    ["CMAIL_CONFIG", "ENV_FILE"].into_iter().find(|name| nonempty_env(name).is_some())
+}
+
+fn absolute(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
     } else {
@@ -94,8 +102,12 @@ pub fn domain_path(default: &Path, domain: &str) -> Option<PathBuf> {
 /// cmail uses without a domain, and existing setups have only that.
 fn own_file(default: &Path, domain: &str) -> Option<PathBuf> {
     let own = domain_path(default, domain).filter(|path| exists_or_link(path))?;
-    let is_default = read_file(default).is_ok_and(|saved| value_of(&saved, "DOMAIN").eq_ignore_ascii_case(domain));
-    (!is_default).then_some(own)
+    (!saved_for(default, domain)).then_some(own)
+}
+
+/// Whether the file at `path` is readable and has this `DOMAIN`.
+pub fn saved_for(path: &Path, domain: &str) -> bool {
+    read_file(path).is_ok_and(|saved| value_of(&saved, "DOMAIN").eq_ignore_ascii_case(domain))
 }
 
 /// The value of `key` among a file's assignments; empty when it has none.
@@ -118,7 +130,8 @@ pub struct Config {
     values: HashMap<&'static str, Option<String>>,
 }
 
-fn exists_or_link(path: &Path) -> bool {
+/// Whether anything has this name, a broken symlink included.
+pub fn exists_or_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
@@ -202,16 +215,26 @@ pub fn literal(raw: &[u8], number: usize) -> Result<String> {
 
 /// Check the file is private, then parse every assignment (no evaluation).
 pub fn read_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let (bytes, mode) = read_owned(path)?;
+    if mode != 0o600 {
+        return config_error("selected config must have mode 600 (chmod 600 on the selected file)");
+    }
+    parse(&bytes)
+}
+
+/// The content and the mode of a regular file the user owns, whatever its mode is.
+pub fn read_owned(path: &Path) -> Result<(Vec<u8>, u32)> {
     let meta = fs::symlink_metadata(path);
     let owned = meta.as_ref().is_ok_and(|m| m.file_type().is_file() && m.uid() == unsafe { libc::geteuid() });
     let bytes = if owned { fs::read(path).ok() } else { None };
     let Some(bytes) = bytes else {
         return config_error("selected config must be a readable user-owned regular file, not a symlink");
     };
-    let mode = meta.map(|m| m.mode() & 0o7777).unwrap_or(0);
-    if mode != 0o600 {
-        return config_error("selected config must have mode 600 (chmod 600 on the selected file)");
-    }
+    Ok((bytes, meta.map(|m| m.mode() & 0o7777).unwrap_or(0)))
+}
+
+/// Every assignment in the content of a configuration file.
+pub fn parse(bytes: &[u8]) -> Result<Vec<(String, String)>> {
     if bytes.len() > 65536 {
         return config_error("selected config exceeds 64 KiB");
     }
@@ -220,7 +243,7 @@ pub fn read_file(path: &Path) -> Result<Vec<(String, String)>> {
     }
     let mut seen = Vec::new();
     let mut assignments = Vec::new();
-    let text = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let text = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     if bytes.is_empty() {
         return Ok(assignments);
     }
@@ -378,10 +401,20 @@ impl Config {
     /// Merge environment > file > defaults, then apply CLI overrides. Only file
     /// problems fail here; field checks are in [`Config::validate`].
     pub fn read(path: PathBuf, overrides: &Overrides) -> Result<Config> {
-        let mut values: HashMap<&'static str, Option<String>> = HashMap::new();
-        for key in KEYS {
-            values.insert(key, std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()));
-        }
+        let exported = |key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned());
+        Config::merge(path, KEYS.into_iter().map(|key| (key, exported(key))).collect(), overrides)
+    }
+
+    /// What the file itself says, with defaults but without the environment.
+    pub fn saved(path: PathBuf) -> Result<Config> {
+        Config::merge(path, KEYS.into_iter().map(|key| (key, None)).collect(), &Overrides::default())
+    }
+
+    fn merge(
+        path: PathBuf,
+        mut values: HashMap<&'static str, Option<String>>,
+        overrides: &Overrides,
+    ) -> Result<Config> {
         let mut file_domain = String::new();
         if exists_or_link(&path) {
             for (key, value) in read_file(&path)? {
@@ -553,11 +586,7 @@ pub struct Locked {
 
 impl Locked {
     pub fn open(path: &Path) -> Result<Locked> {
-        let Ok(lock) = lock_directory(path, LOCK_WAIT) else {
-            return die(Problem::new(format!("another program keeps {} locked", path.display()))
-                .next(" — ", "close it or try again later")
-                .then("; nothing was saved"));
-        };
+        let lock = lock_file(path, "nothing was saved")?;
         Ok(Locked { path: path.to_path_buf(), saved: read_file(path)?, _lock: lock })
     }
 
@@ -573,6 +602,15 @@ impl Locked {
 
 /// How long to wait for another program's write, which takes milliseconds.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// [`lock_directory`], or an error that says what was left as it was.
+fn lock_file(path: &Path, unchanged: &str) -> Result<Option<fs::File>> {
+    lock_directory(path, LOCK_WAIT).or_else(|_| {
+        die(Problem::new(format!("another program keeps {} locked", path.display()))
+            .next(" — ", "close it or try again later")
+            .then(format!("; {unchanged}")))
+    })
+}
 
 /// Lock the files in the directory of `path` against other cmail programs and threads until the result
 /// is dropped. The lock is on the directory, because every write replaces the file itself.
@@ -607,27 +645,34 @@ fn temp_path(dir: &Path) -> PathBuf {
     ))
 }
 
+/// The content of a file after these changes: its other lines, then each changed setting.
+pub fn with_settings(current: &[u8], changes: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let body = current.strip_suffix(b"\n").unwrap_or(current);
+    if !current.is_empty() {
+        for line in body.split(|&b| b == b'\n') {
+            let trimmed = line.iter().position(|&b| b != b' ' && b != b'\t').map_or(&line[..0], |p| &line[p..]);
+            let assigns = |key: &str| trimmed.starts_with(key.as_bytes()) && trimmed.get(key.len()) == Some(&b'=');
+            if !changes.iter().any(|(key, _)| assigns(key)) {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+        }
+    }
+    for (key, value) in changes {
+        out.extend_from_slice(format!("{key}='{}'\n", value.replace('\'', "'\\''")).as_bytes());
+    }
+    out
+}
+
 /// Atomically replace settings, for the holder of the lock: the other lines are copied.
 fn write_settings(path: &Path, changes: &[(&str, &str)]) -> std::io::Result<()> {
-    let current = fs::read(path)?;
+    let body = with_settings(&fs::read(path)?, changes);
     let dir = path.parent().unwrap_or(Path::new("/"));
     let tmp = temp_path(dir);
     let result = (|| {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        let body = current.strip_suffix(b"\n").unwrap_or(&current);
-        if !current.is_empty() {
-            for line in body.split(|&b| b == b'\n') {
-                let trimmed = line.iter().position(|&b| b != b' ' && b != b'\t').map_or(&line[..0], |p| &line[p..]);
-                let assigns = |key: &str| trimmed.starts_with(key.as_bytes()) && trimmed.get(key.len()) == Some(&b'=');
-                if !changes.iter().any(|(key, _)| assigns(key)) {
-                    file.write_all(line)?;
-                    file.write_all(b"\n")?;
-                }
-            }
-        }
-        for (key, value) in changes {
-            writeln!(file, "{key}='{}'", value.replace('\'', "'\\''"))?;
-        }
+        file.write_all(&body)?;
         file.sync_all()?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         fs::rename(&tmp, path)
@@ -644,8 +689,52 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 fn create_from_template(path: &Path) -> std::io::Result<()> {
     let _lock = lock_directory(path, LOCK_WAIT)?; // no program may change it before it is complete
+    write_new(path, TEMPLATE.as_bytes())
+}
+
+/// A new private file, for the holder of the lock. It never replaces one, and leaves none if it fails.
+fn write_new(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    file.write_all(TEMPLATE.as_bytes())
+    file.write_all(body).inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
+}
+
+/// Create private files that are all in the directory of the first, or none of them. No file is replaced.
+pub fn create_files(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    let Some((first, _)) = files.first() else { return Ok(()) };
+    let parent = first.parent().unwrap_or(Path::new("/"));
+    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        return config_error("configuration parent must not be a symlink");
+    }
+    if create_private_dir(parent).is_err() {
+        return die(Problem::new("could not create configuration directory").next("; ", "check permissions"));
+    }
+    let created = lock_directory(first, LOCK_WAIT).and_then(|_lock| {
+        for (done, (path, body)) in files.iter().enumerate() {
+            write_new(path, body).inspect_err(|_| {
+                for (path, _) in &files[..done] {
+                    let _ = fs::remove_file(path);
+                }
+            })?;
+        }
+        Ok(())
+    });
+    if created.is_err() {
+        return die(Problem::new("could not create configuration")
+            .next("; ", "check the selected path and directory permissions"));
+    }
+    Ok(())
+}
+
+/// Delete a configuration file whatever it contains; a symlink goes, not what it points to.
+pub fn delete_file(path: &Path) -> Result<()> {
+    let _lock = lock_file(path, "nothing was deleted")?;
+    if fs::remove_file(path).is_err() {
+        return die(Problem::new(format!("could not delete {}", path.display()))
+            .next(" — ", "check that it still exists and the directory permissions"));
+    }
+    Ok(())
 }
 
 /// `cmail config init`: create a private template; keep an existing file.
@@ -654,17 +743,7 @@ pub fn init(path: &Path) -> Result<String> {
         read_file(path)?;
         return Ok(format!("Configuration already exists: {}", path.display()));
     }
-    let parent = path.parent().unwrap_or(Path::new("/"));
-    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
-        return config_error("configuration parent must not be a symlink");
-    }
-    if create_private_dir(parent).is_err() {
-        return die(Problem::new("could not create configuration directory").next("; ", "check permissions"));
-    }
-    if create_from_template(path).is_err() {
-        return die(Problem::new("could not create configuration")
-            .next("; ", "check the selected path and directory permissions"));
-    }
+    create_files(&[(path.to_path_buf(), TEMPLATE.into())])?;
     Ok(format!("Created private configuration: {}\nNext: cmail setup", path.display()))
 }
 

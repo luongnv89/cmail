@@ -270,6 +270,193 @@ class Domains(unittest.TestCase):
                 self.assertIn(f'error: could not save {named}{advice}', err)
         self.assertEqual(self.default.read_bytes(), before)
 
+    def domains(self, *args, code=0, **options):
+        out, err = self.cmail('domains', *args, '--format', 'json', code=code, **options)
+        if code:
+            self.assertEqual(out, '')
+            return err
+        result = json.loads(out)
+        self.assertEqual((result['schema_version'], result['command']), (1, 'domains ' + args[0]))
+        return result['data']
+
+    def files(self):
+        return {str(p.relative_to(self.home)): p.read_bytes() for p in self.home.rglob('*env*') if p.is_file()}
+
+    def test_domains_list_shows_every_file_and_its_state(self):
+        directory = self.own.parent
+        self.private(self.own, config('example.org', 'token-org'))
+        self.private(directory / 'empty.example.env', config('empty.example', ''))
+        self.private(directory / 'example.com.env', config('example.com', 'token-unused'))
+        self.private(directory / 'moved.example.env', config('other.example', 'token-x'))
+        self.private(directory / 'open.example.env', config('open.example', 'token-x'))
+        (directory / 'open.example.env').chmod(0o644)
+        (directory / 'link.example.env').symlink_to(self.own)
+        for name in ('.cmail-config.1a', 'notes.txt', 'not a domain.env', '.env'):
+            self.private(directory / name, 'leftover')
+        # Exported settings are not what the files say.
+        rows = self.domains('list', env={'CLOUDFLARE_API_TOKEN': 'token-env', 'DOMAIN': 'env.example'})['domains']
+        self.assertEqual([(row['domain'], row['state'], row['default']) for row in rows], [
+            ('example.com', 'ready', True), ('empty.example', 'incomplete', False), ('example.com', 'unused', False),
+            ('example.org', 'ready', False), ('link.example', 'invalid', False), ('moved.example', 'invalid', False),
+            ('open.example', 'invalid', False)])
+        self.assertEqual([row['path'] for row in rows[:2]], [str(self.default), str(directory / 'empty.example.env')])
+        messages = {Path(row['path']).name: row['message'] for row in rows}
+        self.assertEqual((messages['.env'], messages['empty.example.env']), ('', 'CLOUDFLARE_API_TOKEN is required'))
+        self.assertIn('other.example', messages['moved.example.env'])
+        self.assertIn('mode 600', messages['open.example.env'])
+        self.assertIn('not a symlink', messages['link.example.env'])
+        out, _ = self.cmail('domains', 'list')
+        self.assertEqual(out.splitlines()[0], f'example.com\tready\tdefault\t{self.default}\t')
+        self.assertEqual(len(out.splitlines()), 7)
+        self.assertNotIn('token-', out + json.dumps(rows))
+        self.assertFalse(self.calls.exists())
+
+    def test_domains_list_without_any_file(self):
+        self.default.unlink()
+        self.assertEqual(self.domains('list'), {'domains': []})
+        self.assertEqual(self.cmail('domains', 'list'), ('', ''))
+        self.private(self.default, '')
+        self.assertEqual(self.domains('list')['domains'][0]['domain'], None)
+
+    def test_domains_add_creates_a_file_the_other_commands_use(self):
+        before = self.default.read_bytes()
+        data = self.domains('add', 'Example.ORG')
+        self.assertEqual(data, {'domain': 'example.org', 'path': str(self.own), 'created': True})
+        self.assertMode(self.own, 0o600)
+        self.assertMode(self.own.parent, 0o700)
+        text = self.own.read_text()
+        self.assertIn("DOMAIN='example.org'\n", text)
+        self.assertIn('# Cloudflare API token.', text)
+        self.assertEqual(self.domains('list')['domains'][1]['state'], 'incomplete')
+        # Adding it again keeps what was saved in the meantime.
+        self.private(self.own, config('example.org', 'token-org'))
+        self.assertFalse(self.domains('add', 'example.org')['created'])
+        self.assertEqual(self.own.read_text(), config('example.org', 'token-org'))
+        self.cmail('list', '--domain', 'example.org')
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-org')})
+        # The default file already serves its domain, so a second file would never be used.
+        self.assertEqual(self.domains('add', 'example.com'), {'domain': 'example.com', 'path': str(self.default), 'created': False})
+        self.assertEqual([p.name for p in self.own.parent.iterdir()], [self.own.name])
+        self.assertEqual(self.default.read_bytes(), before)
+        out, _ = self.cmail('domains', 'add', 'example.net')
+        self.assertTrue(out.endswith('/domains/example.net.env\nNext: cmail setup --domain example.net\n'), out)
+        for bad in ('../evil.com', 'example', 'a/b.com', '.env'):
+            self.assertIn('DOMAIN must be a domain name', self.domains('add', bad, code=2))
+
+    def test_domains_import_copies_a_file_that_is_not_private(self):
+        source = self.home / '.env-example.org'
+        text = '# my notes\n' + config('Example.org', 'token-org')
+        for mode in (0o644, 0o400, 0o600):
+            with self.subTest(mode=oct(mode)):
+                source.unlink(missing_ok=True)
+                self.own.unlink(missing_ok=True)
+                self.private(source, text)
+                source.chmod(mode)
+                out, err = self.cmail('domains', 'import', '.env-example.org', '--format', 'json')
+                self.assertEqual(json.loads(out)['data'], {'imported': [
+                    {'domain': 'example.org', 'path': str(self.own), 'source': '.env-example.org'}]})
+                self.assertEqual('other users may be able to read' in err, mode == 0o644, err)
+                self.assertNotIn('token-org', out + err)
+                self.assertEqual(self.own.read_text(), text)
+                self.assertMode(self.own, 0o600)
+                self.assertEqual(source.read_text(), text)
+                self.assertMode(source, mode)
+        self.assertFalse(self.calls.exists())
+        self.cmail('list', '--domain', 'example.org')
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-org')})
+
+    def test_domains_import_takes_all_files_or_none(self):
+        good, other = self.home / '.env-example.org', self.home / '.env-example.net'
+        self.private(good, config('example.org', 'token-org'))
+        self.private(other, config('example.net', 'token-net'))
+        (self.home / 'link').symlink_to(other)
+        bad = {'no-domain': ('DEST_EMAIL=a@example.net\n', 3, 'DOMAIN is required'),
+               'syntax': ('DOMAIN=$(id)\n', 3, 'expansions/commands are not allowed'),
+               'value': ('DOMAIN=example.net\nDEST_EMAIL=secret-value\n', 3, 'DEST_EMAIL has an invalid value'),
+               'default': (config('example.com', 'token-x'), 1, f'example.com is already configured in {self.default}'),
+               'twice': (config('EXAMPLE.org', 'token-x'), 1, '.env-example.org is for example.org too'),
+               'link': (None, 3, 'not a symlink'), 'missing': (None, 3, 'must be a readable')}
+        for name, (text, code, message) in bad.items():
+            with self.subTest(name=name):
+                if text is not None:
+                    self.private(self.home / name, text)
+                err = self.domains('import', '.env-example.org', name, code=code)
+                self.assertIn(f'nothing was imported — {name}: ', err)
+                self.assertIn(message, err)
+                self.assertNotIn('secret-value', err)
+                self.assertFalse(self.own.parent.exists())
+        self.assertEqual([row['domain'] for row in self.domains('import', good, other)['imported']], ['example.org', 'example.net'])
+        # An existing file is never replaced.
+        self.private(self.own, config('example.org', 'token-new'))
+        before = self.files()
+        self.assertIn(f'already configured in {self.own}', self.domains('import', good, code=1))
+        self.assertEqual(self.files(), before)
+
+    def test_domains_remove_deletes_only_the_local_file(self):
+        self.private(self.own, config('example.org', 'token-org'))
+        self.private(self.own.with_name('example.net.env'), config('example.net', 'token-net'))
+        before = self.files()
+        # Without a terminal nothing can be asked, so nothing is deleted.
+        self.assertIn('add --yes', self.domains('remove', 'example.org', code=2))
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.domains('remove', 'Example.org', '--yes'),
+                         {'domain': 'example.org', 'path': str(self.own), 'removed': True})
+        del before[str(self.own.relative_to(self.home))]
+        self.assertEqual(self.files(), before)
+        self.assertIn('example.org has no configuration file', self.domains('remove', 'example.org', '--yes', code=2))
+        self.assertIn('default file, which was not deleted', self.domains('remove', 'example.com', '--yes', code=1))
+        self.assertIn('DOMAIN must be a domain name', self.domains('remove', '../.env', '--yes', code=2))
+        self.assertEqual(self.files(), before)
+        # A file cmail refuses to read can still be removed; a symlink goes, not its target.
+        target = self.home / 'target.env'
+        self.private(target, 'x')
+        self.own.symlink_to(target)
+        self.cmail('domains', 'remove', 'example.org', '--yes')
+        self.assertFalse(self.own.is_symlink())
+        self.assertEqual(target.read_text(), 'x')
+        self.assertFalse(self.calls.exists())
+
+    def test_domains_remove_asks_at_a_terminal(self):
+        for answer, code in (('n', 1), ('', 1), ('y', 0)):
+            with self.subTest(answer=answer):
+                self.private(self.own, config('example.org', 'token-org'))
+                master, slave = pty.openpty()
+                self.addCleanup(os.close, master)
+                os.write(master, (answer + '\n').encode())
+                result = subprocess.run([str(BIN), 'domains', 'remove', 'example.org'], stdin=slave, capture_output=True,
+                                        text=True, env=self.env, cwd=self.home, timeout=20)
+                os.close(slave)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(f'Delete {self.own} with its settings and tokens?', result.stderr)
+                self.assertEqual(self.own.exists(), code != 0)
+        self.assertFalse(self.calls.exists())
+
+    def test_domains_remove_waits_for_another_program(self):
+        self.private(self.own, config('example.org', 'token-org'))
+        with self.lock(self.own):
+            process = self.start('domains', 'remove', 'example.org', '--yes')
+            time.sleep(0.3)
+            self.assertIsNone(process.poll())
+            self.assertTrue(self.own.exists())
+        self.finish(process)
+        self.assertFalse(self.own.exists())
+
+    def test_domains_and_a_chosen_file(self):
+        chosen = self.home / 'chosen.env'
+        self.private(chosen, config('example.net', 'token-chosen'))
+        self.assertIn('not on --config', self.domains('list', '--config', chosen, code=2))
+        out, err = self.cmail('domains', 'add', 'example.org', env={'CMAIL_CONFIG': str(chosen)})
+        self.assertIn('CMAIL_CONFIG is set', err)
+        self.assertIn(f"Next: cmail --config '{self.own}' setup\n", out)
+        self.assertEqual(chosen.read_text(), config('example.net', 'token-chosen'))
+
+    def test_domains_help(self):
+        out, _ = self.cmail('domains')
+        self.assertEqual(out, self.cmail('domains', '-h')[0])
+        for name in ('list', 'add', 'import', 'remove'):
+            self.assertIn('\n  ' + name, out)
+            self.assertIn('Usage: cmail domains ' + name, self.cmail('domains', name, '--help')[0])
+
 
 if __name__ == '__main__':
     unittest.main()

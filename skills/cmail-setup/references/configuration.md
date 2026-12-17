@@ -23,6 +23,12 @@ agent-shell observation; use it only when the user confirms it. If the user says
 their own terminal invocation uses another file, ask which file their invocation
 actually uses. Do not edit a retained runtime's `.env`.
 
+When `cmail domains --help` works, `cmail domains list` shows the default file and
+each domain's own file with its state, without values or provider calls. Run
+`cmail domains import <file>` only for a file the user named: it copies it, at mode
+600, to the file for its DOMAIN. Never run `cmail domains remove` unless the user
+asked to delete that local file; it also deletes the tokens saved there.
+
 If the file is absent, create it with the trusted binary:
 `cmail config init --config <file>` writes the built-in template at mode 600 in a
 mode-700 parent and never overwrites an existing file. On a legacy runtime, copy

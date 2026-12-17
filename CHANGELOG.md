@@ -12,6 +12,11 @@
   `~/.config/cmail/domains/<domain>.env`, in the same format as the default one
   (#82). `setup`, `list` and `forward` use it when you pass `--domain`; other
   commands need `--config`. An existing `.env` stays the default and needs no change.
+- Added `cmail domains list|add|import|remove` to manage these files, each with
+  `--format json` (#83). `import` copies existing files such as
+  `.env-example.org`, also when their mode is not 600; the copy is private and
+  the original is unchanged. `remove` deletes only the local file, after asking
+  (or with `--yes`), and changes nothing at Cloudflare.
 - Programs that change the same configuration file at the same time no longer
   lose each other's changes (#82). For example, two `cmail forward --save` runs
   could lose an inbox. The cmail-setup skill's `set_config.py` waits in the same

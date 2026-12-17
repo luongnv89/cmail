@@ -166,6 +166,14 @@ impl Problem {
         self
     }
 
+    /// Say first what this is about, such as one of several files.
+    pub fn about(mut self, what: impl fmt::Display) -> Problem {
+        let what = format!("{what}: ");
+        self.place += what.len();
+        self.message.insert_str(0, &what);
+        self
+    }
+
     /// The message, for a program that shows the next step apart from it.
     pub fn message_in(&self, words: &dyn Words) -> String {
         format!("{}{}", self.name_in(words), self.message)
