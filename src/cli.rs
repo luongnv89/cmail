@@ -64,6 +64,12 @@ that file is deleted: nothing changes at Cloudflare, so the domain keeps
 forwarding mail. The default configuration file is never deleted. Asks first;
 without a terminal, add --yes.";
 
+const APP_ABOUT: &str = "\
+Open the desktop app, cmail-app, installed next to cmail or on PATH. It needs a
+graphical session; the other commands work without one. The app reads only its
+configuration file (--config, else the default file), never exported settings
+such as DOMAIN or CLOUDFLARE_API_TOKEN, and asks before every change.";
+
 const NOTIFY_ABOUT: &str = "\
 Send a plain-text message through Cloudflare Email Sending to your own verified
 destination inbox (default: DEST_EMAIL) from LOCAL@DOMAIN, using CF_SENDING_TOKEN.
@@ -206,6 +212,9 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<DomainsCommand>,
     },
+    /// Open the desktop app
+    #[command(long_about = APP_ABOUT)]
+    App,
     /// Print bash, zsh, or fish completions
     #[command(
         long_about = "Print a completion script.\n  bash: cmail completion bash > ~/.local/share/bash-completion/completions/cmail\n  zsh:  cmail completion zsh > \"${fpath[1]}/_cmail\"\n  fish: cmail completion fish > ~/.config/fish/completions/cmail.fish"
@@ -511,7 +520,9 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
     if cli.global.config.is_some() && matches!(command, Some(Command::Domains { .. })) {
         return fail("domains works on the default configuration and the files in domains/ beside it, not on --config");
     }
-    if cli.global.domain.is_some() && matches!(command, Some(Command::Domains { .. } | Command::Completion { .. })) {
+    if cli.global.domain.is_some()
+        && matches!(command, Some(Command::Domains { .. } | Command::Completion { .. } | Command::App))
+    {
         return fail(&format!("{command_path} does not accept --domain"));
     }
     if let Some(Command::Config { command: Some(ConfigCommand::Set { value, stdin, .. }) }) = command {
