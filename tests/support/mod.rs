@@ -108,6 +108,9 @@ fn typed(answer: Option<Answer>) -> Option<String> {
     }
 }
 
+/// What each request is answered with, in order; the last answer repeats.
+type Routes = HashMap<String, VecDeque<Value>>;
+
 /// The environment is process-wide and tests run in threads, so one fixture exists at a time.
 static ENVIRONMENT: Mutex<()> = Mutex::new(());
 
@@ -115,7 +118,7 @@ static ENVIRONMENT: Mutex<()> = Mutex::new(());
 /// the developer's environment and no request can leave this machine.
 pub struct Fixture {
     directory: tempfile::TempDir,
-    routes: Arc<Mutex<HashMap<String, Value>>>,
+    routes: Arc<Mutex<Routes>>,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     _environment: MutexGuard<'static, ()>,
 }
@@ -156,7 +159,13 @@ impl Fixture {
 
     /// Answer `METHOD /path` with `result`; a request without a route gets HTTP 500.
     pub fn route(&self, request: &str, result: Value) {
-        self.routes.lock().unwrap().insert(request.into(), json!({"success": true, "result": result}));
+        self.route_each(request, [result]);
+    }
+
+    /// Answer each `METHOD /path` with the next of `results`, then keep giving the last one.
+    pub fn route_each(&self, request: &str, results: impl IntoIterator<Item = Value>) {
+        let answers = results.into_iter().map(|result| json!({"success": true, "result": result})).collect();
+        self.routes.lock().unwrap().insert(request.into(), answers);
     }
 
     /// How many requests arrived, reads included.
@@ -170,7 +179,7 @@ impl Fixture {
     }
 }
 
-fn answer(stream: TcpStream, routes: &Mutex<HashMap<String, Value>>, requests: &Mutex<Vec<(String, Value)>>) {
+fn answer(stream: TcpStream, routes: &Mutex<Routes>, requests: &Mutex<Vec<(String, Value)>>) {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
@@ -190,7 +199,10 @@ fn answer(stream: TcpStream, routes: &Mutex<HashMap<String, Value>>, requests: &
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    let found = routes.lock().unwrap().get(&request).cloned();
+    let found = routes.lock().unwrap().get_mut(&request).and_then(|answers| match answers.len() {
+        0 | 1 => answers.front().cloned(),
+        _ => answers.pop_front(),
+    });
     requests.lock().unwrap().push((request, serde_json::from_slice(&body).unwrap_or(Value::Null)));
     let (status, text) = match found {
         Some(response) => ("200 OK", response.to_string()),
