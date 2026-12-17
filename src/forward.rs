@@ -523,7 +523,9 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
     } else if !file_dest.eq_ignore_ascii_case(dest) {
         // Save it only if what it was decided from is still there.
         let same = |now: &Locked| ["DOMAIN", "ADDRESSES", "DEST_EMAIL"].iter().all(|key| now.get(key) == field(key));
-        let stored = match config.lock() {
+        let path = config.path.display().to_string();
+        let waiting = || run.ctx.waiting(&format!("waiting for another program to finish saving {path}"));
+        let stored = match config.lock_or_wait(waiting) {
             Ok(now) if !same(&now) => {
                 drop(now);
                 run.ctx.warn(&format!(

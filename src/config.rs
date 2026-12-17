@@ -610,6 +610,11 @@ impl Config {
         Locked::open(&self.path)
     }
 
+    /// [`Config::lock`], calling `waiting` once, before it waits, if another program holds the lock.
+    pub fn lock_or_wait(&self, waiting: impl FnOnce()) -> Result<Locked> {
+        Locked::open_or_wait(&self.path, waiting)
+    }
+
     /// Save settings chosen from what `locked` read, in one write.
     pub fn save(&mut self, locked: Locked, changes: &[(&str, &str)]) -> Result<()> {
         let key = changes.last().map_or("", |(key, _)| key); // what the user set, after what follows from it
@@ -648,7 +653,12 @@ pub struct Locked {
 
 impl Locked {
     pub fn open(path: &Path) -> Result<Locked> {
-        let lock = lock_file(path, "nothing was saved")?;
+        Locked::open_or_wait(path, || {})
+    }
+
+    /// [`Locked::open`], calling `waiting` once, before it waits, if another program holds the lock.
+    pub fn open_or_wait(path: &Path, waiting: impl FnOnce()) -> Result<Locked> {
+        let lock = lock_file(path, "nothing was saved", waiting)?;
         Ok(Locked { path: path.to_path_buf(), saved: read_file(path)?, _lock: lock })
     }
 
@@ -666,8 +676,8 @@ impl Locked {
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// [`lock_directory`], or an error that says what was left as it was.
-fn lock_file(path: &Path, unchanged: &str) -> Result<Option<fs::File>> {
-    lock_directory(path, LOCK_WAIT).or_else(|_| {
+fn lock_file(path: &Path, unchanged: &str, waiting: impl FnOnce()) -> Result<Option<fs::File>> {
+    lock_directory_or_wait(path, LOCK_WAIT, waiting).or_else(|_| {
         die(Problem::new(format!("another program keeps {} locked", path.display()))
             .next(" — ", "close it or try again later")
             .then(format!("; {unchanged}")))
@@ -678,14 +688,23 @@ fn lock_file(path: &Path, unchanged: &str) -> Result<Option<fs::File>> {
 /// is dropped. The lock is on the directory, because every write replaces the file itself.
 /// skills/cmail-setup/scripts/set_config.py takes the same lock.
 fn lock_directory(path: &Path, wait: Duration) -> std::io::Result<Option<fs::File>> {
+    lock_directory_or_wait(path, wait, || {})
+}
+
+/// [`lock_directory`], calling `waiting` once, the first time it finds the lock held.
+fn lock_directory_or_wait(path: &Path, wait: Duration, waiting: impl FnOnce()) -> std::io::Result<Option<fs::File>> {
     // Without a lock, such as on some network file systems, write as cmail always did.
     let Ok(directory) = fs::File::open(path.parent().unwrap_or(Path::new("/"))) else { return Ok(None) };
     let deadline = Instant::now() + wait;
+    let mut waiting = Some(waiting);
     while unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
         match error.kind() {
             std::io::ErrorKind::Interrupted => {}
             std::io::ErrorKind::WouldBlock if Instant::now() < deadline => {
+                if let Some(waiting) = waiting.take() {
+                    waiting();
+                }
                 std::thread::sleep(Duration::from_millis(10))
             }
             std::io::ErrorKind::WouldBlock => return Err(error),
@@ -799,7 +818,7 @@ pub fn create_files(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
 
 /// Delete a configuration file whatever it contains; a symlink goes, not what it points to.
 pub fn delete_file(path: &Path) -> Result<()> {
-    let _lock = lock_file(path, "nothing was deleted")?;
+    let _lock = lock_file(path, "nothing was deleted", || {})?;
     if fs::remove_file(path).is_err() {
         return die(Problem::new(format!("could not delete {}", path.display()))
             .next(" — ", "check that it still exists and the directory permissions"));
@@ -1127,6 +1146,21 @@ mod tests {
         assert!(started.elapsed() >= wait);
         drop(held);
         assert!(lock_directory(&path, Duration::ZERO).unwrap().is_some());
+    }
+
+    #[test]
+    fn waiting_for_the_lock_is_reported_once_and_only_when_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "DOMAIN=example.com\n");
+        let reported = std::cell::Cell::new(0);
+        let held = Locked::open(&path).unwrap();
+        let wait = Duration::from_millis(50);
+        let report = || reported.set(reported.get() + 1);
+        assert_eq!(lock_directory_or_wait(&path, wait, report).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(reported.get(), 1);
+        drop(held);
+        drop(Locked::open_or_wait(&path, report).unwrap());
+        assert_eq!(reported.get(), 1);
     }
 
     #[test]
