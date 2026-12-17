@@ -5,6 +5,9 @@
 - Added a trial desktop window in `desktop/` that shows the addresses of the
   configured domain, as `cmail list` reports them (#75). It is a separate crate
   for trying out egui and is not part of any release; the CLI is unchanged.
+- Added a trial Homebrew formula, `packaging/homebrew/cmail-trial.rb`, that
+  installs the CLI and the trial window together (#76). It is not published;
+  `desktop/README.md` has the install times, macOS behaviour and Linux libraries.
 
 ## v0.7.0 — 2026-12-16
 
