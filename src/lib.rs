@@ -2,8 +2,8 @@
 //!
 //! Code here never touches a terminal. It asks, waits and reports through [`prompt::Prompts`],
 //! which each program implements. Every run has its own [`context::Context`], so one process can
-//! run several at once. `forward` is the first command here; the others are still in the `cmail`
-//! binary.
+//! run several at once. `forward`, `setup` and `send_as` are commands; the others are still in the
+//! `cmail` binary.
 
 pub mod cloudflare;
 pub mod config;
@@ -13,6 +13,8 @@ pub mod forward;
 pub mod godaddy;
 pub mod output;
 pub mod prompt;
+pub mod send_as;
+pub mod setup;
 pub mod style;
 
 use std::path::PathBuf;

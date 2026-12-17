@@ -23,7 +23,7 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation) -> Result<(
         Command::List { domain } => status::list(ctx, ui, path, domain.clone()),
         Command::Forward(args) => forward::forward(ctx, path, args, invocation.cli.global.config.as_deref()),
         Command::Doctor { offline } => doctor::doctor(ctx, ui, path, *offline),
-        Command::SendAs => setup::send_as(path)?.guide(ctx),
+        Command::SendAs => setup::send_as(path).and_then(|guide| setup::guide(ctx, &guide)),
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),
         Command::Notify(args) => notify::notify(ctx, ui, path, args),
