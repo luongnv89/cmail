@@ -7,7 +7,7 @@
 use crate::cloudflare::{destination, destination_state, nonempty_str, rules_for, Cf};
 use crate::config::{self, Config, Overrides};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Result};
+use crate::error::{config_error, die, usage, Error, Input, Problem, Result, Step};
 use crate::prompt::Prompts;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -32,6 +32,30 @@ pub struct Request {
     pub action: Action,
     /// How messages name the program: `cmail`, or `cmail --config FILE`.
     pub cmail: String,
+}
+
+/// A change to where one address forwards, for running it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rerun {
+    pub address: String,
+    /// The domain, when it is not the configured one.
+    pub domain: Option<String>,
+    pub action: Action,
+}
+
+impl Rerun {
+    /// The command line for it. Inboxes to forward to are quoted for the shell, and a leading
+    /// `-` needs the `=` form.
+    pub fn command(&self, cmail: &str) -> String {
+        let option = match &self.action {
+            Action::Destination(inbox) if inbox.starts_with('-') => format!(" --destination={}", quoted(inbox)),
+            Action::Destination(inbox) => format!(" --destination {}", quoted(inbox)),
+            Action::Save(inbox) => format!(" --save {inbox}"),
+            Action::Switch => String::new(),
+        };
+        let on_domain = self.domain.as_ref().map(|d| format!(" --domain {d}")).unwrap_or_default();
+        format!("{cmail} forward {}{option}{on_domain}", self.address)
+    }
 }
 
 /// A request with its configuration loaded and checked; nothing has been sent yet.
@@ -89,15 +113,12 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn forward(&self, option: &str) -> String {
-        let on_domain = self.domain.map(|d| format!(" --domain {d}")).unwrap_or_default();
-        format!("{} forward {}{option}{on_domain}", self.cmail, self.address)
+    fn rerun(&self, action: Action) -> Rerun {
+        Rerun { address: self.address.to_string(), domain: self.domain.map(str::to_string), action }
     }
 
-    /// The `--destination` command, quoted for the shell. A leading `-` needs the `=` form.
-    fn destination(&self, inbox: &str) -> String {
-        let separator = if inbox.starts_with('-') { '=' } else { ' ' };
-        self.forward(&format!(" --destination{separator}{}", quoted(inbox)))
+    fn command(&self, action: Action) -> String {
+        self.rerun(action).command(self.cmail)
     }
 }
 
@@ -109,28 +130,42 @@ fn current_target(address: &str, old: &str, enabled: bool, unchanged: bool) -> S
     format!("{address}{status} still forwards to {old}")
 }
 
-/// What the user must do before `--save` can take effect, if anything.
-fn save_blocked(config: &Config, cmail: &str) -> Option<String> {
+/// What the user must do before `--save` can take effect, if anything: text, and the step that ends it.
+fn save_blocked(config: &Config) -> Option<(String, Option<Step>)> {
     if std::env::var_os("SAVED_INBOXES").is_some() {
-        return Some("unset SAVED_INBOXES in the environment (it overrides the configuration file)".into());
+        return Some(("unset SAVED_INBOXES in the environment (it overrides the configuration file)".into(), None));
     }
     if std::fs::symlink_metadata(&config.path).is_err() {
-        return Some(format!("create the configuration file {} with {cmail} config init", config.path.display()));
+        let create = format!("create the configuration file {} with ", config.path.display());
+        return Some((create, Some(Step::CreateSettings)));
     }
     None
 }
 
+/// Continue the next step of `problem` with what blocks saving, up to `after`.
+fn unblock(problem: Problem, blocked: Option<(String, Option<Step>)>, after: &str) -> Problem {
+    match blocked {
+        Some((text, Some(step))) => problem.and(text).step(step).and(after),
+        Some((text, None)) => problem.and(text).and(after),
+        None => problem,
+    }
+}
+
+/// How to save `inbox`, for a warning.
 fn save_steps(config: &Config, run: &Run<'_>, inbox: &str) -> String {
-    let command = run.forward(&format!(" --save {inbox}"));
-    match save_blocked(config, run.cmail) {
-        Some(step) => format!("{step}, then run: {command}"),
+    let command = run.command(Action::Save(inbox.to_string()));
+    match save_blocked(config) {
+        Some((text, create)) => {
+            let init = create.map(|_| format!("{} config init", run.cmail)).unwrap_or_default();
+            format!("{text}{init}, then run: {command}")
+        }
         None => format!("run: {command}"),
     }
 }
 
 /// How to return to an inbox the configuration cannot hold.
 fn unsavable(inbox: &str, run: &Run<'_>) -> String {
-    format!("{inbox} cannot be saved. To return to it, run: {}", run.destination(inbox))
+    format!("{inbox} cannot be saved. To return to it, run: {}", run.command(Action::Destination(inbox.to_string())))
 }
 
 /// `--save`: keep `inbox` for this address, and `old` too, so switching back never
@@ -175,10 +210,9 @@ fn save(
     *key = address.to_ascii_lowercase();
     let inboxes = inboxes.clone();
     if config.set("SAVED_INBOXES", &config::format_saved(&entries)).is_err() {
-        return die(format!(
-            "could not save the inbox in {} — check file permissions and disk space; nothing was changed",
-            config.path.display()
-        ));
+        return die(Problem::new(format!("could not save the inbox in {}", config.path.display()))
+            .next(" — ", "check file permissions and disk space")
+            .then("; nothing was changed"));
     }
     let label = if enabled { "active" } else { "configured, rule disabled" };
     let list: Vec<String> = inboxes
@@ -190,7 +224,7 @@ fn save(
         run.ctx.warn(&unsavable(old, run));
     }
     if inboxes.iter().all(|i| i.eq_ignore_ascii_case(old)) {
-        run.ctx.result(&format!("Save another inbox to switch to: {}", run.forward(" --save EMAIL")));
+        run.ctx.result(&format!("Save another inbox to switch to: {}", run.command(Action::Save("EMAIL".into()))));
         return Ok(());
     }
     if !inbox.eq_ignore_ascii_case(old) {
@@ -204,7 +238,7 @@ fn save(
             ),
         });
     }
-    run.ctx.result(&format!("Switch with: {}", run.forward("")));
+    run.ctx.result(&format!("Switch with: {}", run.command(Action::Switch)));
     Ok(())
 }
 
@@ -220,10 +254,9 @@ fn choose(config: &Config, destinations: &[Value], old: &str, enabled: bool, run
         } else {
             format!("The disabled rule for {address} points to {old}")
         };
-        return usage(format!(
-            "{target} and has no other saved inbox. To save one, {}",
-            save_steps(config, run, "EMAIL")
-        ));
+        let problem = Problem::new(format!("{target} and has no other saved inbox")).next(". ", "To save one, ");
+        let save = Step::Forward(run.rerun(Action::Save("EMAIL".into())));
+        return usage(unblock(problem, save_blocked(config), ", then ").and("run: ").step(save));
     }
     let unsaved = if config::contains_email(&saved, old) { "" } else { ", not saved" };
     let label = if enabled { "active" } else { "configured, rule disabled" };
@@ -253,10 +286,9 @@ impl Forward {
         let config = Config::load(path, &overrides)?;
         let domain = config.get("DOMAIN").to_string();
         if domain.is_empty() || config.get("CLOUDFLARE_API_TOKEN").is_empty() {
-            return config_error(format!(
-                "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN are required; run {} setup first",
-                request.cmail
-            ));
+            return config_error(
+                Problem::with(Input::DomainAndToken, "are required").next("; ", "run ").step(Step::Setup).and(" first"),
+            );
         }
         Ok(Forward { request, config, domain })
     }
@@ -277,12 +309,15 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     let mut local = wanted.clone();
     if let Some((left, right)) = wanted.split_once('@') {
         if right.to_ascii_lowercase() != domain {
-            return usage(format!("{wanted} is not on {domain}; pass --domain for another domain"));
+            return usage(
+                Problem::new(format!("{wanted} is not on {domain}")).next("; ", "").step(Step::Give(Input::Domain)),
+            );
         }
         local = left.to_string();
     }
     if !config::local_valid(&local) {
-        return usage(format!("ADDRESS must be a local part such as hello, or hello@{domain}"));
+        let message = format!("must be a local part such as hello, or hello@{domain}");
+        return usage(Problem::with(Input::Address, message));
     }
     let address = format!("{local}@{domain}");
     let switched = !matches!(action, Action::Destination(_));
@@ -290,14 +325,15 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     match &action {
         // Looser than --save: an inbox the configuration cannot hold still works here.
         Action::Destination(new) if !config::email_shaped(new) => {
-            return usage("--destination must be an email address such as you@example.net");
+            return usage(Problem::with(Input::Destination, "must be an email address such as you@example.net"));
         }
         Action::Save(inbox) => {
             if !config::field_valid("DEST_EMAIL", inbox) {
-                return usage("--save must be an email address such as you@example.net");
+                return usage(Problem::with(Input::SavedInbox, "must be an email address such as you@example.net"));
             }
-            if let Some(step) = save_blocked(&config, &cmail) {
-                return config_error(format!("to save an inbox, {step}"));
+            let blocked = save_blocked(&config);
+            if blocked.is_some() {
+                return config_error(unblock(Problem::new("to save an inbox").next(", ", ""), blocked, ""));
             }
         }
         _ => {}
@@ -310,22 +346,27 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     let account = match (&zone["result"]["name"].as_str(), nonempty_str(&zone["result"]["account"]["id"])) {
         (Some(name), Some(account)) if *name == domain => account.to_string(),
         _ => {
-            return die(format!(
-                "zone {zone_id} is not {domain} or returned malformed data — nothing was changed; check CF_ZONE_ID in {cmail} config and the Cloudflare dashboard"
+            return die(Problem::new(format!(
+                "zone {zone_id} is not {domain} or returned malformed data — nothing was changed"
             ))
+            .next("; ", "check CF_ZONE_ID in ")
+            .step(Step::Settings)
+            .and(" and the Cloudflare dashboard"))
         }
     };
     let rules = cf.rules(ctx, &zone_id)?;
     let (rule, old, enabled) = match editable(&rules, &address) {
         RuleState::Missing => {
-            return die(format!(
-                "{address} has no forwarding rule on {domain} — nothing was changed. Create it first: add {local} to ADDRESSES and run {cmail} setup"
-            ))
+            return die(Problem::new(format!("{address} has no forwarding rule on {domain} — nothing was changed"))
+                .next(". ", format!("Create it first: add {local} to ADDRESSES and run "))
+                .step(Step::Setup))
         }
         RuleState::Unsupported => {
-            return die(format!(
-                "{address} has more than one rule, a custom matcher, a Worker-managed rule or an action other than one forward, so cmail will not edit it. Change it in Cloudflare > {domain} > Email > Email Routing > Routing rules. Existing rules were not changed"
+            return die(Problem::new(format!(
+                "{address} has more than one rule, a custom matcher, a Worker-managed rule or an action other than one forward, so cmail will not edit it"
             ))
+            .next(". ", format!("Change it in Cloudflare > {domain} > Email > Email Routing > Routing rules"))
+            .then(". Existing rules were not changed"))
         }
         RuleState::Editable { rule, current, enabled } => (rule.clone(), current, enabled),
     };
@@ -343,11 +384,12 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     if switched && !enabled {
         warn_disabled();
     }
-    let (new, rerun) = match &action {
+    let (new, action) = match &action {
         Action::Save(inbox) => return save(&mut config, &destinations, &old, enabled, inbox, &run),
-        Action::Destination(new) => (new.clone(), run.destination(new)),
-        Action::Switch => (choose(&config, &destinations, &old, enabled, &run)?, run.forward("")),
+        Action::Destination(new) => (new.clone(), action.clone()),
+        Action::Switch => (choose(&config, &destinations, &old, enabled, &run)?, Action::Switch),
     };
+    let rerun = Step::Forward(run.rerun(action));
     let still = current_target(&address, &old, enabled || !switched, false);
     let unchanged = current_target(&address, &old, enabled || !switched, true);
     let Some(dest) = destination(&destinations, &new) else {
@@ -359,19 +401,23 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
         }
         let response = cf.register_destination(ctx, &account, &new)?;
         if response["result"]["email"].as_str().map(str::to_ascii_lowercase) != Some(new.to_ascii_lowercase()) {
-            return die(format!(
-                "Cloudflare did not confirm registering {new} — check Email Routing > Destination addresses before retrying"
-            ));
+            return die(Problem::new(format!("Cloudflare did not confirm registering {new}"))
+                .next(" — ", "check Email Routing > Destination addresses before retrying"));
         }
-        run.ctx.warn(&format!(
-            "{new} registered — click the Cloudflare verification link in {new}'s inbox (check Spam), then rerun: {rerun}. {unchanged}"
+        let link = format!("click the Cloudflare verification link in {new}'s inbox (check Spam), then rerun: ");
+        return Err(Error::Pending(
+            1,
+            Problem::new(format!("{new} registered")).next(" — ", link).step(rerun).then(format!(". {unchanged}")),
         ));
-        return Err(Error::Exit(1));
     };
     if dest["verified"].is_null() {
-        return die(format!(
-            "{new} is registered but not verified yet — click the Cloudflare verification link in {new}'s inbox (check Spam; resend it from Cloudflare > {domain} > Email > Email Routing > Destination addresses), then rerun: {rerun}. {unchanged}"
-        ));
+        let link = format!(
+            "click the Cloudflare verification link in {new}'s inbox (check Spam; resend it from Cloudflare > {domain} > Email > Email Routing > Destination addresses), then rerun: "
+        );
+        return die(Problem::new(format!("{new} is registered but not verified yet"))
+            .next(" — ", link)
+            .step(rerun)
+            .then(format!(". {unchanged}")));
     }
     let new = dest["email"].as_str().unwrap_or(&new).to_string(); // Cloudflare's spelling
 

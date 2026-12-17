@@ -2,7 +2,7 @@
 
 use crate::config::{Config, Overrides};
 use crate::context::Context;
-use crate::error::{config_error, Result};
+use crate::error::{config_error, Problem, Result, Step};
 use std::path::PathBuf;
 
 /// The guide with its configuration loaded and checked.
@@ -13,7 +13,12 @@ impl SendAs {
         let config = Config::load(path, &Overrides::default())?;
         for key in ["DOMAIN", "DEST_EMAIL", "ADDRESSES"] {
             if config.get(key).is_empty() {
-                return config_error(format!("no {key} in config — run cmail setup first so receiving works"));
+                return config_error(
+                    Problem::new(format!("no {key} in config"))
+                        .next(" — ", "run ")
+                        .step(Step::Setup)
+                        .and(" first so receiving works"),
+                );
             }
         }
         Ok(SendAs(config))

@@ -9,10 +9,10 @@
 //! `Enable::load` reads the configuration, then `Enable::run_in` or `Enable::plan` does the work, so
 //! a program can refuse in between (the command line does, without a terminal).
 
-use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, Cf, Failure, ListError};
+use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, ApiError, Cf, Failure, ListError};
 use crate::config::{Config, Overrides};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Result};
+use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::output::{check, Check};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -23,13 +23,6 @@ const DOH: &str = "https://cloudflare-dns.com/dns-query";
 
 /// Consecutive unreadable DoH answers the none-mode wait rides out before it stops.
 const DOH_RETRIES: u32 = 3;
-
-/// Ends a malformed-answer message before the POST.
-const UNCHANGED: &str = "nothing was changed";
-
-/// Ends a malformed-answer message after the POST: Cloudflare may already have onboarded
-/// DOMAIN (and, in reject mode, published `p=reject`).
-const UNCONFIRMED: &str = "the onboarding request was sent but its result could not be confirmed — check Compute > Email Service > Email Sending (and the _dmarc record) in the Cloudflare dashboard before rerunning";
 
 const NONE_EXPLANATION: &str = "Gmail \"Send mail as\" delivers through Google's servers, which can't sign with your domain's Cloudflare DKIM key, and your SPF only lists Cloudflare. That mail fails DMARC alignment; with `p=reject` receivers would bounce it. `p=none` only monitors. After Gmail removes third-party Send-as (January 2027), you can raise it to `p=quarantine` or `p=reject`.";
 
@@ -91,14 +84,16 @@ impl Enable {
     /// Onboard DOMAIN, after the questions and one confirmation.
     pub fn run_in(self, ctx: &Context<'_>) -> Result<()> {
         if self.dry_run() {
-            return usage("DRY_RUN=1 allows only the read-only plan; set DRY_RUN=0 to enable sending");
+            let problem = Problem::new("DRY_RUN=1 allows only the read-only plan");
+            return usage(problem.next("; ", "set DRY_RUN=0 to enable sending"));
         }
         let mut config = self.config;
         let domain = config.get("DOMAIN").to_string();
         let zone = config.get("CF_ZONE_ID").to_string();
         require_sending_token(&config)?;
         if domain.is_empty() || zone.is_empty() {
-            return config_error("DOMAIN and CF_ZONE_ID are required — run cmail setup first");
+            let problem = Problem::new("DOMAIN and CF_ZONE_ID are required");
+            return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
         if config.get("CF_SENDING_TOKEN").is_empty() {
             ensure_token(ctx, &mut config, &domain, &zone)?;
@@ -106,7 +101,7 @@ impl Enable {
         let cf = Cf::sending(&config)?;
         ctx.step(&format!("Cloudflare Email Sending: {domain}"));
         let entries = list_before_write(ctx, &cf, &zone)?;
-        if find(&entries, &domain, UNCHANGED)?.is_some_and(|(_, enabled)| enabled) {
+        if find(&entries, &domain).map_err(unchanged)?.is_some_and(|(_, enabled)| enabled) {
             ctx.result(&format!("sending already enabled for {domain}"));
             return Ok(());
         }
@@ -183,7 +178,7 @@ impl Enable {
         } else {
             let cf = Cf::sending(config)?;
             let entries = list_before_write(ctx, &cf, zone)?;
-            let state = find(&entries, domain, UNCHANGED)?.map(|(_, enabled)| enabled);
+            let state = find(&entries, domain).map_err(unchanged)?.map(|(_, enabled)| enabled);
             enabled = Some(state == Some(true));
             if state == Some(true) {
                 act("sending", "ready", &format!("sending already enabled for {domain}"), "");
@@ -250,7 +245,9 @@ pub(crate) fn require_sending_token(config: &Config) -> Result<()> {
     let main_token = config.get("CLOUDFLARE_API_TOKEN");
     if !main_token.is_empty() && config.get("CF_SENDING_TOKEN") == main_token {
         return config_error(
-            "CF_SENDING_TOKEN must be a separate sending-only token, not CLOUDFLARE_API_TOKEN — create one with only Email Sending · Edit and set it with cmail config set CF_SENDING_TOKEN --stdin",
+            Problem::new("CF_SENDING_TOKEN must be a separate sending-only token, not CLOUDFLARE_API_TOKEN")
+                .next(" — ", "create one with only Email Sending · Edit and set it with ")
+                .step(Step::Set("CF_SENDING_TOKEN")),
         );
     }
     Ok(())
@@ -262,16 +259,8 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
     let path = format!("/zones/{zone}/email/sending/subdomains");
     let posted = cf.call(ctx, "POST", &path, Some(&json!({"name": domain})), None)?;
     // From here on the write may have happened: every failure says so, with the POST's own answer.
-    let after = match &posted {
-        Ok(_) => UNCONFIRMED.to_string(),
-        Err(error) => format!(
-            "{UNCONFIRMED} (the onboarding POST itself answered HTTP {} with {})",
-            error.status,
-            codes_text(&error.codes)
-        ),
-    };
-    let entries = list_after_write(ctx, cf, zone, domain, &after)?;
-    let found = find(&entries, domain, &after)?;
+    let entries = list_after_write(ctx, cf, zone, domain, &posted)?;
+    let found = find(&entries, domain).map_err(|reason| Error::Fail(unconfirmed(&reason, &posted)))?;
     if let Err(error) = posted {
         if !found.is_some_and(|(_, enabled)| enabled) {
             return cf.fail(ctx, "POST", &path, error);
@@ -282,9 +271,10 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
         ));
     }
     let Some((entry, true)) = found else {
-        return die(format!(
-            "Cloudflare accepted the request but {domain} does not read back as enabled for sending — check Compute > Email Service > Email Sending in the dashboard before retrying"
-        ));
+        return die(Problem::new(format!(
+            "Cloudflare accepted the request but {domain} does not read back as enabled for sending"
+        ))
+        .next(" — ", "check Compute > Email Service > Email Sending in the dashboard before retrying"));
     };
     let mut lines = vec![format!("Email Sending enabled for {domain}")];
     match subdomain_id(entry) {
@@ -318,6 +308,28 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
     Ok(())
 }
 
+/// A malformed answer before the POST.
+fn unchanged(reason: String) -> Error {
+    Error::Fail(format!("{reason} — nothing was changed").into())
+}
+
+/// A failure after the POST: Cloudflare may already have onboarded DOMAIN (and, in reject mode,
+/// published `p=reject`).
+fn unconfirmed(reason: &str, posted: &std::result::Result<Value, ApiError>) -> Problem {
+    let problem = Problem::new(format!(
+        "{reason} — the onboarding request was sent but its result could not be confirmed"
+    ))
+    .next(" — ", "check Compute > Email Service > Email Sending (and the _dmarc record) in the Cloudflare dashboard before rerunning");
+    match posted {
+        Ok(_) => problem,
+        Err(error) => problem.then(format!(
+            " (the onboarding POST itself answered HTTP {} with {})",
+            error.status,
+            codes_text(&error.codes)
+        )),
+    }
+}
+
 /// The subdomain list before any write: a failure prints its usual hint and changes nothing.
 fn list_before_write(ctx: &Context<'_>, cf: &Cf, zone: &str) -> Result<Vec<Value>> {
     match cf.sending_subdomains(ctx, zone) {
@@ -327,24 +339,31 @@ fn list_before_write(ctx: &Context<'_>, cf: &Cf, zone: &str) -> Result<Vec<Value
             warn_transport(ctx, "GET");
             die(format!("Cloudflare request failed: GET {path} ({kind})"))
         }
-        Err(ListError::Malformed(reason)) => die(format!("{reason} — {UNCHANGED}")),
+        Err(ListError::Malformed(reason)) => Err(unchanged(reason)),
     }
 }
 
 /// The read-back after the POST: whatever fails, the message says the request was sent
-/// (`after`), because Cloudflare may already have onboarded DOMAIN.
-fn list_after_write(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str, after: &str) -> Result<Vec<Value>> {
+/// ([`unconfirmed`]), because Cloudflare may already have onboarded DOMAIN.
+fn list_after_write(
+    ctx: &Context<'_>,
+    cf: &Cf,
+    zone: &str,
+    domain: &str,
+    posted: &std::result::Result<Value, ApiError>,
+) -> Result<Vec<Value>> {
     match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
         Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
             ctx.warn(&sending_hint(error.status, &error.codes, domain));
-            die(format!("Cloudflare API error: GET {path} (HTTP {}): {} — {after}", error.status, error.detail))
+            let reason = format!("Cloudflare API error: GET {path} (HTTP {}): {}", error.status, error.detail);
+            die(unconfirmed(&reason, posted))
         }
         Err(ListError::Failed { path, failure: Failure::Transport(kind) }) => {
             warn_transport(ctx, "GET");
-            die(format!("Cloudflare request failed: GET {path} ({kind}) — {after}"))
+            die(unconfirmed(&format!("Cloudflare request failed: GET {path} ({kind})"), posted))
         }
-        Err(ListError::Malformed(reason)) => die(format!("{reason} — {after}")),
+        Err(ListError::Malformed(reason)) => die(unconfirmed(&reason, posted)),
     }
 }
 
@@ -356,20 +375,18 @@ pub(crate) fn failure_text(failure: &Failure) -> String {
 }
 
 /// The entry named DOMAIN (case-insensitive) and its enabled state. Missing fields stop
-/// with a clear message rather than being guessed; `after` says what was (not) changed.
-pub(crate) fn find<'a>(entries: &'a [Value], domain: &str, after: &str) -> Result<Option<(&'a Value, bool)>> {
+/// rather than being guessed: the error says what is malformed, and the caller adds what was changed.
+pub(crate) fn find<'a>(entries: &'a [Value], domain: &str) -> std::result::Result<Option<(&'a Value, bool)>, String> {
     let mut found = None;
     for entry in entries {
         let Some(name) = nonempty_str(&entry["name"]) else {
-            return die(format!("Cloudflare returned a sending subdomain without a name — {after}"));
+            return Err("Cloudflare returned a sending subdomain without a name".into());
         };
         if !name.eq_ignore_ascii_case(domain) {
             continue;
         }
         let Some(enabled) = entry["enabled"].as_bool() else {
-            return die(format!(
-                "Cloudflare returned the sending subdomain {name} without a valid enabled state — {after}"
-            ));
+            return Err(format!("Cloudflare returned the sending subdomain {name} without a valid enabled state"));
         };
         if found.is_none() || enabled {
             found = Some((entry, enabled));
@@ -496,10 +513,14 @@ fn wait_for_dmarc(ctx: &Context<'_>, domain: &str) -> Result<()> {
     if let Some(reason) = last_error {
         return unreadable(domain, &reason);
     }
-    ctx.warn(&format!(
-        "_dmarc.{domain} is still missing after {limit}s — add the record, then rerun cmail sending enable (public DNS can cache a missing answer for up to 30 minutes). Nothing was changed"
-    ));
-    Err(Error::Exit(3))
+    Err(Error::Pending(
+        3,
+        Problem::new(format!("_dmarc.{domain} is still missing after {limit}s"))
+            .next(" — ", "add the record, then rerun ")
+            .step(Step::EnableSending)
+            .and(" (public DNS can cache a missing answer for up to 30 minutes)")
+            .then(". Nothing was changed"),
+    ))
 }
 
 /// DoH endpoint: the public resolver, or (tests only) a loopback `http://` URL in CMAIL_DOH_URL.
@@ -532,9 +553,9 @@ fn lookup_dmarc(ctx: &Context<'_>, domain: &str) -> Result<DmarcState> {
 }
 
 fn unreadable<T>(domain: &str, reason: &str) -> Result<T> {
-    die(format!(
-        "could not read _dmarc.{domain} from public DNS ({reason}) — nothing was changed; check your connection and rerun cmail sending enable"
-    ))
+    die(Problem::new(format!("could not read _dmarc.{domain} from public DNS ({reason}) — nothing was changed"))
+        .next("; ", "check your connection and rerun ")
+        .step(Step::EnableSending))
 }
 
 /// One DoH lookup. The outer error is a bad CMAIL_DOH_URL; the inner one an unreadable answer.
@@ -643,10 +664,16 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
     let path = format!("/zones/{zone}/email/sending/subdomains?per_page=50&page=1");
     loop {
         let Some(pasted) = ctx.prompts.ask("paste Cloudflare sending token", true) else {
-            return die("no token input — run cmail sending enable in an interactive terminal or set it with cmail config set CF_SENDING_TOKEN --stdin");
+            return die(Problem::new("no token input")
+                .next(" — ", "run ")
+                .step(Step::AnswerSending)
+                .and(" or set it with ")
+                .step(Step::Set("CF_SENDING_TOKEN")));
         };
         if pasted.is_empty() {
-            return die("token required — create a sending-only token at https://dash.cloudflare.com/profile/api-tokens and rerun cmail sending enable");
+            return die(Problem::new("token required")
+                .next(" — ", "create a sending-only token at https://dash.cloudflare.com/profile/api-tokens and rerun ")
+                .step(Step::EnableSending));
         }
         if pasted == config.get("CLOUDFLARE_API_TOKEN") {
             ctx.warn("that is CLOUDFLARE_API_TOKEN — create a separate token with only Email Sending · Edit");

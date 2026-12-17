@@ -10,7 +10,7 @@
 use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
 use crate::config::{self, Config, Overrides};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Result};
+use crate::error::{config_error, die, usage, Input, Problem, Result, Step};
 use crate::sending::{failure_text, find, require_sending_token};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -44,26 +44,29 @@ impl Options {
     pub fn new(subject: Option<String>, to: Option<String>, from: Option<String>) -> Result<Options> {
         if let Some(to) = &to {
             if !config::field_valid("DEST_EMAIL", to) {
-                return usage("--to must be an email address such as you@example.net");
+                return usage(Problem::with(Input::Recipient, "must be an email address such as you@example.net"));
             }
         }
         if let Some(from) = &from {
             if !config::local_valid(from) {
-                return usage("--from must be a local part such as hello (cmail adds @DOMAIN)");
+                return usage(Problem::with(Input::Sender, "must be a local part such as hello (cmail adds @DOMAIN)"));
             }
         }
         let subject = subject.unwrap_or_else(|| DEFAULT_SUBJECT.into());
         if subject.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
-            return usage("--subject must be a single line");
+            return usage(Problem::with(Input::Subject, "must be a single line"));
         }
         if subject.chars().any(|c| c.is_control() && c != '\t') {
-            return usage("--subject must be printable text: no control characters other than tab");
+            return usage(Problem::with(
+                Input::Subject,
+                "must be printable text: no control characters other than tab",
+            ));
         }
         if subject.trim().is_empty() {
-            return usage("--subject must not be blank");
+            return usage(Problem::with(Input::Subject, "must not be blank"));
         }
         if subject.chars().count() > MAX_SUBJECT {
-            return usage(format!("--subject must be at most {MAX_SUBJECT} characters"));
+            return usage(Problem::with(Input::Subject, format!("must be at most {MAX_SUBJECT} characters")));
         }
         Ok(Options { subject, to, from })
     }
@@ -90,16 +93,26 @@ pub struct Sent {
 impl Notify {
     pub fn load(path: PathBuf, options: Options, text: String) -> Result<Notify> {
         if text.trim().is_empty() {
-            return config_error("the message is empty — pass MESSAGE or pipe text to --stdin; nothing was sent");
+            return config_error(
+                Problem::new("the message is empty")
+                    .next(" — ", "")
+                    .step(Step::Give(Input::Message))
+                    .then("; nothing was sent"),
+            );
         }
         let config = Config::load(path, &Overrides::default())?;
         let domain = config.get("DOMAIN").to_string();
         if domain.is_empty() {
-            return config_error("DOMAIN is required — run cmail setup first");
+            let problem = Problem::new("DOMAIN is required");
+            return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
         if config.get("CF_SENDING_TOKEN").is_empty() {
             return config_error(
-                "CF_SENDING_TOKEN is not set — run cmail sending enable in a terminal, or set it with cmail config set CF_SENDING_TOKEN --stdin",
+                Problem::new("CF_SENDING_TOKEN is not set")
+                    .next(" — ", "run ")
+                    .step(Step::StartSending)
+                    .and(", or set it with ")
+                    .step(Step::Set("CF_SENDING_TOKEN")),
             );
         }
         require_sending_token(&config)?;
@@ -108,7 +121,12 @@ impl Notify {
             None if !config.get("DEST_EMAIL").is_empty() => config.get("DEST_EMAIL").to_string(),
             None => {
                 return config_error(
-                    "no recipient — pass --to EMAIL, or set DEST_EMAIL (cmail config set DEST_EMAIL EMAIL)",
+                    Problem::new("no recipient")
+                        .next(" — ", "")
+                        .step(Step::Give(Input::Recipient))
+                        .and(", or set DEST_EMAIL (")
+                        .step(Step::Set("DEST_EMAIL"))
+                        .and(")"),
                 )
             }
         };
@@ -117,7 +135,12 @@ impl Notify {
             (None, from, _) if !from.is_empty() => from.to_string(),
             (None, _, Some(first)) => first.clone(),
             (None, _, None) => {
-                return config_error("no sender — pass --from LOCAL, or set NOTIFY_FROM or ADDRESSES");
+                return config_error(
+                    Problem::new("no sender")
+                        .next(" — ", "")
+                        .step(Step::Give(Input::Sender))
+                        .and(", or set NOTIFY_FROM or ADDRESSES"),
+                );
             }
         };
         let from = format!("{local}@{domain}");
@@ -142,7 +165,11 @@ impl Notify {
             (_, Some(cf), Some(zone)) => cf.account_for_zone(ctx, zone, "nothing was sent")?,
             _ => {
                 return config_error(
-                    "the Cloudflare account is unknown — set CF_ACCOUNT_ID, or CLOUDFLARE_API_TOKEN and CF_ZONE_ID (run cmail setup); nothing was sent",
+                    Problem::new("the Cloudflare account is unknown")
+                        .next(" — ", "set CF_ACCOUNT_ID, or CLOUDFLARE_API_TOKEN and CF_ZONE_ID (run ")
+                        .step(Step::Setup)
+                        .and(")")
+                        .then("; nothing was sent"),
                 )
             }
         };
@@ -187,12 +214,19 @@ impl Notify {
 fn check_recipient(ctx: &Context<'_>, cf: &Cf, account: &str, to: &str) -> Result<()> {
     let destinations = cf.addresses(ctx, account, None)?;
     match destination(&destinations, to) {
-        None => config_error(format!(
-            "{to} is not a Cloudflare destination address, so nothing was sent. {FREE_PLAN}: add and verify it with cmail forward or cmail setup, or in the dashboard (Email > Email Routing > Destination addresses), then rerun"
-        )),
-        Some(found) if found["verified"].is_null() => config_error(format!(
-            "{to} is registered but not verified yet, so nothing was sent. {FREE_PLAN}: click the Cloudflare verification link in {to}'s inbox (check Spam; resend it from Email > Email Routing > Destination addresses), then rerun"
-        )),
+        None => config_error(
+            Problem::new(format!("{to} is not a Cloudflare destination address, so nothing was sent. {FREE_PLAN}"))
+                .next(": ", "add and verify it with ")
+                .step(Step::VerifyInbox)
+                .and(", or in the dashboard (Email > Email Routing > Destination addresses), then rerun"),
+        ),
+        Some(found) if found["verified"].is_null() => {
+            let link = format!(
+                "click the Cloudflare verification link in {to}'s inbox (check Spam; resend it from Email > Email Routing > Destination addresses), then rerun"
+            );
+            let message = format!("{to} is registered but not verified yet, so nothing was sent. {FREE_PLAN}");
+            config_error(Problem::new(message).next(": ", link))
+        }
         Some(_) => Ok(()),
     }
 }
@@ -222,7 +256,7 @@ fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str)
         }
     };
     // `find` stops on a malformed entry; here that only means the state is unknown.
-    match find(&entries, domain, ANYWAY) {
+    match find(&entries, domain) {
         Ok(Some((_, true))) => Ok(Onboarding::Enabled),
         Ok(_) => {
             ctx.warn(&format!(
@@ -230,11 +264,10 @@ fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str)
             ));
             Ok(Onboarding::Missing)
         }
-        Err(Error::Fail(message)) => {
-            ctx.warn(&format!("couldn't read the Email Sending list: {message}"));
+        Err(reason) => {
+            ctx.warn(&format!("couldn't read the Email Sending list: {reason} — {ANYWAY}"));
             Ok(Onboarding::Unknown)
         }
-        Err(other) => Err(other),
     }
 }
 
@@ -256,17 +289,23 @@ fn sent(response: &Value) -> Result<Sent> {
     }
     let suppressed = list("suppressed_recipients");
     if !suppressed.is_empty() {
-        return die(format!(
-            "Cloudflare suppressed {} after a bounce or complaint, so nothing was delivered — check Compute > Email Service > Email Sending > Suppressions; hard bounces expire after 7 days",
+        return die(Problem::new(format!(
+            "Cloudflare suppressed {} after a bounce or complaint, so nothing was delivered",
             suppressed.join(", ")
+        ))
+        .next(
+            " — ",
+            "check Compute > Email Service > Email Sending > Suppressions; hard bounces expire after 7 days",
         ));
     }
     let bounced = list("permanent_bounces");
     if !bounced.is_empty() {
-        return die(format!(
-            "Cloudflare reported a permanent bounce for {}, so nothing was delivered — check that the address exists and its mailbox accepts mail",
+        return die(Problem::new(format!(
+            "Cloudflare reported a permanent bounce for {}, so nothing was delivered",
             bounced.join(", ")
-        ));
+        ))
+        .next(" — ", "check that the address exists and its mailbox accepts mail"));
     }
-    die("Cloudflare accepted the request but reported no delivered or queued recipient — check Compute > Email Service > Email Sending in the dashboard before retrying")
+    die(Problem::new("Cloudflare accepted the request but reported no delivered or queued recipient")
+        .next(" — ", "check Compute > Email Service > Email Sending in the dashboard before retrying"))
 }

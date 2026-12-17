@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use crate::context::Context;
-use crate::error::{die, Result};
+use crate::error::{die, Problem, Result, Step};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
@@ -490,22 +490,20 @@ impl Cf {
             return Ok(saved.to_string());
         }
         let domain = config.get("DOMAIN");
-        let cmail = &self.cmail;
         let response = self.get(ctx, &format!("/zones?name={domain}"))?;
         let found: Option<Vec<&Value>> = response
             .get("result")
             .and_then(Value::as_array)
             .map(|zones| zones.iter().filter(|z| z["name"].as_str() == Some(domain)).collect());
-        match found.as_deref() {
-            Some([zone]) => match zone["id"].as_str() {
-                Some(id) => Ok(id.to_string()),
-                None => die(format!(
-                    "zone for {domain} not uniquely found; check Cloudflare token resources and {cmail} setup"
-                )),
-            },
-            _ => {
-                die(format!("zone for {domain} not uniquely found; check Cloudflare token resources and {cmail} setup"))
-            }
+        let id = match found.as_deref() {
+            Some([zone]) => zone["id"].as_str(),
+            _ => None,
+        };
+        match id {
+            Some(id) => Ok(id.to_string()),
+            None => die(Problem::new(format!("zone for {domain} not uniquely found"))
+                .next("; ", "check Cloudflare token resources and ")
+                .step(Step::Setup)),
         }
     }
 
@@ -551,8 +549,12 @@ impl Cf {
         let result = &response["result"];
         if result["actions"] != payload["actions"] || result["matchers"] != payload["matchers"] {
             let domain = if self.domain.is_empty() { "your domain" } else { &self.domain };
-            return die(format!(
-                "Cloudflare accepted the change but the rule does not read back as forwarding to {destination} — open Cloudflare > {domain} > Email > Email Routing > Routing rules and check where the address forwards"
+            return die(Problem::new(format!(
+                "Cloudflare accepted the change but the rule does not read back as forwarding to {destination}"
+            ))
+            .next(
+                " — ",
+                format!("open Cloudflare > {domain} > Email > Email Routing > Routing rules and check where the address forwards"),
             ));
         }
         Ok(())
@@ -564,7 +566,7 @@ impl Cf {
         let z = &zone["result"];
         if z["name"].as_str() != Some(domain) || !z["status"].is_string() || nonempty_str(&z["account"]["id"]).is_none()
         {
-            return die("saved zone does not match DOMAIN or returned malformed data; check cmail config and the Cloudflare dashboard");
+            return die(mismatch("saved zone does not match DOMAIN or returned malformed data"));
         }
         let account = z["account"]["id"].as_str().unwrap();
         let routing = self.get(ctx, &format!("/zones/{zone_id}/email/routing"))?;
@@ -589,7 +591,7 @@ impl Cf {
         let zone = self.get(ctx, &format!("/zones/{zone_id}"))?;
         let z = &zone["result"];
         if z["name"].as_str() != Some(domain) || nonempty_str(&z["account"]["id"]).is_none() {
-            return die("zone does not match DOMAIN or returned malformed data; check cmail config and the Cloudflare dashboard");
+            return die(mismatch("zone does not match DOMAIN or returned malformed data"));
         }
         let destinations = self.addresses(ctx, z["account"]["id"].as_str().unwrap(), None)?;
         let rules = self.rules(ctx, zone_id)?;
@@ -657,6 +659,11 @@ impl Cf {
             json!({"domain": z["name"], "zone_id": zone_id, "zone_status": z["status"], "addresses": addresses, "catch_all": catch_all}),
         )
     }
+}
+
+/// The zone is not the configured one: what to check.
+fn mismatch(message: &str) -> Problem {
+    Problem::new(message).next("; ", "check ").step(Step::Settings).and(" and the Cloudflare dashboard")
 }
 
 /// The account's destination entry for `email`, if it is registered. The last entry wins

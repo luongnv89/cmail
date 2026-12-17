@@ -2,7 +2,8 @@
 //!
 //! Code here never touches a terminal. It asks, waits and reports through [`prompt::Prompts`],
 //! which each program implements. Every run has its own [`context::Context`], so one process can
-//! run several at once. `forward`, `setup`, `send_as`, `sending` and `notify` are commands; the
+//! run several at once. An [`error::Error`] carries the next step, which each program puts in its own
+//! [`error::Words`]. `forward`, `setup`, `send_as`, `sending` and `notify` are commands; the
 //! others ask nothing and are still in the `cmail` binary.
 
 pub mod cloudflare;
