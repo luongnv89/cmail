@@ -1,31 +1,38 @@
-//! Trial window for cmail: the addresses of the configured domain, as `cmail list` reports them.
+//! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them.
+//!
+//! It links the cmail core and reads only its configuration file. Every core operation runs
+//! through [`runner`], whose dialogs show what a change does and ask first.
 
 mod list;
+mod runner;
 mod startup;
 
+use cmail::config::{self, Config};
 use eframe::egui;
 use egui::accesskit::{Live, Role};
-use list::{Cli, Listing};
-use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use list::Listing;
+use runner::{Answer, Kind, Message, Operation, Question, Workers};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const USAGE: &str = "Usage: cmail-app [--cmail PATH] [--config FILE] [--screenshot FILE]
+const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
 
-Shows the addresses of the domain in your cmail config.
+Shows the addresses of the domain in your cmail configuration file. Settings
+exported in the environment, such as DOMAIN, are ignored: only the file counts.
 
-  --cmail PATH       cmail program to run (default: next to this app, then PATH)
-  --config FILE      cmail config to use (default: cmail's own)
+  --config FILE      configuration file (default: ~/.config/cmail/.env)
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
-                     needs --cmail, --config and CMAIL_CF_API=http://127.0.0.1:PORT,
-                     so a check never reaches your real config or Cloudflare";
+                     needs --config and CMAIL_CF_API=http://127.0.0.1:PORT,
+                     so a check never reaches your real config or Cloudflare
+  -V, --version      print the version and exit
+  -h, --help         print this help and exit";
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
-    cmail: Option<PathBuf>,
     config: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     help: bool,
+    version: bool,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -33,21 +40,32 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let slot = match arg.as_str() {
-            "--cmail" => &mut parsed.cmail,
             "--config" => &mut parsed.config,
             "--screenshot" => &mut parsed.screenshot,
             "-h" | "--help" => {
                 parsed.help = true;
                 continue;
             }
+            "-V" | "--version" => {
+                parsed.version = true;
+                continue;
+            }
             _ => return Err(format!("unknown argument {arg}")),
         };
         *slot = Some(args.next().filter(|value| !value.is_empty()).ok_or(format!("{arg} needs a value"))?.into());
     }
-    if parsed.screenshot.is_some() && (parsed.cmail.is_none() || parsed.config.is_none()) {
-        return Err("--screenshot needs --cmail and --config".into());
+    if parsed.screenshot.is_some() && parsed.config.is_none() {
+        return Err("--screenshot needs --config".into());
     }
     Ok(parsed)
+}
+
+/// Settings the environment could hold. The CLI lets them win over the file; the app ignores them,
+/// so what it shows and changes is always what the file says.
+fn drop_exported_settings() {
+    for key in config::KEYS.into_iter().chain(["CMAIL_CONFIG", "ENV_FILE"]) {
+        std::env::remove_var(key);
+    }
 }
 
 /// The API a check may use: this machine only, never the CLI's live default.
@@ -57,12 +75,6 @@ fn loopback(api: Option<String>) -> Result<String, String> {
         rest.split('/').next().is_some_and(|port| port.parse::<u16>().is_ok())
     })
     .ok_or("--screenshot needs CMAIL_CF_API=http://127.0.0.1:PORT".into())
-}
-
-/// The cmail next to this program, else the one on PATH.
-fn default_cmail() -> PathBuf {
-    let beside = std::env::current_exe().ok().map(|exe| exe.with_file_name("cmail"));
-    beside.filter(|path| path.is_file()).unwrap_or_else(|| "cmail".into())
 }
 
 /// What the window shows.
@@ -76,9 +88,14 @@ enum State {
 type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
 
 struct App {
-    cli: Cli,
+    config: PathBuf,
+    header: Header,
     state: State,
-    answer: Receiver<Result<Listing, String>>,
+    /// The load in progress, if any.
+    loading: Option<Operation<Listing>>,
+    /// The question on screen and what has been typed into it.
+    dialog: Option<(Question, String)>,
+    workers: Workers,
     /// Taken when the screenshot is requested.
     screenshot: Option<PathBuf>,
     outcome: Outcome,
@@ -87,25 +104,50 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, cli: Cli, screenshot: Option<PathBuf>, outcome: Outcome) -> App {
-        App { answer: start(ctx, &cli), cli, state: State::Loading, screenshot, outcome, refocus: false }
+    fn new(
+        ctx: &egui::Context,
+        config: PathBuf,
+        workers: Workers,
+        screenshot: Option<PathBuf>,
+        outcome: Outcome,
+    ) -> App {
+        let mut app = App {
+            header: Header::read(&config),
+            config,
+            state: State::Loading,
+            loading: None,
+            dialog: None,
+            workers,
+            screenshot,
+            outcome,
+            refocus: false,
+        };
+        app.load(ctx);
+        app
     }
-}
 
-/// Load in the background, so the window stays responsive while Cloudflare answers.
-fn start(ctx: &egui::Context, cli: &Cli) -> Receiver<Result<Listing, String>> {
-    let (send, answer) = channel();
-    let (ctx, cli) = (ctx.clone(), cli.clone());
-    std::thread::spawn(move || {
-        let _ = send.send(list::load(&cli));
-        ctx.request_repaint();
-    });
-    answer
+    /// Load in the background, so the window stays responsive while Cloudflare answers.
+    fn load(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.state = State::Loading;
+        self.loading = Some(Operation::start(&self.workers, ctx, move |run| list::load(run, path)));
+    }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let Ok(answer) = self.answer.try_recv() else { return };
+        let Some(message) = self.loading.as_ref().and_then(Operation::poll) else { return };
+        let (answer, lines) = match message {
+            Message::Ask(question) => {
+                self.dialog = Some((question, String::new()));
+                return;
+            }
+            Message::Done(answer, lines) => (answer, lines),
+        };
+        self.loading = None;
+        let answer = answer
+            .map_err(|error| std::iter::once(runner::describe(&error)).chain(lines).collect::<Vec<_>>().join("\n"));
         let summary = answer.as_ref().map(summary).map_err(String::clone);
         self.state = answer.map_or_else(State::Failed, State::Loaded);
         let Some(path) = self.screenshot.take() else { return };
@@ -119,11 +161,140 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if egui::CentralPanel::default().show(ui, |ui| view(ui, &self.state, &mut self.refocus)).inner {
-            self.state = State::Loading;
-            self.answer = start(ui.ctx(), &self.cli);
+        let waiting = self.loading.as_ref().and_then(Operation::waiting);
+        let (reload, stop) = egui::CentralPanel::default()
+            .show(ui, |ui| {
+                let reload = view(ui, &self.state, &self.header, &mut self.refocus);
+                let stop = waiting.is_some_and(|text| {
+                    ui.label(text);
+                    ui.button("Stop waiting").clicked()
+                });
+                (reload, stop)
+            })
+            .inner;
+        if let (true, Some(loading)) = (stop, &self.loading) {
+            loading.stop_waiting();
+        }
+        if reload && self.loading.is_none() {
+            self.load(ui.ctx());
+        }
+        let answer = match &mut self.dialog {
+            Some((question, typed)) => dialog(ui.ctx(), &question.shown, &question.kind, typed),
+            None => None,
+        };
+        if let Some(answer) = answer {
+            if let Some((question, _)) = self.dialog.take() {
+                question.answer(answer);
+            }
         }
     }
+
+    /// Answer an open question no and stop the waits, before `main` waits for approved writes.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.dialog = None;
+        self.loading = None;
+    }
+}
+
+/// The configuration file and which tokens it holds, never their values.
+struct Header {
+    config: PathBuf,
+    /// Each secret setting by its name in the window, and whether the file sets it.
+    tokens: Vec<(&'static str, bool)>,
+}
+
+impl Header {
+    /// A file that cannot be read sets no token; the load then says why.
+    fn read(path: &Path) -> Header {
+        let saved = Config::saved(path.to_path_buf()).ok();
+        let tokens = config::KEYS
+            .into_iter()
+            .filter(|key| config::is_secret(key))
+            .map(|key| (token_name(key), saved.as_ref().is_some_and(|saved| !saved.get(key).is_empty())))
+            .collect();
+        Header { config: path.to_path_buf(), tokens }
+    }
+}
+
+fn token_name(key: &'static str) -> &'static str {
+    match key {
+        "CLOUDFLARE_API_TOKEN" => "Cloudflare token",
+        "CF_SENDING_TOKEN" => "Sending token",
+        "GDDY_PAT" => "GoDaddy token",
+        other => other,
+    }
+}
+
+/// Draw a question as a modal dialog over the window; the answer once the user gives one.
+/// Escape, a click beside the dialog, No and Cancel all answer no.
+fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String) -> Option<Answer> {
+    let modal = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
+        ui.set_max_width(520.0);
+        for line in shown {
+            ui.label(line);
+        }
+        let mut answer = None;
+        let (question, field) = match kind {
+            Kind::Confirm(question) => (question.as_str(), None),
+            Kind::TypePhrase { question, phrase } => {
+                (question.as_str(), Some((format!("Type {phrase} to continue"), false)))
+            }
+            Kind::Choose { question, .. } => (question.as_str(), None),
+            Kind::Ask { question, secret } => (question.as_str(), Some((String::new(), *secret))),
+            Kind::Pause => ("Continue when you are ready.", None),
+        };
+        ui.add_space(4.0);
+        let question = ui.strong(question).id;
+        if let Some((hint, secret)) = field {
+            if !hint.is_empty() {
+                ui.label(hint);
+            }
+            let edit = ui.add(egui::TextEdit::singleline(typed).password(secret)).labelled_by(question);
+            if ui.memory(|memory| memory.focused().is_none()) {
+                edit.request_focus();
+            }
+            if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                answer = Some(Answer::Text(typed.clone()));
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| match kind {
+            Kind::Confirm(_) | Kind::Pause => {
+                let (no, yes) = if matches!(kind, Kind::Pause) { ("Cancel", "Continue") } else { ("No", "Yes") };
+                let no = ui.button(no);
+                if ui.memory(|memory| memory.focused().is_none()) {
+                    no.request_focus();
+                }
+                if no.clicked() {
+                    answer = Some(Answer::No);
+                }
+                if ui.button(yes).clicked() {
+                    answer = Some(Answer::Yes);
+                }
+            }
+            Kind::Choose { options, .. } => {
+                for (index, option) in options.iter().enumerate() {
+                    if ui.button(option).clicked() {
+                        answer = Some(Answer::Pick(index));
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(Answer::No);
+                }
+            }
+            Kind::TypePhrase { .. } | Kind::Ask { .. } => {
+                if ui.button("OK").clicked() {
+                    answer = Some(Answer::Text(typed.clone()));
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(Answer::No);
+                }
+            }
+        });
+        answer
+    });
+    let closed = modal.should_close();
+    modal.inner.or(closed.then_some(Answer::No))
 }
 
 fn summary(listing: &Listing) -> String {
@@ -138,7 +309,7 @@ const TITLE: &str = "cmail";
 ///
 /// There is no Reload while loading, so egui drops its focus: `refocus` remembers a
 /// reload pressed from the keyboard and gives the focus back when Reload returns.
-fn view(ui: &mut egui::Ui, state: &State, refocus: &mut bool) -> bool {
+fn view(ui: &mut egui::Ui, state: &State, header: &Header, refocus: &mut bool) -> bool {
     ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |window| window.set_label(TITLE));
     let (heading, status) = match state {
         State::Loading => (TITLE, "Loading addresses…".to_owned()),
@@ -157,6 +328,12 @@ fn view(ui: &mut egui::Ui, state: &State, refocus: &mut bool) -> bool {
         node.set_live(Live::Polite);
     });
     ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Configuration file: {}", header.config.display()));
+        for (name, set) in &header.tokens {
+            ui.label(format!("{name}: {}", if *set { "set" } else { "not set" }));
+        }
+    });
     match state {
         State::Loading => return false,
         State::Failed(_) => {}
@@ -268,6 +445,9 @@ fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Box<
 }
 
 fn main() {
+    // First, while this is the only thread: removing a variable races with any other thread
+    // that reads the environment.
+    drop_exported_settings();
     let usage_error = |error: String| -> ! {
         eprintln!("cmail-app: {error}\n\n{USAGE}");
         std::process::exit(2);
@@ -277,17 +457,24 @@ fn main() {
         println!("{USAGE}");
         return;
     }
+    if args.version {
+        println!("cmail-app {}", cmail::VERSION);
+        return;
+    }
     let checking = args.screenshot.is_some();
-    let check_api =
-        checking.then(|| loopback(std::env::var("CMAIL_CF_API").ok()).unwrap_or_else(|error| usage_error(error)));
-    let cli = Cli { program: args.cmail.unwrap_or_else(default_cmail), config: args.config, check_api };
-    let outcome = Outcome::default();
+    if checking {
+        loopback(std::env::var("CMAIL_CF_API").ok()).unwrap_or_else(|error| usage_error(error));
+    }
+    let config = args.config.unwrap_or_else(config::default_path);
+    let (outcome, workers) = (Outcome::default(), Workers::default());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("cmail").with_inner_size([720.0, 420.0]),
         ..Default::default()
     };
-    let for_app = outcome.clone();
-    let app = move |cc: &eframe::CreationContext<'_>| App::new(&cc.egui_ctx, cli, args.screenshot, for_app);
+    let (for_app, workers_for_app) = (outcome.clone(), workers.clone());
+    let app = move |cc: &eframe::CreationContext<'_>| {
+        App::new(&cc.egui_ctx, config, workers_for_app, args.screenshot, for_app)
+    };
     let ran = startup::catch_startup(|started| {
         let app = move |cc: &eframe::CreationContext<'_>| {
             started();
@@ -295,6 +482,7 @@ fn main() {
         };
         eframe::run_native("cmail", options, Box::new(app))
     });
+    workers.finish();
     let result = match ran {
         Err(error) => Err(error),
         Ok(Err(error)) => Err(format!("could not open the window: {error}")),
@@ -322,10 +510,94 @@ mod tests {
         parse_args(list.iter().map(|arg| arg.to_string()))
     }
 
+    /// The environment is one per process and tests run in threads: tests that change it take
+    /// turns, and leave no exported setting behind.
+    pub fn environment() -> Environment {
+        static ENVIRONMENT: Mutex<()> = Mutex::new(());
+        Environment(ENVIRONMENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    pub struct Environment(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            drop_exported_settings();
+            std::env::remove_var("CMAIL_CF_API");
+        }
+    }
+
+    /// A directory of its own for one test, deleted after it.
+    pub struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        pub fn new() -> TempDir {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!("cmail-app-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+
+        /// A private configuration file with `text` in it.
+        pub fn config(&self, text: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.0.join("config.env");
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Prompts for an operation that must ask nothing.
+    pub struct Silent;
+
+    impl cmail::prompt::Prompts for Silent {
+        fn confirm(&self, question: &str) -> bool {
+            panic!("asked {question}")
+        }
+        fn type_phrase(&self, question: &str, _phrase: &str) -> Option<String> {
+            panic!("asked {question}")
+        }
+        fn choose(&self, question: &str, _options: &[String]) -> Option<usize> {
+            panic!("asked {question}")
+        }
+        fn ask(&self, question: &str, _secret: bool) -> Option<String> {
+            panic!("asked {question}")
+        }
+        fn pause(&self) -> bool {
+            panic!("paused")
+        }
+        fn wait(&self, wait: &cmail::prompt::Wait<'_>) -> cmail::prompt::Waited {
+            panic!("waited for {}", wait.label)
+        }
+        fn open_link(&self, url: &str) {
+            panic!("opened {url}")
+        }
+        fn progress(&self, _event: cmail::prompt::Progress<'_>) {}
+    }
+
+    fn header() -> Header {
+        let tokens = vec![("Cloudflare token", true), ("Sending token", false), ("GoDaddy token", false)];
+        Header { config: "/home/me/.config/cmail/.env".into(), tokens }
+    }
+
+    /// Every name and value in the accessibility tree.
+    fn tree_text<State>(window: &Harness<'_, State>) -> Vec<String> {
+        let nodes = window.root().children_recursive().map(|node| node.accesskit_node());
+        nodes.flat_map(|node| [node.label(), node.value()]).flatten().map(|text| text.to_string()).collect()
+    }
+
     /// The window's widgets are found by the names a screen reader gets from AccessKit.
     fn window(state: State) -> Harness<'static> {
         let mut harness = Harness::new_ui(move |ui| {
-            view(ui, &state, &mut false);
+            view(ui, &state, &header(), &mut false);
         });
         harness.run();
         harness
@@ -333,7 +605,7 @@ mod tests {
 
     #[test]
     fn the_window_shows_every_address_of_the_domain() {
-        let window = window(State::Loaded(list::parse(list::tests::SAMPLE.as_bytes()).unwrap()));
+        let window = window(State::Loaded(list::tests::parse(list::tests::SAMPLE)));
         for text in [
             "example.com",
             "4 addresses, 3 enabled",
@@ -354,7 +626,7 @@ mod tests {
 
     #[test]
     fn a_long_list_scrolls_from_the_keyboard() {
-        let mut listing = list::parse(list::tests::SAMPLE.as_bytes()).unwrap();
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
         let row = |n| list::Row { address: format!("a{n}@example.com"), target: "drop".into(), enabled: true };
         listing.rows = (0..60).map(row).collect();
         let mut window = window(State::Loaded(listing));
@@ -376,7 +648,7 @@ mod tests {
 
     #[test]
     fn long_destinations_wrap_so_the_status_stays_in_the_window() {
-        let mut listing = list::parse(list::tests::SAMPLE.as_bytes()).unwrap();
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
         let long = "firstname.lastname@example.net (unregistered), other.lastname@example.net (unregistered)";
         listing.rows[0].target = long.into();
         let mut window = window(State::Loaded(listing));
@@ -394,7 +666,7 @@ mod tests {
     fn a_domain_without_a_catch_all_says_it_is_not_configured() {
         let json = list::tests::SAMPLE
             .replace(r#""catch_all":{"enabled":false,"actions":[{"type":"drop","value":[]}]}"#, r#""catch_all":null"#);
-        let listing = list::parse(json.as_bytes()).unwrap();
+        let listing = list::tests::parse(&json);
         assert_eq!(listing.catch_all, None);
         let window = window(State::Loaded(listing));
         let row = |text| window.get_by_label(text).rect().center().y;
@@ -408,7 +680,7 @@ mod tests {
 
     #[test]
     fn a_single_address_is_counted_in_the_singular() {
-        let mut listing = list::parse(list::tests::SAMPLE.as_bytes()).unwrap();
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
         listing.rows.truncate(1);
         let window = window(State::Loaded(listing));
         window.get_by_label("1 address, 1 enabled");
@@ -418,16 +690,9 @@ mod tests {
     #[test]
     fn a_forward_without_a_destination_says_so() {
         let json = list::tests::SAMPLE.replace(r#"{"email":"owner@example.net","state":"verified"}"#, "");
-        let window = window(State::Loaded(list::parse(json.as_bytes()).unwrap()));
+        let window = window(State::Loaded(list::tests::parse(&json)));
         let row = |text| window.get_by_label(text).rect().center().y;
         assert_eq!(row("hello@example.com"), row("forward (no destination)"));
-    }
-
-    #[test]
-    fn a_cli_that_fails_silently_still_explains_itself() {
-        let message = list::load(&Cli { program: "false".into(), config: None, check_api: None }).unwrap_err();
-        assert_eq!(message, "cmail list failed (exit status: 1)");
-        window(State::Failed(message.clone())).get_by_label(&message);
     }
 
     #[test]
@@ -435,7 +700,7 @@ mod tests {
         // Only characters the bundled fonts can draw: the harness fails on a missing glyph.
         let name = r#"Zoë's "sales" <b>&amp;</b> Ünïcødé"#;
         let json = list::tests::SAMPLE.replace("odd rule", &name.replace('"', "\\\""));
-        let window = window(State::Loaded(list::parse(json.as_bytes()).unwrap()));
+        let window = window(State::Loaded(list::tests::parse(&json)));
         window.get_by_label(&format!("custom matcher ({name})"));
     }
 
@@ -449,7 +714,7 @@ mod tests {
     #[test]
     fn reload_is_reported_once_per_click() {
         let mut window = Harness::new_ui_state(
-            |ui, clicks: &mut u32| *clicks += view(ui, &State::Failed("offline".into()), &mut false) as u32,
+            |ui, clicks: &mut u32| *clicks += view(ui, &State::Failed("offline".into()), &header(), &mut false) as u32,
             0,
         );
         window.get_by_label("Reload").click();
@@ -461,7 +726,7 @@ mod tests {
     fn app(state: State) -> Harness<'static, (State, bool)> {
         let mut harness = Harness::new_ui_state(
             |ui, (state, refocus): &mut (State, bool)| {
-                if view(ui, state, refocus) {
+                if view(ui, state, &header(), refocus) {
                     *state = State::Loading;
                 }
             },
@@ -472,7 +737,7 @@ mod tests {
     }
 
     fn sample() -> Listing {
-        list::parse(list::tests::SAMPLE.as_bytes()).unwrap()
+        list::tests::parse(list::tests::SAMPLE)
     }
 
     #[test]
@@ -576,11 +841,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_never_falls_back_to_the_real_cli_or_config() {
+    fn a_check_never_falls_back_to_the_real_config_or_cloudflare() {
         assert!(args(&["--screenshot", "x.png"]).is_err());
-        assert!(args(&["--screenshot", "x.png", "--cmail", "c"]).is_err());
-        assert!(args(&["--screenshot", "x.png", "--config", "f"]).is_err());
-        assert!(args(&["--screenshot", "x.png", "--config", "f", "--cmail", "c"]).is_ok());
+        assert!(args(&["--screenshot", "x.png", "--config", "f"]).is_ok());
         for api in ["", "https://api.cloudflare.com/client/v4", "http://127.0.0.1:9@example.com/", "http://10.0.0.1:9"]
         {
             assert!(loopback(Some(api.into())).is_err(), "{api}");
@@ -593,6 +856,114 @@ mod tests {
     fn arguments() {
         assert!(args(&["--config"]).is_err());
         assert!(args(&["--wat"]).is_err());
+        assert!(args(&["--cmail", "cmail"]).is_err(), "the app runs no cmail program");
         assert_eq!(args(&[]), Ok(Args::default()));
+        for version in ["--version", "-V"] {
+            assert_eq!(args(&[version]), Ok(Args { version: true, ..Args::default() }));
+        }
+    }
+
+    #[test]
+    fn exported_settings_are_dropped_and_other_variables_kept() {
+        let _environment = environment();
+        for key in ["DOMAIN", "CLOUDFLARE_API_TOKEN", "SAVED_INBOXES", "CMAIL_CONFIG", "ENV_FILE"] {
+            std::env::set_var(key, "exported");
+        }
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        drop_exported_settings();
+        for key in config::KEYS.into_iter().chain(["CMAIL_CONFIG", "ENV_FILE"]) {
+            assert_eq!(std::env::var_os(key), None, "{key}");
+        }
+        assert_eq!(std::env::var("CMAIL_CF_API").as_deref(), Ok("http://127.0.0.1:9"));
+    }
+
+    #[test]
+    fn the_header_says_which_tokens_are_set_and_never_shows_one() {
+        let directory = TempDir::new();
+        let token = "synthetic-token-7f3a";
+        let path = directory.config(&format!("DOMAIN=example.com\nCLOUDFLARE_API_TOKEN={token}\nGDDY_PAT=\n"));
+        let header = Header::read(&path);
+        let mut window = Harness::new_ui(move |ui| {
+            view(ui, &State::Loaded(list::tests::parse(list::tests::SAMPLE)), &header, &mut false);
+        });
+        window.run();
+        window.get_by_label(&format!("Configuration file: {}", path.display()));
+        for text in ["Cloudflare token: set", "Sending token: not set", "GoDaddy token: not set"] {
+            window.get_by_label(text);
+        }
+        let texts = tree_text(&window);
+        assert!(texts.iter().all(|text| !text.contains(token)), "{texts:?}");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_sets_no_token() {
+        let header = Header::read(Path::new("/does/not/exist/cmail.env"));
+        assert_eq!(header.tokens, [("Cloudflare token", false), ("Sending token", false), ("GoDaddy token", false)]);
+    }
+
+    /// A question on screen, and the answer once one is given.
+    fn question(shown: &[&str], kind: Kind) -> Harness<'static, Option<Answer>> {
+        let shown: Vec<String> = shown.iter().map(|line| line.to_string()).collect();
+        let mut typed = String::new();
+        let mut harness = Harness::new_ui_state(
+            move |ui, answer: &mut Option<Answer>| {
+                if let Some(given) = dialog(ui.ctx(), &shown, &kind, &mut typed) {
+                    *answer = Some(given);
+                }
+            },
+            None,
+        );
+        harness.run();
+        harness
+    }
+
+    #[test]
+    fn a_change_is_shown_with_its_question_and_no_is_the_default() {
+        let change = "hello@example.com: owner@example.net -> new@example.net";
+        let ask = || question(&[change], Kind::Confirm("Change where hello@example.com forwards?".into()));
+        let window = ask();
+        window.get_by_label(change);
+        window.get_by_label("Change where hello@example.com forwards?");
+        assert!(window.get_by_label("No").is_focused(), "No must be the default");
+        for (button, answer) in [("No", Answer::No), ("Yes", Answer::Yes)] {
+            let mut window = ask();
+            window.get_by_label(button).click();
+            window.run();
+            assert_eq!(window.state(), &Some(answer), "{button}");
+        }
+        let mut window = ask();
+        window.key_press(egui::Key::Enter);
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::No), "Enter must answer the default");
+        let mut window = ask();
+        window.key_press(egui::Key::Escape);
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::No), "Escape must answer no");
+    }
+
+    #[test]
+    fn a_secret_is_typed_into_a_masked_field() {
+        let secret = "typed-secret-9c2e";
+        let mut window = question(&[], Kind::Ask { question: "Cloudflare API token".into(), secret: true });
+        window.get_by_label("Cloudflare API token");
+        window.get_by_role(Role::PasswordInput).type_text(secret);
+        window.run();
+        let texts = tree_text(&window);
+        assert!(texts.iter().all(|text| !text.contains(secret)), "{texts:?}");
+        window.get_by_label("OK").click();
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::Text(secret.into())));
+    }
+
+    #[test]
+    fn a_choice_answers_with_its_index_and_cancel_with_no() {
+        let options = vec!["work@example.org (verified)".to_string(), "home@example.org (verified)".to_string()];
+        let kind = Kind::Choose { question: "Which inbox should hello@example.com forward to?".into(), options };
+        for (button, answer) in [("home@example.org (verified)", Answer::Pick(1)), ("Cancel", Answer::No)] {
+            let mut window = question(&[], kind.clone());
+            window.get_by_label(button).click();
+            window.run();
+            assert_eq!(window.state(), &Some(answer), "{button}");
+        }
     }
 }

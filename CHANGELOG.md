@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added `cmail app`, which opens the desktop app, `cmail-app`, from next to
+  `cmail` or from `PATH` (#85). On Linux without a display it says so and exits 1;
+  the other commands still work. The app now links the cmail core instead of
+  running `cmail list`, reads only its configuration file and never exported
+  settings such as `DOMAIN`, shows tokens only as set or not set, and asks in a
+  dialog that shows what a change replaces. `cmail-app --version` prints the
+  same version as `cmail --version`; its `--cmail` option is gone.
 - Added a trial desktop window in `desktop/` that shows the addresses of the
   configured domain, as `cmail list` reports them (#75). It is a separate crate
   for trying out egui and is not part of any release; the CLI is unchanged.

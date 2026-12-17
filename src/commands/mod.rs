@@ -1,5 +1,6 @@
 //! One module per command; `dispatch` routes the parsed invocation.
 
+mod app;
 mod config_cmd;
 mod doctor;
 mod domains;
@@ -97,7 +98,7 @@ fn file_note(path: &Path, domain: &str) -> Option<String> {
 fn warn_exported(ui: &Ui, command: Option<&Command>, source: &Source) {
     let overrides = match command {
         Some(Command::Setup(args)) => setup::overrides(source.domain.clone(), args),
-        Some(Command::Domains { .. } | Command::Completion { .. }) => return,
+        Some(Command::Domains { .. } | Command::Completion { .. } | Command::App) => return,
         Some(Command::Config {
             command: Some(ConfigCommand::Init | ConfigCommand::Set { .. } | ConfigCommand::Path),
         }) => return,
@@ -143,6 +144,7 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Sourc
         Command::Config { command: None } => Ok(()),
         Command::Domains { command: Some(sub) } => domains::run(ctx, ui, sub, &path.path),
         Command::Domains { command: None } => Ok(()),
+        Command::App => app::launch(invocation.cli.global.config.as_deref()),
         Command::Completion { shell } => {
             completion(*shell);
             Ok(())

@@ -34,6 +34,9 @@ mod support;
 
 use std::path::PathBuf;
 
+/// The version `cmail --version` and `cmail-app --version` both print.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// First executable named `tool` on PATH (the old `type -P`).
 pub fn find_in_path(tool: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
