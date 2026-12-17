@@ -321,7 +321,8 @@ mod tests {
         let enabled = |enabled: bool| json!({"enabled": enabled, "status": "ready"});
         // example.com is healthy; example.dev's routing and example.org's zone answer 500;
         // example.net's zone is another domain's; example.app's routing gives no state;
-        // example.io is incomplete, its zone pending and its routing disabled.
+        // example.io is incomplete, its zone pending and its routing disabled; example.biz has no
+        // token; example.xyz has no saved zone, and looking it up answers 500.
         routes.insert(format!("GET /zones/{}", id('a')), zone("example.com", "active"));
         routes.insert(format!("GET /zones/{}/email/routing", id('a')), enabled(true));
         routes.insert(format!("GET /zones/{}", id('b')), zone("example.dev", "active"));
@@ -358,10 +359,14 @@ mod tests {
             &format!("DOMAIN=example.io\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={}\n", id('e')),
         );
         private("broken.example", "DOMAIN=other.example\n");
+        private("example.biz", "DOMAIN=example.biz\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\n");
+        private(
+            "example.xyz",
+            "DOMAIN=example.xyz\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\n",
+        );
         let overview = load(&Context::new(&Silent), path).unwrap();
-        let http_500 = |path: &str| {
-            format!("Cloudflare API error: GET /zones/{path} (HTTP 500): non-JSON response: unexpected request")
-        };
+        let http_500 =
+            |path: &str| format!("Cloudflare API error: GET {path} (HTTP 500): non-JSON response: unexpected request");
         let mismatch =
             "zone does not match DOMAIN or returned malformed data; check the configuration file and the Cloudflare dashboard";
         let expected = [
@@ -374,6 +379,7 @@ mod tests {
                 "DOMAIN is other.example, but the file name is for another domain",
             ],
             ["example.app", "ready", "active", "could not read", "Cloudflare returned invalid Email Routing state"],
+            ["example.biz", "incomplete", "not read", "not read", "CLOUDFLARE_API_TOKEN is required"],
             [
                 "example.com",
                 "unused",
@@ -381,7 +387,13 @@ mod tests {
                 "not read",
                 "nothing (the default file is for this domain and is used instead)",
             ],
-            ["example.dev", "ready", "active", "could not read", &http_500(&format!("{}/email/routing", id('b')))],
+            [
+                "example.dev",
+                "ready",
+                "active",
+                "could not read",
+                &http_500(&format!("/zones/{}/email/routing", id('b'))),
+            ],
             [
                 "example.io",
                 "incomplete",
@@ -390,12 +402,14 @@ mod tests {
                 "DEST_EMAIL is required; the zone is pending; Email Routing is disabled",
             ],
             ["example.net", "ready", "could not read", "not read", mismatch],
-            ["example.org", "ready", "could not read", "not read", &http_500(&id('c'))],
+            ["example.org", "ready", "could not read", "not read", &http_500(&format!("/zones/{}", id('c')))],
+            ["example.xyz", "ready", "could not read", "not read", &http_500("/zones?name=example.xyz")],
         ];
         assert_eq!(shown(&overview), expected.map(|row| row.map(String::from)));
-        assert_eq!(overview.summary(), "8 domains, 6 need attention");
+        assert_eq!(overview.summary(), "10 domains, 8 need attention");
         let requests = requests.lock().unwrap();
         assert!(requests.iter().all(|request| request.starts_with("GET ")), "{requests:?}");
+        assert!(requests.iter().all(|request| !request.contains("example.biz")), "{requests:?}");
         // Routing is never read from a zone that failed, or that is another domain's.
         for zone in [id('c'), id('d')] {
             assert!(!requests.contains(&format!("GET /zones/{zone}/email/routing")), "{requests:?}");
