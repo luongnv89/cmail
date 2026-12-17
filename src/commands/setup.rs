@@ -58,10 +58,21 @@ fn recovery(trail: &Trail) -> String {
     )
 }
 
+/// The recovery guide of this run. Its commands need --config for a domain's own file.
+fn stopped(trail: &Trail, ui: &Ui) -> String {
+    let guide = recovery(trail);
+    match ui.options.program.as_str() {
+        "cmail" => guide,
+        program => {
+            format!("{guide}This domain has its own configuration file. In the commands above, use: {program}\n")
+        }
+    }
+}
+
 pub fn setup(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Result<()> {
     ctx.step_silently("Configuration file");
     let trail = Arc::clone(ctx.trail());
-    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&recovery(&trail)))));
+    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&stopped(&trail, ui)))));
     let result = run(ctx, ui, path, args);
     ui.on_interrupt(None);
     match result {
@@ -69,7 +80,7 @@ pub fn setup(ctx: &Context<'_>, ui: &Ui, path: PathBuf, args: &SetupArgs) -> Res
         Err(error @ Error::Usage(_)) => Err(error),
         Err(error) => {
             let code = ui.report(&error);
-            ctx.text(&recovery(ctx.trail()));
+            ctx.text(&stopped(ctx.trail(), ui));
             Err(Error::Exit(if matches!(code, 2 | 3 | 130 | 143) { code } else { 1 }))
         }
     }

@@ -8,6 +8,14 @@
 - Added a trial Homebrew formula, `packaging/homebrew/cmail-trial.rb`, that
   installs the CLI and the trial window together (#76). It is not published;
   `desktop/README.md` has the install times, macOS behaviour and Linux libraries.
+- Each further domain can have a configuration file of its own,
+  `~/.config/cmail/domains/<domain>.env`, in the same format as the default one
+  (#82). `setup`, `list` and `forward` use it when you pass `--domain`; other
+  commands need `--config`. An existing `.env` stays the default and needs no change.
+- Programs that change the same configuration file at the same time no longer
+  lose each other's changes (#82). For example, two `cmail forward --save` runs
+  could lose an inbox. The cmail-setup skill's `set_config.py` waits in the same
+  way; cmail 0.7.0 and older do not.
 
 ## v0.7.0 — 2026-12-16
 

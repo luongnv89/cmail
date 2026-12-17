@@ -5,7 +5,7 @@
 //! refuse in between (the command line does, without a terminal).
 
 use crate::cloudflare::{destination, destination_state, nonempty_str, rules_for, Cf};
-use crate::config::{self, Config, Overrides};
+use crate::config::{self, Config, Locked, Overrides};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Input, Problem, Result, Step};
 use crate::prompt::Prompts;
@@ -179,9 +179,8 @@ fn save(
     run: &Run<'_>,
 ) -> Result<()> {
     let address = run.address;
-    let file = config::read_file(&config.path)?;
-    let value = file.iter().find(|(k, _)| k == "SAVED_INBOXES").map(|(_, v)| v.as_str()).unwrap_or_default();
-    let Some(mut entries) = config::parse_saved(value) else {
+    let locked = config.lock()?; // until the new list is saved, so no other save is lost
+    let Some(mut entries) = config::parse_saved(locked.get("SAVED_INBOXES")) else {
         return config_error("SAVED_INBOXES has an invalid value");
     };
     let index = match entries.iter().position(|(a, _)| a.eq_ignore_ascii_case(address)) {
@@ -201,6 +200,7 @@ fn save(
         inboxes.push(inbox.to_string());
     }
     if inboxes.len() == original_len {
+        drop(locked);
         run.ctx.result(&format!("{inbox} is already saved for {address}; nothing changed."));
         if !old_savable {
             run.ctx.warn(&unsavable(old, run));
@@ -209,7 +209,7 @@ fn save(
     }
     *key = address.to_ascii_lowercase();
     let inboxes = inboxes.clone();
-    if config.set("SAVED_INBOXES", &config::format_saved(&entries)).is_err() {
+    if config.save(locked, &[("SAVED_INBOXES", &config::format_saved(&entries))]).is_err() {
         return die(Problem::new(format!("could not save the inbox in {}", config.path.display()))
             .next(" — ", "check file permissions and disk space")
             .then("; nothing was changed"));
@@ -466,7 +466,7 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
         run.ctx.warn("could not reread the configuration; DEST_EMAIL was not updated");
         return;
     };
-    let field = |key: &str| saved.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
+    let field = |key: &str| config::value_of(&saved, key).to_string();
     let (file_domain, file_addresses, file_dest) =
         (field("DOMAIN").to_ascii_lowercase(), field("ADDRESSES"), field("DEST_EMAIL"));
     let domain = config.get("DOMAIN").to_string();
@@ -521,8 +521,16 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
             "the configuration cannot hold {dest}, so DEST_EMAIL stays {shown}. {cmail} setup needs every configured address to forward to DEST_EMAIL, so it will stop until they forward to an inbox the configuration can hold"
         ));
     } else if !file_dest.eq_ignore_ascii_case(dest) {
-        config.put("DOMAIN", &file_domain);
-        match config.set("DEST_EMAIL", dest) {
+        // Save it only if what it was decided from is still there.
+        let same = |now: &Locked| ["DOMAIN", "ADDRESSES", "DEST_EMAIL"].iter().all(|key| now.get(key) == field(key));
+        let stored = config.lock().and_then(|now| {
+            if same(&now) {
+                config.save(now, &[("DEST_EMAIL", dest)])
+            } else {
+                config_error("the configuration changed in the meantime")
+            }
+        });
+        match stored {
             Ok(()) if switched && changed["enabled"] != true => {
                 run.ctx.done(&format!("saved DEST_EMAIL={dest}: the rule for {address} remains disabled"))
             }
