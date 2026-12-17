@@ -110,7 +110,9 @@ a Rust that came with the trial.
 Both programs were installed this way on macOS 27.3 (Apple silicon, by hand on one
 Mac, not in CI) and in Ubuntu 22.04 and 24.04 arm64 containers. On all three
 `brew test` passed, and the window opened and loaded the offline fixture. Not tried:
-x86_64.
+x86_64. There the linker leaves programs unsigned, so the formula signs `cmail` before
+the bundle (#110). That was checked with unsigned x86_64 programs on Apple silicon,
+not on an Intel Mac.
 
 ### Install time
 
@@ -153,7 +155,7 @@ No. It opened without a warning every time, from the terminal and with `open`.
 | Check | Result |
 |---|---|
 | Quarantine attribute (`xattr -lr`) | None. macOS marks downloads with it, not programs built on the Mac |
-| Signature (`codesign`) | Ad hoc, no developer named; valid, because the formula signs the bundle. Unsigned, the bundle fails `codesign --verify` but opened all the same |
+| Signature (`codesign`) | Ad hoc, no developer named; valid, because the formula signs `cmail` and then the bundle, and `brew test` checks it. Unsigned, the bundle fails `codesign --verify` but opened all the same |
 | Gatekeeper (`spctl --assess`) | Rejected: the app is not notarized. This did not stop it from opening |
 | Started from the terminal, and with `open` | Opens; with `open`, the window list was also checked and had no system dialog |
 | Double-clicked in Finder by a person | **Not verified**. `open -R` instead of `open` above shows it in Finder |
