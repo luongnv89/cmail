@@ -166,6 +166,13 @@ pub struct Form {
     refocus: bool,
     /// A change has just ended: scroll its outcome into view.
     reveal: bool,
+    /// A change was refused or cancelled and its field stays open: the field gets the keyboard back,
+    /// and the refusal is read with it.
+    refused: Option<&'static str>,
+    /// Give the field the keyboard on the next frame; the outcome is scrolled to instead of the field.
+    refocus_field: bool,
+    /// An import has just ended: Import gets the keyboard back, or the field when nothing was imported.
+    refocus_import: bool,
 }
 
 impl Form {
@@ -181,6 +188,9 @@ impl Form {
         }
         self.reveal = true;
         self.refocus = !settings.import && self.editing.is_none();
+        self.refused = if settings.import { None } else { self.editing.as_ref().map(|(key, _)| *key) };
+        self.refocus_field = self.refused.is_some();
+        self.refocus_import = settings.import;
     }
 }
 
@@ -250,6 +260,7 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
                     ],
                 );
                 if clicked {
+                    form.refused = None;
                     form.editing = Some((setting.key, setting.start.clone()));
                     form.opened = Some(setting.key);
                     form.focus = true;
@@ -278,7 +289,15 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
         ui.ctx().accesskit_node_builder(field.id, |node| node.set_description(error.as_str()));
         live(ui, error);
     }
-    if ui.button("Import").clicked() {
+    let button = ui.button("Import");
+    if std::mem::take(&mut form.refocus_import) {
+        if settings.changed() {
+            button.request_focus();
+        } else {
+            field.request_focus();
+        }
+    }
+    if button.clicked() {
         match paths(&form.import) {
             Ok(sources) => {
                 form.import_error = None;
@@ -325,6 +344,13 @@ fn change(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<Act
         // egui does not scroll to a field that gets the keyboard; it may open below the window.
         field.request_focus();
         field.scroll_to_me(Some(egui::Align::Center));
+    }
+    if std::mem::take(&mut form.refocus_field) {
+        field.request_focus();
+    }
+    if let (Some(Err(message)), false, true) = (&settings.outcome, settings.import, form.refused == Some(key)) {
+        let refusal = format!("Not saved: {message}");
+        ui.ctx().accesskit_node_builder(field.id, |node| node.set_description(refusal.as_str()));
     }
     let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     let (save, cancel) = ui.horizontal(|ui| (ui.button("Save").clicked(), ui.button("Cancel").clicked())).inner;
@@ -741,6 +767,59 @@ mod tests {
         window.get_by_label("Updated DEST_EMAIL (value hidden).");
         assert_eq!(window.query_all_by_role(Role::TextInput).count(), 0, "the field goes once saved");
         assert!(window.get_by_label("Change DEST_EMAIL").is_focused(), "after a saved change");
+    }
+
+    #[test]
+    fn a_refused_or_cancelled_change_gives_the_keyboard_back_to_its_open_field() {
+        let directory = TempDir::new();
+        let path = file(&directory);
+        let mut window = app(&path, egui::vec2(900.0, 1000.0));
+        window.get_by_label("Change DOMAIN").click();
+        window.run();
+        window.get_by_role(Role::TextInput).type_text("..");
+        window.run();
+        window.key_press(egui::Key::Enter);
+        window.run();
+        end(&mut window, &path, None);
+        let field = window.get_by_role(Role::TextInput);
+        assert!(field.is_focused(), "after Enter with an invalid value");
+        let refusal = "Not saved: DOMAIN has invalid input";
+        assert_eq!(field.accesskit_node().description().as_deref(), Some(refusal), "read with the field");
+
+        window.get_by_label("Change DEST_EMAIL").click();
+        window.run();
+        let field = window.get_by_role(Role::TextInput);
+        assert_eq!(field.accesskit_node().description(), None, "the refusal is about another setting");
+        field.type_text(".au");
+        window.run();
+        window.get_by_label("Save").click();
+        window.run();
+        end(&mut window, &path, Some(Answer::No));
+        let field = window.get_by_role(Role::TextInput);
+        assert!(field.is_focused(), "after No on a public value");
+        assert_eq!(field.accesskit_node().description().as_deref(), Some("Not saved: cancelled — nothing was changed"));
+    }
+
+    #[test]
+    fn an_import_gives_the_keyboard_back_to_import_or_to_its_field() {
+        let (directory, sources) = (TempDir::new(), TempDir::new());
+        let path = file(&directory);
+        let org = source(&sources, ".env-example.org", "DOMAIN=example.org\n", 0o600);
+        let mut window = app(&path, egui::vec2(900.0, 1000.0));
+        window.get_by_role(Role::MultilineTextInput).focus();
+        window.run();
+        window.get_by_role(Role::MultilineTextInput).type_text(&org.display().to_string());
+        window.run();
+        window.get_by_label("Import").click();
+        window.run();
+        end(&mut window, &path, Some(Answer::No));
+        assert!(window.get_by_role(Role::MultilineTextInput).is_focused(), "after No, so the files can be put right");
+
+        window.get_by_label("Import").click();
+        window.run();
+        end(&mut window, &path, Some(Answer::Yes));
+        window.get_by_label("These are copies; the original files are unchanged.");
+        assert!(window.get_by_label("Import").is_focused(), "after an import");
     }
 
     #[test]
