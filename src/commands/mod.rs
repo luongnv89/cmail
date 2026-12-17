@@ -2,6 +2,7 @@
 
 mod config_cmd;
 mod doctor;
+mod domains;
 mod forward;
 mod notify;
 mod sending;
@@ -19,6 +20,9 @@ use std::path::PathBuf;
 /// a domain's own file, because the same command without it would use the default file; a file the
 /// user chose is repeated only by forward.
 pub fn select(cli: &cli::Cli) -> (PathBuf, String) {
+    if let Some(Command::Domains { .. }) = &cli.command {
+        return (config::default_path(), "cmail".into()); // it manages the files there, whatever file is chosen
+    }
     let chosen = cli.global.config.as_deref();
     let with = |path: &str| format!("cmail --config {}", cmail::forward::quoted(path));
     let domain = match &cli.command {
@@ -52,6 +56,8 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: PathB
         Command::Notify(args) => notify::notify(ctx, ui, path, args),
         Command::Config { command: Some(sub) } => config_cmd::run(ui, sub, path),
         Command::Config { command: None } => Ok(()),
+        Command::Domains { command: Some(sub) } => domains::run(ctx, ui, sub, &path),
+        Command::Domains { command: None } => Ok(()),
         Command::Completion { shell } => {
             completion(*shell);
             Ok(())

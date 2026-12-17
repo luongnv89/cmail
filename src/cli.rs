@@ -46,6 +46,23 @@ and mail sent as @DOMAIN through other services (such as Gmail Send-as) then
 bounces. --dmarc none makes you add a p=none record by hand first; cmail waits
 for it in public DNS and never onboards while it is missing.";
 
+const DOMAINS_ABOUT: &str = "\
+Manage the configuration files on this computer: the default one and one for
+each further domain, ~/.config/cmail/domains/<domain>.env. setup, list and
+forward use a domain's own file with --domain. Never contacts Cloudflare.";
+
+const DOMAINS_IMPORT_ABOUT: &str = "\
+Copy existing configuration files, such as .env-example.org from a checkout,
+each to the file for its own DOMAIN. All files are checked first, and nothing
+is imported if one cannot be. A file need not have mode 600; its copy does. The
+original files are not changed, and no existing configuration is replaced.";
+
+const DOMAINS_REMOVE_ABOUT: &str = "\
+Delete a domain's own configuration file, with the tokens saved in it. Only
+that file is deleted: nothing changes at Cloudflare, so the domain keeps
+forwarding mail. The default configuration file is never deleted. Asks first;
+without a terminal, add --yes.";
+
 const NOTIFY_ABOUT: &str = "\
 Send a plain-text message through Cloudflare Email Sending to your own verified
 destination inbox (default: DEST_EMAIL) from LOCAL@DOMAIN, using CF_SENDING_TOKEN.
@@ -183,6 +200,12 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ConfigCommand>,
     },
+    /// Manage one configuration file per domain
+    #[command(long_about = DOMAINS_ABOUT)]
+    Domains {
+        #[command(subcommand)]
+        command: Option<DomainsCommand>,
+    },
     /// Print bash, zsh, or fish completions
     #[command(
         long_about = "Print a completion script.\n  bash: cmail completion bash > ~/.local/share/bash-completion/completions/cmail\n  zsh:  cmail completion zsh > \"${fpath[1]}/_cmail\"\n  fish: cmail completion fish > ~/.config/fish/completions/cmail.fish"
@@ -296,6 +319,35 @@ pub enum ConfigCommand {
     },
     /// Print the selected configuration path without creating it
     Path,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DomainsCommand {
+    /// List the configuration files and whether each is ready
+    List,
+    /// Create a private configuration file for a domain; preserve an existing one
+    Add {
+        /// Domain name, such as example.org
+        #[arg(value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+    },
+    /// Copy existing configuration files, such as .env-example.org
+    #[command(long_about = DOMAINS_IMPORT_ABOUT)]
+    Import {
+        /// Files to copy; each names its domain in DOMAIN
+        #[arg(value_name = "FILE", required = true)]
+        files: Vec<std::path::PathBuf>,
+    },
+    /// Delete a domain's configuration file; changes nothing at Cloudflare
+    #[command(long_about = DOMAINS_REMOVE_ABOUT)]
+    Remove {
+        /// Domain whose file is deleted
+        #[arg(value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
+        domain: String,
+        /// Delete without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 /// Everything commands need from the command line, after cross-option checks.
@@ -432,6 +484,11 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
         return Parsed::Done(0, None);
     }
 
+    if let Some(Command::Domains { command: None }) = command {
+        let _ = cmd.find_subcommand_mut("domains").expect("domains").print_help();
+        return Parsed::Done(0, None);
+    }
+
     let json = match cli.global.format {
         Some(format) => format == Format::Json,
         None => match std::env::var("CMAIL_FORMAT").unwrap_or_default().as_str() {
@@ -457,6 +514,9 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
     let verbose = cli.global.verbose || (env_verbose && !cli.global.quiet);
     let quiet = cli.global.quiet || (env_quiet && !cli.global.verbose);
 
+    if cli.global.config.is_some() && matches!(command, Some(Command::Domains { .. })) {
+        return fail("domains works on the default configuration and the files in domains/ beside it, not on --config");
+    }
     if let Some(Command::Config { command: Some(ConfigCommand::Set { value, stdin, .. }) }) = command {
         if !stdin && value.is_none() {
             return fail("config set needs KEY and VALUE, or KEY --stdin");
@@ -479,10 +539,11 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
                     | Command::Sending { command: Some(SendingCommand::Enable(_)) }
                     | Command::Notify(_)
                     | Command::Config { command: Some(ConfigCommand::Show | ConfigCommand::Check) }
+                    | Command::Domains { .. }
             )
         );
         if !allowed {
-            return fail("JSON is available for status, list, doctor, notify, config show/check, setup --dry-run, and sending enable --dry-run");
+            return fail("JSON is available for status, list, doctor, notify, domains, config show/check, setup --dry-run, and sending enable --dry-run");
         }
     }
     Parsed::Run(Box::new(Invocation { cli, json, timeout, verbose, quiet, command_path }))

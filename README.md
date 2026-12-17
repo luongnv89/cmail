@@ -150,6 +150,7 @@ forwarding is separate.
 | `cmail sending enable [--dmarc auto\|none\|reject] [--dry-run]` | Onboard the domain to free Cloudflare Email Sending with a separate sending-only token; shows the DNS records and DMARC outcome and asks before writing. Never edits DNS: with `--dmarc none` you add `_dmarc` by hand first |
 | `cmail notify [MESSAGE] [--stdin] [--subject TEXT] [--to EMAIL] [--from LOCAL]` | Send a plain-text message to your own verified inbox (default `DEST_EMAIL`) with `CF_SENDING_TOKEN`; never prompts, so cron can run it. With `CLOUDFLARE_API_TOKEN` set, refuses an unverified or unregistered recipient before sending; without it, cmail warns and sends, and Cloudflare's Workers Free plan refuses an unverified recipient (HTTP 403, error code 10208) |
 | `cmail config init\|show\|check\|set\|path` | Manage the private configuration |
+| `cmail domains list\|add\|import\|remove` | Manage one configuration file per domain: list them, create one, copy existing files such as `.env-example.org`, or delete one. Never contacts Cloudflare |
 | `cmail completion bash\|zsh\|fish` | Print a shell completion script |
 
 Every command has `--help`. Global options work before or after the command:
@@ -157,7 +158,7 @@ Every command has `--help`. Global options work before or after the command:
 `--no-color`, `--no-browser`, `--timeout SECONDS`.
 
 **Output.** On a terminal, reports are drawn as boxes in a btop-inspired style.
-When piped, `status`, `list`, `doctor` and `config show` print tab-separated
+When piped, `status`, `list`, `doctor`, `domains list` and `config show` print tab-separated
 records (one per line, no header) for tools like `cut` and `awk`. For scripts,
 prefer `--format json` (`{schema_version, command, data}`), which is stable.
 `NO_COLOR` or `--no-color` turns color off; `FORCE_COLOR=1` forces styling.
@@ -184,14 +185,20 @@ Each further domain can have a file of its own in the same format,
 `~/.config/cmail/domains/<domain>.env`, with its own token and settings:
 
 ```bash
-cfg=~/.config/cmail/domains/example.org.env
-cmail --config "$cfg" config init
+cmail domains add example.org                 # creates the file
 cmail setup --domain example.org              # uses that file, because it exists
 cmail list --domain example.org
+cmail domains import .env-example.net         # or copy a file you already have
+cmail domains list                            # every file, and whether it is ready
+cmail domains remove example.net              # deletes the file; asks first
 ```
 
+`import` accepts a file with any mode and makes a private copy; the original stays as
+it is. `remove` deletes only the local file: nothing changes at Cloudflare, and mail is
+still forwarded.
+
 `setup`, `list` and `forward` use the domain's file when you pass `--domain`; the
-other commands need `--config "$cfg"`. Without `--domain`, or when the default file is
+other commands need `--config` with its path. Without `--domain`, or when the default file is
 for the same domain, cmail uses the default file, so an existing `.env` keeps working
 as it is. A file chosen with `--config`, `CMAIL_CONFIG` or `ENV_FILE` always goes first.
 

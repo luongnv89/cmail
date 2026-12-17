@@ -84,7 +84,7 @@ fn setting_cell(mode: &Mode, key: &str, value: &str, secret: bool) -> Line {
 }
 
 /// `~` for the home directory, so the file name is what the footer keeps.
-fn shown_path(path: &str, home: &str) -> String {
+pub(super) fn shown_path(path: &str, home: &str) -> String {
     let path = clean(path, false);
     match path.strip_prefix(home) {
         Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
