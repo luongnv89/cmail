@@ -95,7 +95,7 @@ impl Drop for GoDaddy {
 
 fn failure(result: Result<Config, Stopped>) -> String {
     match result {
-        Err(Stopped::Failed(Error::Fail(message))) => message,
+        Err(Stopped::Failed(Error::Fail(message))) => message.message,
         other => panic!("expected a failure, got {other:?}"),
     }
 }

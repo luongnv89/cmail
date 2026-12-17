@@ -5,6 +5,7 @@ mod commands;
 mod term;
 mod terminal;
 mod ui;
+mod wording;
 
 #[cfg(test)]
 #[path = "../tests/support/probe.rs"]
@@ -39,10 +40,11 @@ fn run() -> i32 {
                     quiet: false,
                     no_browser: false,
                     command,
+                    program: "cmail".into(),
                     err: err_mode,
                     out: style::Mode::plain(),
                 };
-                return ui::Ui::new(options).report(&error::Error::Usage(message));
+                return ui::Ui::new(options).report(&error::Error::Usage(message.into()));
             }
             return code;
         }
@@ -53,6 +55,7 @@ fn run() -> i32 {
         quiet: invocation.quiet,
         no_browser: invocation.cli.global.no_browser,
         command: invocation.command_path.clone(),
+        program: commands::program(&invocation.cli),
         err: err_mode,
         out: style::Mode::detect(&env, term::fd_is_tty(1), invocation.json, no_color, term::fd_columns(1)),
     }));

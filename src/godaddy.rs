@@ -2,7 +2,7 @@
 
 use crate::config::{self, Config};
 use crate::context::{Context, SETUP_STEPS};
-use crate::error::{config_error, die, Result};
+use crate::error::{config_error, die, Problem, Result, Step};
 use crate::prompt::confirm_typed;
 use serde_json::Value;
 use std::process::{Command, Stdio};
@@ -63,9 +63,10 @@ pub fn ensure_auth(ctx: &Context<'_>, config: &Config) -> Result<()> {
         ctx.info("no valid credential — starting OAuth (a browser window will open)");
         let (ok, _) = gddy(ctx, config, &["auth", "login", "--env", &env], Io::ToStderr);
         if !ok {
-            return die(format!(
-                "gddy auth login failed — check network/browser access and the correct GoDaddy account; retry gddy auth login --env {env}, then re-run cmail setup. If using a PAT, renew/recreate it for {env} and update GDDY_PAT privately (never paste it into logs)"
-            ));
+            return die(Problem::new("gddy auth login failed")
+                .next(" — ", format!("check network/browser access and the correct GoDaddy account; retry gddy auth login --env {env}, then re-run "))
+                .step(Step::Setup)
+                .and(format!(". If using a PAT, renew/recreate it for {env} and update GDDY_PAT privately (never paste it into logs)")));
         }
     }
     ctx.done("gddy authenticated");
@@ -82,9 +83,9 @@ pub fn pick_domain(ctx: &Context<'_>, config: &mut Config) -> Result<()> {
     let env = config.get("GDDY_ENV").to_string();
     let (ok, out) = gddy(ctx, config, &["domain", "list", "--env", &env, "--json"], Io::Capture);
     if !ok {
-        return die(format!(
-            "could not list GoDaddy domains — check network, account access and gddy auth login --env {env}; renew GDDY_PAT privately if used. Check domains in the GoDaddy dashboard or run gddy domain list --env {env} --json, then re-run cmail setup"
-        ));
+        return die(Problem::new("could not list GoDaddy domains")
+            .next(" — ", format!("check network, account access and gddy auth login --env {env}; renew GDDY_PAT privately if used. Check domains in the GoDaddy dashboard or run gddy domain list --env {env} --json, then re-run "))
+            .step(Step::Setup));
     }
     let names: Option<Vec<String>> = serde_json::from_str::<Value>(&out).ok().and_then(|v| {
         v["data"].as_array().map(|items| {
@@ -103,9 +104,9 @@ pub fn pick_domain(ctx: &Context<'_>, config: &mut Config) -> Result<()> {
         })
     });
     let Some(names) = names else {
-        return die(format!(
-            "could not read GoDaddy domain list — check gddy domain list --env {env} --json and your GoDaddy dashboard; update gddy if its response format changed, then re-run cmail setup"
-        ));
+        return die(Problem::new("could not read GoDaddy domain list")
+            .next(" — ", format!("check gddy domain list --env {env} --json and your GoDaddy dashboard; update gddy if its response format changed, then re-run "))
+            .step(Step::Setup));
     };
     if !names.is_empty() {
         let mut text = String::from("Your GoDaddy domains:\n");
@@ -116,12 +117,15 @@ pub fn pick_domain(ctx: &Context<'_>, config: &mut Config) -> Result<()> {
         ctx.text(&text);
     }
     let Some(value) = ctx.prompts.ask("domain to use", false) else {
-        return die("domain input unavailable — run cmail setup in an interactive terminal, or set DOMAIN in your private config");
+        return die(Problem::new("domain input unavailable")
+            .next(" — ", "run ")
+            .step(Step::AnswerSetup)
+            .and(", or set DOMAIN in your private config"));
     };
     if value.is_empty() {
-        return die(
-            "domain required — set DOMAIN in your private config or enter a domain when re-running cmail setup",
-        );
+        return die(Problem::new("domain required")
+            .next(" — ", "set DOMAIN in your private config or enter a domain when re-running ")
+            .step(Step::Setup));
     }
     if !config::domain_valid(&value) {
         return config_error("DOMAIN must be a domain name without a scheme or path");
@@ -141,21 +145,22 @@ fn maybe_register(ctx: &Context<'_>, config: &Config, domain: &str) -> Result<()
         "could not confirm {domain} in your GoDaddy account — check the dashboard, network and authentication before considering a purchase"
     ));
     if !gddy(ctx, config, &["domain", "available", domain, "--env", &env], Io::ToStderr).0 {
-        return die(format!(
-            "could not check availability for {domain} — check network, gddy auth login --env {env} and the GoDaddy dashboard, then re-run cmail setup; do not purchase until ownership/availability is clear"
-        ));
+        return die(Problem::new(format!("could not check availability for {domain}"))
+            .next(" — ", format!("check network, gddy auth login --env {env} and the GoDaddy dashboard, then re-run "))
+            .step(Step::Setup)
+            .and("; do not purchase until ownership/availability is clear"));
     }
     if !ctx.prompts.confirm("attempt registration via gddy now? (charges your GoDaddy account)") {
-        return die(format!(
-            "registration declined — check whether you already own {domain} in GoDaddy; register it if needed, then set DOMAIN and re-run cmail setup"
-        ));
+        return die(Problem::new("registration declined")
+            .next(" — ", format!("check whether you already own {domain} in GoDaddy; register it if needed, then set DOMAIN and re-run "))
+            .step(Step::Setup));
     }
     let (ok, out) =
         gddy(ctx, config, &["domain", "quote", domain, "--env", &env, "--json", "--fields", "all"], Io::Capture);
     if !ok {
-        return die(format!(
-            "quote failed — check network, authentication for {env} and domain availability. Check GoDaddy orders and domain ownership before retrying any purchase; once resolved, re-run cmail setup"
-        ));
+        return die(Problem::new("quote failed")
+            .next(" — ", format!("check network, authentication for {env} and domain availability. Check GoDaddy orders and domain ownership before retrying any purchase; once resolved, re-run "))
+            .step(Step::Setup));
     }
     let quote: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
     let d = &quote["data"];
@@ -170,7 +175,8 @@ fn maybe_register(ctx: &Context<'_>, config: &Config, domain: &str) -> Result<()
         && agreements_ok
         && nonempty(&d["quoteToken"]);
     if !valid {
-        return die("quote missing price, token, or agreement title/link; inspect gddy domain quote before purchasing");
+        return die(Problem::new("quote missing price, token, or agreement title/link")
+            .next("; ", "inspect gddy domain quote before purchasing"));
     }
     let token = d["quoteToken"].as_str().unwrap().to_string();
     let mut summary = serde_json::Map::new();
@@ -183,13 +189,17 @@ fn maybe_register(ctx: &Context<'_>, config: &Config, domain: &str) -> Result<()
         &format!("purchase {domain} at the quoted price, including fees, and accept the displayed agreements?"),
         domain,
     ) {
-        return die("purchase declined — no purchase requested; check GoDaddy orders/domain ownership, then re-run cmail setup when ready");
+        return die(Problem::new("purchase declined — no purchase requested")
+            .next("; ", "check GoDaddy orders/domain ownership, then re-run ")
+            .step(Step::Setup)
+            .and(" when ready"));
     }
     let args = ["domain", "purchase", "--quote-token", &token, "--agree", "--confirm", "--env", &env];
     if !gddy(ctx, config, &args, Io::Silent).0 {
-        return die(format!(
-            "purchase failed — the outcome may be uncertain; check GoDaddy orders, billing and domain ownership BEFORE retrying purchase to avoid duplicate charges. Check network/authentication for {env}; if purchased, set DOMAIN and re-run cmail setup; otherwise resolve the order or contact GoDaddy support first"
-        ));
+        return die(Problem::new("purchase failed — the outcome may be uncertain")
+            .next("; ", format!("check GoDaddy orders, billing and domain ownership BEFORE retrying purchase to avoid duplicate charges. Check network/authentication for {env}; if purchased, set DOMAIN and re-run "))
+            .step(Step::Setup)
+            .and("; otherwise resolve the order or contact GoDaddy support first"));
     }
     ctx.done(&format!("registered {domain}"));
     Ok(())
@@ -219,14 +229,14 @@ pub fn set_nameservers(ctx: &Context<'_>, config: &Config, nameservers: &[String
     ctx.step_of(5, SETUP_STEPS, &format!("GoDaddy: point {domain} nameservers at Cloudflare"));
     let (ok, out) = gddy(ctx, config, &["domain", "get", &domain, "--env", &env, "--json"], Io::CaptureShowErrors);
     if !ok {
-        return die(format!(
-            "could not verify current nameservers — no change applied; check network, account access and gddy auth login --env {env}. Check GoDaddy dashboard > domain > DNS > Nameservers, or gddy domain get {domain} --env {env} --json, then re-run cmail setup"
-        ));
+        return die(Problem::new("could not verify current nameservers — no change applied")
+            .next("; ", format!("check network, account access and gddy auth login --env {env}. Check GoDaddy dashboard > domain > DNS > Nameservers, or gddy domain get {domain} --env {env} --json, then re-run "))
+            .step(Step::Setup));
     }
     let Some(current) = current_nameservers(&out) else {
-        return die(format!(
-            "could not read current nameservers — no change applied; inspect GoDaddy dashboard > domain > DNS > Nameservers, or gddy domain get {domain} --env {env} --json. Check/update gddy for response-format issues, then re-run cmail setup"
-        ));
+        return die(Problem::new("could not read current nameservers — no change applied")
+            .next("; ", format!("inspect GoDaddy dashboard > domain > DNS > Nameservers, or gddy domain get {domain} --env {env} --json. Check/update gddy for response-format issues, then re-run "))
+            .step(Step::Setup));
     };
     let desired = normalize_nameservers(nameservers);
     let listed = nameservers.join(" ");
@@ -247,12 +257,16 @@ pub fn set_nameservers(ctx: &Context<'_>, config: &Config, nameservers: &[String
     }
     args.extend([domain.as_str(), "--env", env.as_str()]);
     if !ctx.prompts.confirm("apply nameserver change") {
-        return die("aborted before nameserver change — migrate existing DNS records to Cloudflare, then re-run cmail setup when ready");
+        return die(Problem::new("aborted before nameserver change")
+            .next(" — ", "migrate existing DNS records to Cloudflare, then re-run ")
+            .step(Step::Setup)
+            .and(" when ready"));
     }
     if !gddy(ctx, config, &args, Io::Silent).0 {
-        return die(format!(
-            "nameserver update failed — it may still have applied; check GoDaddy dashboard > domain > DNS > Nameservers or gddy domain get {domain} --env {env} --json against the desired nameservers above. Check network/authentication and domain permissions/locks; once resolved, re-run cmail setup (matching nameservers skip the write)"
-        ));
+        return die(Problem::new("nameserver update failed — it may still have applied")
+            .next("; ", format!("check GoDaddy dashboard > domain > DNS > Nameservers or gddy domain get {domain} --env {env} --json against the desired nameservers above. Check network/authentication and domain permissions/locks; once resolved, re-run "))
+            .step(Step::Setup)
+            .and(" (matching nameservers skip the write)"));
     }
     ctx.done(&format!(
         "nameservers set: {listed} (change submitted) — allow DNS propagation; verify in the GoDaddy dashboard or with gddy domain get {domain} --env {env} --json"

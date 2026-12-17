@@ -7,7 +7,7 @@
 use crate::cloudflare::{account_recovery, nonempty_str, Cf};
 use crate::config::{self, Config, Overrides};
 use crate::context::{Context, Nameservers, SETUP_STEPS};
-use crate::error::{config_error, die, Error, Result};
+use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::find_in_path;
 use crate::godaddy::{self, normalize_nameservers, Io};
 use crate::output::{check, Check};
@@ -62,10 +62,8 @@ impl Setup {
     /// Run the nine steps and return the configuration they saved.
     pub fn run_in(self, ctx: &Context<'_>) -> std::result::Result<Config, Stopped> {
         if self.dry_run() {
-            return Err(Error::Usage(
-                "DRY_RUN=1 allows only the read-only setup plan; set DRY_RUN=0 to run setup".into(),
-            )
-            .into());
+            let problem = Problem::new("DRY_RUN=1 allows only the read-only setup plan");
+            usage(problem.next("; ", "set DRY_RUN=0 to run setup"))?;
         }
         let godaddy = self.config.registrar() == "godaddy";
         ctx.info("Setting up RECEIVING: your custom addresses will forward to an inbox you already use.");
@@ -73,7 +71,9 @@ impl Setup {
         ctx.step_of(1, SETUP_STEPS, "Dependencies");
         if godaddy {
             if find_in_path("gddy").is_none() {
-                return Err(Error::Fail("gddy missing — Install manually: https://developer.godaddy.com/en/docs/api-users/cli/set-up; check GitHub/network access, add ~/.local/bin to PATH, then re-run cmail setup".into()).into());
+                die(Problem::new("gddy missing")
+                    .next(" — ", "Install manually: https://developer.godaddy.com/en/docs/api-users/cli/set-up; check GitHub/network access, add ~/.local/bin to PATH, then re-run ")
+                    .step(Step::Setup))?;
             }
             ctx.done("gddy present");
         } else {
@@ -143,7 +143,7 @@ impl Setup {
         let token = cf.get(ctx, "/user/tokens/verify")?;
         let Some(state) = token["result"]["status"].as_str() else { return die("Cloudflare token status missing") };
         if state != "active" {
-            return die("Cloudflare token is not active; replace it locally before setup");
+            return die(Problem::new("Cloudflare token is not active").next("; ", "replace it locally before setup"));
         }
         act("cloudflare", "ready", "Cloudflare token active; read access is checked below.", "");
         // gddy can start OAuth even during reads when scopes are missing; only a
@@ -158,7 +158,7 @@ impl Setup {
             );
         } else if !config.get("GDDY_PAT").is_empty() {
             if find_in_path("gddy").is_none() {
-                return die("gddy missing; install it before checking GoDaddy domain access");
+                return die(Problem::new("gddy missing").next("; ", "install it before checking GoDaddy domain access"));
             }
             let env = config.get("GDDY_ENV").to_string();
             let (ok, out) =
@@ -166,7 +166,11 @@ impl Setup {
             if ok {
                 match godaddy::current_nameservers(&out) {
                     Some(list) => current = list,
-                    None => return die("GoDaddy returned invalid nameservers; check domain access"),
+                    None => {
+                        return die(
+                            Problem::new("GoDaddy returned invalid nameservers").next("; ", "check domain access")
+                        )
+                    }
                 }
                 act("godaddy", "ready", "GoDaddy domain ownership and nameservers readable.", "");
             } else {
@@ -334,14 +338,16 @@ fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secr
         return Ok(());
     }
     let Some(value) = ctx.prompts.ask(prompt, secret) else {
-        return die(format!(
-            "{key} input unavailable — run cmail setup in an interactive terminal, or set {key} in your private config first"
-        ));
+        return die(Problem::new(format!("{key} input unavailable"))
+            .next(" — ", "run ")
+            .step(Step::AnswerSetup)
+            .and(format!(", or set {key} in your private config first")));
     };
     if value.is_empty() {
-        return die(format!(
-            "{key} is required — enter a non-empty value when re-running cmail setup, or set {key} in your private config first; do not share secret values"
-        ));
+        return die(Problem::new(format!("{key} is required"))
+            .next(" — ", "enter a non-empty value when re-running ")
+            .step(Step::Setup)
+            .and(format!(", or set {key} in your private config first; do not share secret values")));
     }
     if !config::field_valid(key, &value) {
         return if key == "DOMAIN" {
@@ -361,7 +367,8 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf) -> Result<(
         if !token.is_empty() {
             let response = cf.get(ctx, "/user/tokens/verify")?;
             let Some(state) = nonempty_str(&response["result"]["status"]) else {
-                return die("Cloudflare returned no token status — check https://www.cloudflarestatus.com/ before replacing credentials");
+                return die(Problem::new("Cloudflare returned no token status")
+                    .next(" — ", "check https://www.cloudflarestatus.com/ before replacing credentials"));
             };
             if state == "active" {
                 break;
@@ -390,10 +397,16 @@ needed once. Create it now (browser will open):
         );
         ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
         let Some(pasted) = ctx.prompts.ask("paste Cloudflare API token", true) else {
-            return die("no token input — run cmail setup in an interactive terminal or set CLOUDFLARE_API_TOKEN with cmail config set CLOUDFLARE_API_TOKEN --stdin");
+            return die(Problem::new("no token input")
+                .next(" — ", "run ")
+                .step(Step::AnswerSetup)
+                .and(" or set CLOUDFLARE_API_TOKEN with ")
+                .step(Step::Set("CLOUDFLARE_API_TOKEN")));
         };
         if pasted.is_empty() {
-            return die("token required — create a custom API token at https://dash.cloudflare.com/profile/api-tokens and rerun cmail setup");
+            return die(Problem::new("token required")
+                .next(" — ", "create a custom API token at https://dash.cloudflare.com/profile/api-tokens and rerun ")
+                .step(Step::Setup));
         }
         token = pasted;
         cf.set_token(&token);
@@ -461,14 +474,17 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
             cf.request(ctx, "POST", "/zones", Some(&json!({"name": domain, "account": {"id": account}})), None)?;
         zone_id = match nonempty_str(&created["result"]["id"]) {
             Some(id) => id.to_string(),
-            None => return die("Cloudflare did not confirm zone creation — check the dashboard before retrying"),
+            None => {
+                return die(Problem::new("Cloudflare did not confirm zone creation")
+                    .next(" — ", "check the dashboard before retrying"))
+            }
         };
     } else {
         ctx.done("zone already exists");
     }
     let zone = cf.get(ctx, &format!("/zones/{zone_id}"))?;
     let Some(nameservers) = valid_nameservers(&zone) else {
-        return die("Cloudflare returned no valid nameservers — open the domain Overview in Cloudflare; no nameserver change applied");
+        return die(no_nameservers());
     };
     ctx.done(&format!("zone {zone_id} — nameservers: {}", nameservers.join(" ")));
     Ok((zone_id, nameservers))
@@ -477,8 +493,15 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
 fn zone_status(zone: &Value) -> Result<String> {
     match nonempty_str(&zone["result"]["status"]) {
         Some(status) => Ok(status.to_string()),
-        None => die("Cloudflare returned no zone status — check the domain Overview in the dashboard"),
+        None => die(Problem::new("Cloudflare returned no zone status")
+            .next(" — ", "check the domain Overview in the dashboard")),
     }
+}
+
+fn no_nameservers() -> Problem {
+    Problem::new("Cloudflare returned no valid nameservers")
+        .next(" — ", "open the domain Overview in Cloudflare")
+        .then("; no nameserver change applied")
 }
 
 /// Registrar-independent instructions; cmail never changes delegation here.
@@ -492,7 +515,7 @@ fn manual_delegation(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str)
         return Ok(());
     }
     let Some(nameservers) = valid_nameservers(&zone) else {
-        return die("Cloudflare returned no valid nameservers — open the domain Overview in Cloudflare; no nameserver change applied");
+        return die(no_nameservers());
     };
     ctx.warn(&format!(
         "zone is '{status}' — update the nameservers at your domain registrar yourself (cmail does not change them)"
@@ -546,9 +569,8 @@ pub fn wait_active(ctx: &Context<'_>, cf: &Cf, zone_id: &str, nameservers: &[Str
             }
             "pending" | "initializing" => {}
             other => {
-                return die(format!(
-                    "zone status '{other}' needs attention — open the domain Overview in Cloudflare before retrying"
-                ))
+                return die(Problem::new(format!("zone status '{other}' needs attention"))
+                    .next(" — ", "open the domain Overview in Cloudflare before retrying"))
             }
         }
         let left = remaining(deadline);
@@ -560,9 +582,14 @@ pub fn wait_active(ctx: &Context<'_>, cf: &Cf, zone_id: &str, nameservers: &[Str
         ctx.wait("activation", started, &status, delay)?;
     }
     let shown = if nameservers.is_empty() { "see dashboard".to_string() } else { nameservers.join(" ") };
-    die(format!(
-        "zone still '{status}' after {limit}s — compare the nameservers at your domain registrar with Cloudflare Overview nameservers ({shown}). Propagation can take 24–48 hours; rerun cmail setup once Cloudflare shows Active. Any nameserver change already made stays in place; no rollback was attempted"
-    ))
+    let compare = format!(
+        "compare the nameservers at your domain registrar with Cloudflare Overview nameservers ({shown}). Propagation can take 24–48 hours; rerun "
+    );
+    die(Problem::new(format!("zone still '{status}' after {limit}s"))
+        .next(" — ", compare)
+        .step(Step::Setup)
+        .and(" once Cloudflare shows Active")
+        .then(". Any nameserver change already made stays in place; no rollback was attempted"))
 }
 
 fn email_enable(ctx: &Context<'_>, cf: &Cf, zone_id: &str) -> Result<()> {
@@ -578,7 +605,8 @@ fn email_enable(ctx: &Context<'_>, cf: &Cf, zone_id: &str) -> Result<()> {
     // https://developers.cloudflare.com/api/resources/email_routing/subresources/dns/methods/create/
     let response = cf.request(ctx, "POST", &format!("/zones/{zone_id}/email/routing/dns"), Some(&json!({})), None)?;
     if response["result"]["enabled"] != true {
-        return die("Cloudflare did not confirm Email Routing is enabled — check the zone in the dashboard");
+        return die(Problem::new("Cloudflare did not confirm Email Routing is enabled")
+            .next(" — ", "check the zone in the dashboard"));
     }
     ctx.done("email routing enabled (Cloudflare routing DNS records added and locked)");
     Ok(())
@@ -643,9 +671,11 @@ pub fn destination_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: 
             ctx.waiting("still unverified — waiting (click the email link)…");
         }
         if !verified {
-            return die(format!(
-                "{dest} not verified after {limit}s — check Inbox/Spam in the correct mailbox, resend an expired/missing link from Cloudflare Email Routing > Destination addresses, then rerun cmail setup after clicking it. The pending destination is kept"
-            ));
+            return die(Problem::new(format!("{dest} not verified after {limit}s"))
+                .next(" — ", "check Inbox/Spam in the correct mailbox, resend an expired/missing link from Cloudflare Email Routing > Destination addresses, then rerun ")
+                .step(Step::Setup)
+                .and(" after clicking it")
+                .then(". The pending destination is kept"));
         }
     }
     ctx.done(&format!("{dest} verified"));
@@ -676,9 +706,15 @@ fn rules_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str) -> R
         let matches = exact_matches(&rules, &address);
         if !matches.is_empty() {
             if !rule_is_ready(&matches, &address, dest) {
-                return die(format!(
-                    "{address} has an existing disabled, conflicting, or different forwarding rule — open Cloudflare > {domain} > Email > Email Routing > Routing rules and enable/correct it to forward to {dest}, then rerun cmail setup. Existing rules were not overwritten"
-                ));
+                let correct = format!(
+                    "open Cloudflare > {domain} > Email > Email Routing > Routing rules and enable/correct it to forward to {dest}, then rerun "
+                );
+                return die(Problem::new(format!(
+                    "{address} has an existing disabled, conflicting, or different forwarding rule"
+                ))
+                .next(" — ", correct)
+                .step(Step::Setup)
+                .then(". Existing rules were not overwritten"));
             }
             ctx.done(&format!("{address} already exists"));
             continue;

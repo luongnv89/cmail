@@ -3,10 +3,11 @@
 //!
 //! Everything but results goes to stderr, so stdout stays pipeable.
 
-use crate::error::Error;
+use crate::error::{Error, Problem};
 use crate::output::{checks_json, checks_text, envelope, Check};
 use crate::style::{self, span, Line, Mode, Role};
 use crate::term;
+use crate::wording::Commands;
 use serde_json::json;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
@@ -19,6 +20,8 @@ pub struct Options {
     pub no_browser: bool,
     /// `cmail config set`, for usage hints.
     pub command: String,
+    /// How errors name this program: `cmail`, or `cmail --config FILE`.
+    pub program: String,
     /// stderr and stdout are decided separately: stdout may be piped while stderr is a terminal.
     pub err: Mode,
     pub out: Mode,
@@ -317,6 +320,11 @@ impl Ui {
         }
     }
 
+    /// A failure and its next step in the words of the command line.
+    fn worded(&self, problem: &Problem) -> String {
+        problem.sentence(&Commands(&self.options.program))
+    }
+
     /// Print a failure on stderr and return its exit code.
     pub fn report(&self, error: &Error) -> i32 {
         let c = &self.options;
@@ -325,23 +333,26 @@ impl Ui {
         let hint = |text: &str| self.emit(&c.err.paint(Role::Dim, &format!("hint: {}", self.wrapped(text, 6))));
         let lead = |word: &str| style::width(c.err.g().bad) + 1 + style::width(word) + 1;
         match error {
-            Error::Usage(message) => {
-                self.emit(&format!("{bad}{} {}", strong("cmail:"), self.wrapped(message, lead("cmail:"))));
+            Error::Usage(problem) => {
+                let message = self.worded(problem);
+                self.emit(&format!("{bad}{} {}", strong("cmail:"), self.wrapped(&message, lead("cmail:"))));
                 let command = if c.command.is_empty() { String::new() } else { format!("{} ", c.command) };
                 hint(&format!("cmail {command}--help"));
             }
-            Error::Config(message) => self.print_config_error(message),
-            Error::Fail(message) | Error::Cancelled(message) => {
-                self.emit(&format!("{bad}{} {}", strong("error:"), self.wrapped(message, lead("error:"))))
+            Error::Config(problem) => self.print_config_error(problem),
+            Error::Fail(problem) | Error::Cancelled(problem) => {
+                let message = self.worded(problem);
+                self.emit(&format!("{bad}{} {}", strong("error:"), self.wrapped(&message, lead("error:"))))
             }
+            Error::Pending(_, problem) => self.warn(&self.worded(problem)),
             Error::Exit(_) => {}
         }
         error.code()
     }
 
     /// Configuration problems: printed where the old `config_error` printed them.
-    pub fn print_config_error(&self, message: &str) {
-        self.print_input_error(message, "correct the private config locally (cmail config --help)");
+    pub fn print_config_error(&self, problem: &Problem) {
+        self.print_input_error(&self.worded(problem), "correct the private config locally (cmail config --help)");
     }
 
     /// An invalid-input failure (exit 3) with the hint that fits it.

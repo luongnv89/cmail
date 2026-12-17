@@ -12,7 +12,7 @@
 use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, Cf, Failure, ListError};
 use crate::config::{Config, Overrides};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Result};
+use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::output::{check, Check};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -91,14 +91,16 @@ impl Enable {
     /// Onboard DOMAIN, after the questions and one confirmation.
     pub fn run_in(self, ctx: &Context<'_>) -> Result<()> {
         if self.dry_run() {
-            return usage("DRY_RUN=1 allows only the read-only plan; set DRY_RUN=0 to enable sending");
+            let problem = Problem::new("DRY_RUN=1 allows only the read-only plan");
+            return usage(problem.next("; ", "set DRY_RUN=0 to enable sending"));
         }
         let mut config = self.config;
         let domain = config.get("DOMAIN").to_string();
         let zone = config.get("CF_ZONE_ID").to_string();
         require_sending_token(&config)?;
         if domain.is_empty() || zone.is_empty() {
-            return config_error("DOMAIN and CF_ZONE_ID are required — run cmail setup first");
+            let problem = Problem::new("DOMAIN and CF_ZONE_ID are required");
+            return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
         if config.get("CF_SENDING_TOKEN").is_empty() {
             ensure_token(ctx, &mut config, &domain, &zone)?;
@@ -250,7 +252,9 @@ pub(crate) fn require_sending_token(config: &Config) -> Result<()> {
     let main_token = config.get("CLOUDFLARE_API_TOKEN");
     if !main_token.is_empty() && config.get("CF_SENDING_TOKEN") == main_token {
         return config_error(
-            "CF_SENDING_TOKEN must be a separate sending-only token, not CLOUDFLARE_API_TOKEN — create one with only Email Sending · Edit and set it with cmail config set CF_SENDING_TOKEN --stdin",
+            Problem::new("CF_SENDING_TOKEN must be a separate sending-only token, not CLOUDFLARE_API_TOKEN")
+                .next(" — ", "create one with only Email Sending · Edit and set it with ")
+                .step(Step::Set("CF_SENDING_TOKEN")),
         );
     }
     Ok(())
@@ -282,9 +286,10 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
         ));
     }
     let Some((entry, true)) = found else {
-        return die(format!(
-            "Cloudflare accepted the request but {domain} does not read back as enabled for sending — check Compute > Email Service > Email Sending in the dashboard before retrying"
-        ));
+        return die(Problem::new(format!(
+            "Cloudflare accepted the request but {domain} does not read back as enabled for sending"
+        ))
+        .next(" — ", "check Compute > Email Service > Email Sending in the dashboard before retrying"));
     };
     let mut lines = vec![format!("Email Sending enabled for {domain}")];
     match subdomain_id(entry) {
@@ -496,10 +501,14 @@ fn wait_for_dmarc(ctx: &Context<'_>, domain: &str) -> Result<()> {
     if let Some(reason) = last_error {
         return unreadable(domain, &reason);
     }
-    ctx.warn(&format!(
-        "_dmarc.{domain} is still missing after {limit}s — add the record, then rerun cmail sending enable (public DNS can cache a missing answer for up to 30 minutes). Nothing was changed"
-    ));
-    Err(Error::Exit(3))
+    Err(Error::Pending(
+        3,
+        Problem::new(format!("_dmarc.{domain} is still missing after {limit}s"))
+            .next(" — ", "add the record, then rerun ")
+            .step(Step::EnableSending)
+            .and(" (public DNS can cache a missing answer for up to 30 minutes)")
+            .then(". Nothing was changed"),
+    ))
 }
 
 /// DoH endpoint: the public resolver, or (tests only) a loopback `http://` URL in CMAIL_DOH_URL.
@@ -532,9 +541,9 @@ fn lookup_dmarc(ctx: &Context<'_>, domain: &str) -> Result<DmarcState> {
 }
 
 fn unreadable<T>(domain: &str, reason: &str) -> Result<T> {
-    die(format!(
-        "could not read _dmarc.{domain} from public DNS ({reason}) — nothing was changed; check your connection and rerun cmail sending enable"
-    ))
+    die(Problem::new(format!("could not read _dmarc.{domain} from public DNS ({reason}) — nothing was changed"))
+        .next("; ", "check your connection and rerun ")
+        .step(Step::EnableSending))
 }
 
 /// One DoH lookup. The outer error is a bad CMAIL_DOH_URL; the inner one an unreadable answer.
@@ -643,10 +652,16 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
     let path = format!("/zones/{zone}/email/sending/subdomains?per_page=50&page=1");
     loop {
         let Some(pasted) = ctx.prompts.ask("paste Cloudflare sending token", true) else {
-            return die("no token input — run cmail sending enable in an interactive terminal or set it with cmail config set CF_SENDING_TOKEN --stdin");
+            return die(Problem::new("no token input")
+                .next(" — ", "run ")
+                .step(Step::AnswerSending)
+                .and(" or set it with ")
+                .step(Step::Set("CF_SENDING_TOKEN")));
         };
         if pasted.is_empty() {
-            return die("token required — create a sending-only token at https://dash.cloudflare.com/profile/api-tokens and rerun cmail sending enable");
+            return die(Problem::new("token required")
+                .next(" — ", "create a sending-only token at https://dash.cloudflare.com/profile/api-tokens and rerun ")
+                .step(Step::EnableSending));
         }
         if pasted == config.get("CLOUDFLARE_API_TOKEN") {
             ctx.warn("that is CLOUDFLARE_API_TOKEN — create a separate token with only Email Sending · Edit");

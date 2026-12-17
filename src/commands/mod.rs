@@ -14,6 +14,14 @@ use crate::context::Context;
 use crate::error::Result;
 use crate::ui::Ui;
 
+/// How messages name this program. Only forward repeats --config, in the commands it suggests.
+pub fn program(cli: &cli::Cli) -> String {
+    match (&cli.command, &cli.global.config) {
+        (Some(Command::Forward(_)), Some(path)) => format!("cmail --config {}", cmail::forward::quoted(path)),
+        _ => "cmail".into(),
+    }
+}
+
 pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation) -> Result<()> {
     let path = config::resolve_path(invocation.cli.global.config.as_deref());
     let Some(command) = &invocation.cli.command else { return status::default_list(ctx, ui, path) };
@@ -21,7 +29,7 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation) -> Result<(
         Command::Setup(args) => setup::setup(ctx, ui, path, args),
         Command::Status => status::status(ctx, ui, path),
         Command::List { domain } => status::list(ctx, ui, path, domain.clone()),
-        Command::Forward(args) => forward::forward(ctx, path, args, invocation.cli.global.config.as_deref()),
+        Command::Forward(args) => forward::forward(ctx, path, args, &ui.options.program),
         Command::Doctor { offline } => doctor::doctor(ctx, ui, path, *offline),
         Command::SendAs => setup::send_as(path).and_then(|guide| setup::guide(ctx, &guide)),
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),

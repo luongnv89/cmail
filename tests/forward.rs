@@ -3,8 +3,8 @@
 
 mod support;
 
-use cmail::error::{Error, Result};
-use cmail::forward::{Action, Forward, Request};
+use cmail::error::{Error, Part, Result, Step};
+use cmail::forward::{Action, Forward, Request, Rerun};
 use cmail::prompt::{confirm_typed, Prompts};
 use serde_json::{json, Value};
 use support::{Answer, Fixture, Scripted};
@@ -56,7 +56,7 @@ fn forward(fixture: &Fixture, action: Action, prompts: &dyn Prompts) -> Result<(
 
 fn failure(result: Result<()>) -> String {
     match result {
-        Err(Error::Fail(message)) => message,
+        Err(Error::Fail(message)) => message.message,
         other => panic!("expected a failure, got {other:?}"),
     }
 }
@@ -112,10 +112,15 @@ fn an_unregistered_inbox_is_registered_only_after_a_yes() {
     let accepted = fixture(CONFIG, "new@example.org");
     let prompts = Scripted::new([Answer::Yes]);
     let result = forward(&accepted, action(), &prompts);
-    assert!(matches!(result, Err(Error::Exit(1))), "{result:?}");
+    let Err(Error::Pending(1, problem)) = &result else { panic!("{result:?}") };
+    assert_eq!(
+        *problem,
+        *"new@example.org registered. hello@example.com is unchanged and still forwards to owner@example.net"
+    );
+    let rerun = Rerun { address: "hello@example.com".into(), domain: None, action: action() };
+    assert_eq!(problem.next.last(), Some(&Part::Step(Step::Forward(rerun))));
     let transcript = prompts.transcript();
-    assert_eq!(transcript[1], question);
-    assert!(transcript[2].starts_with("warn: new@example.org registered — click"), "{transcript:?}");
+    assert_eq!(transcript.last().unwrap(), question);
     assert_eq!(
         accepted.writes(),
         [(format!("POST /accounts/{ACCOUNT}/email/routing/addresses"), json!({"email": "new@example.org"}))]

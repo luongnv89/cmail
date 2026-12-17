@@ -5,7 +5,7 @@
 //! the user, and never a symlink. Writes replace it by a same-directory rename.
 
 use crate::context::Context;
-use crate::error::{config_error, die, Result};
+use crate::error::{config_error, die, Problem, Result, Step};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -454,12 +454,13 @@ impl Config {
             self.set("CF_ZONE_ID", "")?;
         }
         if read_file(&self.path).is_err() {
-            return config_error(format!("could not save {key}; check file permissions"));
+            return config_error(Problem::new(format!("could not save {key}")).next("; ", "check file permissions"));
         }
         write_setting(&self.path, key, value).or_else(|_| {
-            die(format!(
-                "could not save {key} in config — check file/directory permissions and disk space, then re-run cmail setup; do not share secret values"
-            ))
+            die(Problem::new(format!("could not save {key} in config"))
+                .next(" — ", "check file/directory permissions and disk space, then re-run ")
+                .step(Step::Setup)
+                .and("; do not share secret values"))
         })?;
         self.put(key, value);
         Ok(())
@@ -525,10 +526,11 @@ pub fn init(path: &Path) -> Result<String> {
         return config_error("configuration parent must not be a symlink");
     }
     if create_private_dir(parent).is_err() {
-        return die("could not create configuration directory; check permissions");
+        return die(Problem::new("could not create configuration directory").next("; ", "check permissions"));
     }
     if create_from_template(path).is_err() {
-        return die("could not create configuration; check the selected path and directory permissions");
+        return die(Problem::new("could not create configuration")
+            .next("; ", "check the selected path and directory permissions"));
     }
     Ok(format!("Created private configuration: {}\nNext: cmail setup", path.display()))
 }
@@ -538,10 +540,11 @@ pub fn ensure_file(ctx: &Context<'_>, path: &Path) -> Result<()> {
     if !exists_or_link(path) {
         let created = path.parent().map_or(Ok(()), create_private_dir).and_then(|_| create_from_template(path));
         if created.is_err() {
-            return die(format!(
-                "could not create config at {} — check the parent directory is writable, or create it with cmail config init, then re-run cmail setup",
-                path.display()
-            ));
+            return die(Problem::new(format!("could not create config at {}", path.display()))
+                .next(" — ", "check the parent directory is writable, or create it with ")
+                .step(Step::CreateSettings)
+                .and(", then re-run ")
+                .step(Step::Setup));
         }
         ctx.info(&format!("created {}", path.display()));
     }
@@ -550,10 +553,9 @@ pub fn ensure_file(ctx: &Context<'_>, path: &Path) -> Result<()> {
         return die("config must be a user-owned regular file, not a symlink");
     }
     if fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_err() {
-        return die(format!(
-            "could not secure config at {} — check file ownership/permissions, set chmod 600, then re-run cmail setup",
-            path.display()
-        ));
+        return die(Problem::new(format!("could not secure config at {}", path.display()))
+            .next(" — ", "check file ownership/permissions, set chmod 600, then re-run ")
+            .step(Step::Setup));
     }
     Ok(())
 }

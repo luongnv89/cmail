@@ -127,7 +127,7 @@ impl<'a> Context<'a> {
     pub fn wait(&self, label: &str, started: Instant, status: &str, seconds: u64) -> Result<()> {
         match self.prompts.wait(&Wait { label, status, started, limit: self.wait_timeout, seconds }) {
             Waited::Elapsed => Ok(()),
-            Waited::Cancelled => Err(Error::Cancelled(format!("stopped waiting for {label}"))),
+            Waited::Cancelled => Err(Error::Cancelled(format!("stopped waiting for {label}").into())),
         }
     }
 }
