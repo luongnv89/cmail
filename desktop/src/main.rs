@@ -504,29 +504,31 @@ mod tests {
 
     #[test]
     fn every_column_can_be_scrolled_into_a_narrow_window_from_the_keyboard() {
-        let mut window = window(State::Loaded(sample()));
-        window.set_size(egui::vec2(360.0, 210.0)).run();
-        let right = |window: &Harness, text| {
-            window.query_all_by_label(text).map(|cell| cell.rect().right()).fold(0.0, f32::max)
-        };
-        let left = |window: &Harness, text| window.get_by_label(text).rect().left();
-        let start = left(&window, "Address");
-        assert!(right(&window, "Status") > 352.0, "the window must be too narrow for every column");
-        for _ in 0..5 {
+        // With Reload focused too, as after a reload: arrow keys must still scroll and leave the focus.
+        for focused in [false, true] {
+            let mut window = window(State::Loaded(sample()));
+            window.set_size(egui::vec2(360.0, 210.0)).run();
+            if focused {
+                window.get_by_label("Reload").focus();
+                window.run();
+            }
+            let right = |window: &Harness, text| {
+                window.query_all_by_label(text).map(|cell| cell.rect().right()).fold(0.0, f32::max)
+            };
+            let left = |window: &Harness, text| window.get_by_label(text).rect().left();
+            let start = left(&window, "Address");
+            assert!(right(&window, "Status") > 352.0, "the window must be too narrow for every column");
             window.key_press(egui::Key::ArrowRight);
             window.run();
-        }
-        for text in ["Status", "enabled", "disabled", "not configured"] {
-            if window.query_all_by_label(text).count() > 0 {
+            for text in ["Status", "enabled", "disabled"] {
                 assert!(right(&window, text) <= 352.0, "Right must bring {text} into view");
             }
-        }
-        assert!(left(&window, "Address") < start, "Right must scroll sideways");
-        for _ in 0..5 {
+            assert!(left(&window, "Address") < start, "Right must scroll sideways");
             window.key_press(egui::Key::ArrowLeft);
             window.run();
+            assert_eq!(left(&window, "Address"), start, "Left must scroll back to the first column");
+            assert_eq!(window.get_by_label("Reload").is_focused(), focused);
         }
-        assert_eq!(left(&window, "Address"), start, "Left must scroll back to the first column");
     }
 
     #[test]
