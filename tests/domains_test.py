@@ -205,6 +205,26 @@ class Domains(unittest.TestCase):
         self.assertMode(self.default, 0o600)
         self.assertEqual(sorted(p.name for p in self.default.parent.iterdir()), ['.env'])
 
+    def test_a_lock_that_is_never_released_saves_nothing(self):
+        before = self.default.read_bytes()
+        with self.lock(self.default):
+            waiting = [self.start('config', 'set', 'NOTIFY_FROM', 'alerts'),
+                       self.start(self.default, 'NOTIFY_FROM=alerts', program=[sys.executable, str(SETTER)])]
+            errors = [self.finish(process, code=1)[1] for process in waiting]
+        self.assertIn(f'another program keeps {self.default} locked — close it or try again later; nothing was saved', errors[0])
+        self.assertIn('another program keeps the selected config locked', errors[1])
+        self.assertEqual(self.default.read_bytes(), before)
+
+    def test_setup_does_not_claim_to_create_a_file_it_cannot(self):
+        (self.home / 'file').write_text('')
+        (self.home / 'broken').symlink_to(self.home / 'nowhere')
+        for parent in ('file', 'broken'):
+            with self.subTest(parent=parent):
+                path = self.home / parent / 'c.env'
+                _, err = self.cmail('setup', '--config', path, code=1, terminal=True)
+                self.assertIn(f'could not create config at {path} — check the parent directory is writable', err)
+                self.assertNotIn(f'created {path}', err)
+
     def test_many_writes_at_once_all_survive(self):
         values = {'DEST_EMAIL': 'x@example.net', 'ADDRESSES': 'a,b', 'NOTIFY_FROM': 'alerts', 'GDDY_ENV': 'ote',
                   'CF_ACCOUNT_ID': 'd' * 32, 'CF_ZONE_ID': 'f' * 32, 'REGISTRAR': 'manual', 'DRY_RUN': '1'}

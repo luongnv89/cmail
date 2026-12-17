@@ -664,15 +664,18 @@ pub fn init(path: &Path) -> Result<String> {
 /// Setup-only creation and permission repair (the old `env_init`).
 pub fn ensure_file(ctx: &Context<'_>, path: &Path) -> Result<()> {
     if !exists_or_link(path) {
-        let created = path.parent().map_or(Ok(()), create_private_dir).and_then(|_| create_from_template(path));
-        if created.is_err_and(|error| error.kind() != std::io::ErrorKind::AlreadyExists) {
-            return die(Problem::new(format!("could not create config at {}", path.display()))
-                .next(" — ", "check the parent directory is writable, or create it with ")
-                .step(Step::CreateSettings)
-                .and(", then re-run ")
-                .step(Step::Setup));
+        let created = path.parent().map_or(Ok(()), create_private_dir).map(|_| create_from_template(path));
+        match created {
+            Ok(Ok(())) => ctx.info(&format!("created {}", path.display())),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {} // another program was faster
+            _ => {
+                return die(Problem::new(format!("could not create config at {}", path.display()))
+                    .next(" — ", "check the parent directory is writable, or create it with ")
+                    .step(Step::CreateSettings)
+                    .and(", then re-run ")
+                    .step(Step::Setup))
+            }
         }
-        ctx.info(&format!("created {}", path.display()));
     }
     let meta = fs::symlink_metadata(path);
     if !meta.as_ref().is_ok_and(|m| m.file_type().is_file() && m.uid() == unsafe { libc::geteuid() }) {
