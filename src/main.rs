@@ -1,29 +1,14 @@
 //! cmail — free custom-domain email with Cloudflare Email Routing.
 
 mod cli;
-mod cloudflare;
 mod commands;
-mod config;
-mod error;
-mod godaddy;
-mod output;
-mod style;
-mod term;
-mod ui;
+mod terminal;
 
-use std::path::PathBuf;
+// Modules here reach the shared core as `crate::ui`, `crate::config` and so on.
+use cmail::{cloudflare, config, error, find_in_path, godaddy, output, style, term, ui};
 
 fn env_value(key: &str) -> Option<String> {
     std::env::var(key).ok()
-}
-
-/// First executable named `tool` on PATH (the old `type -P`).
-pub fn find_in_path(tool: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()).map(|dir| dir.join(tool)).find(|candidate| {
-        std::fs::metadata(candidate).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
 }
 
 fn run() -> i32 {

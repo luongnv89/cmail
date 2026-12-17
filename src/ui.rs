@@ -248,12 +248,17 @@ pub fn confirm(text: &str) -> bool {
 
 /// Typed approval for any charge: no flag or environment variable skips it.
 pub fn confirm_payment(text: &str, phrase: &str) -> bool {
+    type_phrase(text, phrase).as_deref() == Some(phrase)
+}
+
+/// What the user typed when asked for `phrase`; `None` without a terminal or when input ends.
+pub fn type_phrase(text: &str, phrase: &str) -> Option<String> {
     if !term::stdin_is_tty() {
         warn("payment approval must be typed at an interactive terminal — nothing was charged");
-        return false;
+        return None;
     }
     question(&format!("{text}\n    Type {phrase} to approve this charge (anything else cancels): "));
-    term::read_line().as_deref() == Some(phrase)
+    term::read_line()
 }
 
 /// Ask for a number from 1 to `count`; anything else is `None`.
