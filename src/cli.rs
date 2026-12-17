@@ -153,7 +153,7 @@ pub enum Command {
         long_about = "Read-only list of every address on a domain, where it forwards, and the catch-all rule.\nUse --format json for scripts."
     )]
     List {
-        /// Domain to list (default: DOMAIN setting); uses the configured token
+        /// Domain to list (default: DOMAIN setting); uses its own configuration file when it has one
         #[arg(long, value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
         domain: Option<String>,
     },

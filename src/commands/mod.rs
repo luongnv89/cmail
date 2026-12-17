@@ -13,17 +13,32 @@ use crate::config;
 use crate::context::Context;
 use crate::error::Result;
 use crate::ui::Ui;
+use std::path::PathBuf;
 
-/// How messages name this program. Only forward repeats --config, in the commands it suggests.
-pub fn program(cli: &cli::Cli) -> String {
-    match (&cli.command, &cli.global.config) {
-        (Some(Command::Forward(_)), Some(path)) => format!("cmail --config {}", cmail::forward::quoted(path)),
-        _ => "cmail".into(),
+/// The configuration file of this run, and how messages name this program. They repeat --config for
+/// a domain's own file, because the same command without it would use the default file; a file the
+/// user chose is repeated only by forward.
+pub fn select(cli: &cli::Cli) -> (PathBuf, String) {
+    let chosen = cli.global.config.as_deref();
+    let with = |path: &str| format!("cmail --config {}", cmail::forward::quoted(path));
+    let domain = match &cli.command {
+        Some(Command::Setup(args)) => args.domain.as_deref(),
+        Some(Command::List { domain }) => domain.as_deref(),
+        Some(Command::Forward(args)) => args.domain.as_deref(),
+        _ => None,
+    };
+    if let Some(own) = domain.and_then(|domain| config::resolve_domain(chosen, domain)) {
+        let program = with(&own.display().to_string());
+        return (own, program);
     }
+    let program = match (&cli.command, chosen) {
+        (Some(Command::Forward(_)), Some(path)) => with(path),
+        _ => "cmail".into(),
+    };
+    (config::resolve_path(chosen), program)
 }
 
-pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation) -> Result<()> {
-    let path = config::resolve_path(invocation.cli.global.config.as_deref());
+pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: PathBuf) -> Result<()> {
     let Some(command) = &invocation.cli.command else { return status::default_list(ctx, ui, path) };
     match command {
         Command::Setup(args) => setup::setup(ctx, ui, path, args),

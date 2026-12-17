@@ -178,6 +178,68 @@ fn saving_an_inbox_asks_nothing_and_changes_no_rule() {
 }
 
 #[test]
+fn a_save_keeps_what_another_program_saved_while_it_waited() {
+    use std::os::fd::AsRawFd;
+    let fixture = fixture(CONFIG, "work@example.org");
+    let path = fixture.config_path();
+    // Another program holds the lock, as one that is about to save.
+    let other = std::fs::File::open(path.parent().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| {
+            forward(&fixture, Action::Save("work@example.org".into()), &Scripted::new([])).unwrap();
+        });
+        // The zone, its rules and its inboxes: the save comes right after these.
+        while fixture.requests() < 4 {
+            assert!(!save.is_finished(), "it did not get as far as saving");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!save.is_finished() && fixture.config() == CONFIG, "it saved without the lock: {}", fixture.config());
+        let saved = format!("{CONFIG}NOTIFY_FROM=alerts\nSAVED_INBOXES='hello@example.com:home@example.org'\n");
+        std::fs::write(&path, saved).unwrap();
+        drop(other);
+    });
+    let config = fixture.config();
+    let inboxes = "SAVED_INBOXES='hello@example.com:home@example.org,owner@example.net,work@example.org'\n";
+    assert!(config.contains(inboxes) && config.contains("NOTIFY_FROM=alerts\n"), "{config}");
+}
+
+#[test]
+fn dest_email_is_not_saved_over_a_configuration_that_changed() {
+    use std::os::fd::AsRawFd;
+    let fixture = fixture(CONFIG, "work@example.org");
+    let path = fixture.config_path();
+    let other = std::fs::File::open(path.parent().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let changed = CONFIG.replace("ADDRESSES=hello", "ADDRESSES=hello,contact");
+    let said = std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            let prompts = Scripted::new([Answer::Yes]);
+            forward(&fixture, Action::Destination("work@example.org".into()), &prompts).unwrap();
+            prompts.transcript()
+        });
+        // Four reads, the write and its read-back: the configuration comes right after these.
+        while fixture.requests() < 6 {
+            assert!(!run.is_finished(), "it did not get as far as the configuration");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::write(&path, &changed).unwrap();
+        drop(other);
+        run.join().unwrap()
+    });
+    // contact@example.com does not forward to the new inbox, so DEST_EMAIL must stay.
+    assert_eq!(fixture.config(), changed);
+    assert!(
+        said.iter()
+            .any(|line| line
+                .starts_with("warn: the configuration changed in the meantime, so DEST_EMAIL was not updated")),
+        "{said:?}"
+    );
+}
+
+#[test]
 fn an_incomplete_configuration_fails_before_anything_is_asked_or_sent() {
     let fixture = fixture("DOMAIN=example.com\n", "work@example.org");
     let prompts = Scripted::new([]);

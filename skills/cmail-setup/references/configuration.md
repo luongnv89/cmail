@@ -11,7 +11,9 @@ Take the first that applies:
    `${XDG_CONFIG_HOME:-~/.config}/cmail/.env`, normally `~/.config/cmail/.env`).
    It neither creates nor reads the file. Use it when it is absent, or its summary
    shows the same DOMAIN or an empty one.
-3. Otherwise a new per-domain file beside it: `<config dir>/<domain>.env`.
+3. Otherwise the domain's own file: `<config dir>/domains/<domain>.env`, with the
+   domain in lowercase. An existing `<config dir>/<domain>.env` from an earlier run
+   stays in use.
    (Legacy bash launchers baked this path into a trusted launcher's
    `default_config=` line instead; read that line only as metadata.)
 

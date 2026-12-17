@@ -181,6 +181,10 @@ Precedence: explicit command options → environment values → configuration fi
 
 Select a config with `--config PATH`; otherwise `CMAIL_CONFIG`, legacy `ENV_FILE`, and `${XDG_CONFIG_HOME:-~/.config}/cmail/.env` are tried in order. Global environment settings are `CMAIL_FORMAT`, `CMAIL_TIMEOUT`, `CMAIL_VERBOSE`, and `CMAIL_QUIET` (boolean settings use 0 or 1). Explicit global flags override those settings.
 
+A domain can have a file of its own, `domains/<domain>.env` in the directory of the default file (normally `~/.config/cmail/domains/example.org.env`, with the domain in lowercase). It has the same format and the same safety checks. `setup`, `list` and `forward` use it when you pass `--domain example.org`, unless you chose a file with `--config`, `CMAIL_CONFIG` or `ENV_FILE`, or the default file has that `DOMAIN`. If the domain has no file of its own, they use the default file as before. The other commands use a domain's file only with `--config`. Create one with `cmail --config ~/.config/cmail/domains/example.org.env config init`. The commands that error messages suggest for such a domain include `--config` with its file.
+
+Several programs can change one file at the same time, such as two terminals or the cmail-setup skill: each change waits for the one before it, so none is lost. If another program keeps the file locked for 10 seconds, the change stops with exit 1 and saves nothing. This needs a file system that supports locks, and every program must be this version or newer: cmail 0.7.0 and older do not wait.
+
 Explicit public setup options are saved after validation. Environment-only overrides remain temporary. Changing DOMAIN clears its saved CF_ZONE_ID so another domain's zone cannot be reused. IDs discovered by setup are saved for subsequent runs.
 
 For secret input, use a private source without a value in the command arguments:
@@ -214,7 +218,7 @@ JSON is available for status, list, doctor, notify, config show/check, setup pre
 {"schema_version":1,"command":"status","data":{"zone":{},"routing":{},"destinations":[],"rules":[]}}
 ```
 
-`cmail list` answers "which addresses exist and where does each one forward?" for the configured domain, or for any other zone the token can read with `--domain`. Each forward destination is marked `verified`, `unverified` (Cloudflare will not deliver until the verification link is clicked) or `unregistered`. Each rule is shown as enabled or disabled, and the catch-all rule is listed separately:
+`cmail list` answers "which addresses exist and where does each one forward?" for the configured domain, or with `--domain` for a domain that has its own configuration file or any other zone the token can read. Each forward destination is marked `verified`, `unverified` (Cloudflare will not deliver until the verification link is clicked) or `unregistered`. Each rule is shown as enabled or disabled, and the catch-all rule is listed separately:
 
 ```text
 ╭─┐example.com addresses┌───────────────────────────────────────╮

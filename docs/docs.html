@@ -133,6 +133,7 @@ cmail config check</code></pre>
           </tbody>
         </table></div>
         <p><strong>Precedence:</strong> command option → environment variable → config file → default. Pick another file with <code>--config PATH</code> or <code>CMAIL_CONFIG</code>.</p>
+        <p><strong>More than one domain:</strong> give each further domain its own file, <code>~/.config/cmail/domains/&lt;domain&gt;.env</code>. <code>setup</code>, <code>list</code> and <code>forward</code> use it with <code>--domain</code>; other commands need <code>--config</code>.</p>
         <p class="callout">Values are plain literals. Shell commands and <code>$(…)</code> expansions are rejected. Secrets never go on the command line.</p>
       </section>
 

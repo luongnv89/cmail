@@ -5,10 +5,13 @@ Usage: python3 set_config.py [--replace] <selected-config-file> KEY=value ...
 Secret keys are refused: the user enters tokens in their own editor. A key that
 already holds a different non-empty value is refused unless --replace is given.
 """
+import contextlib
+import fcntl
 import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -52,6 +55,34 @@ def apply(text, updates):
     return "\n".join(lines) + "\n"
 
 
+LOCK_WAIT = 10  # seconds; a write takes milliseconds
+
+
+@contextlib.contextmanager
+def locked(path):
+    # cmail takes the same lock for its writes: on the directory, because each write replaces the file.
+    try:
+        fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+    except OSError:
+        yield  # nothing to lock; reading the file reports what is wrong
+        return
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise config.ConfigError("another program keeps the selected config locked; close it or try again later") from None
+                time.sleep(0.01)
+            except OSError:
+                break  # some network file systems cannot lock; write as before
+        yield
+    finally:
+        os.close(fd)
+
+
 def write_private(path, text):
     # Replace atomically from a mode-600 temporary file in the same directory.
     directory = os.path.dirname(os.path.abspath(path))
@@ -78,14 +109,15 @@ def main(argv):
     path = args[0]
     try:
         updates = updates_from(args[1:])
-        text = config.read_private(path)
-        values = config.parse(text)  # refuse to rewrite a file outside the literal subset
-        held = conflicts(values, updates)
-        if held and not replace:
-            raise config.ConfigError(", ".join(held) + ": already set to a different value; confirm the change, then pass --replace")
-        result = apply(text, updates)
-        config.parse(result)
-        write_private(path, result)
+        with locked(path):  # from reading to replacing, so a change cmail makes meanwhile is not lost
+            text = config.read_private(path)
+            values = config.parse(text)  # refuse to rewrite a file outside the literal subset
+            held = conflicts(values, updates)
+            if held and not replace:
+                raise config.ConfigError(", ".join(held) + ": already set to a different value; confirm the change, then pass --replace")
+            result = apply(text, updates)
+            config.parse(result)
+            write_private(path, result)
     except config.ConfigError as exc:
         print(f"Error: {exc}. Nothing was written; secret values are never displayed.", file=sys.stderr)
         return 1

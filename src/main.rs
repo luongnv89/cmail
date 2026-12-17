@@ -49,13 +49,14 @@ fn run() -> i32 {
             return code;
         }
     };
+    let (path, program) = commands::select(&invocation.cli);
     let ui = Arc::new(ui::Ui::new(ui::Options {
         json: invocation.json,
         verbose: invocation.verbose,
         quiet: invocation.quiet,
         no_browser: invocation.cli.global.no_browser,
         command: invocation.command_path.clone(),
-        program: commands::program(&invocation.cli),
+        program,
         err: err_mode,
         out: style::Mode::detect(&env, term::fd_is_tty(1), invocation.json, no_color, term::fd_columns(1)),
     }));
@@ -69,7 +70,7 @@ fn run() -> i32 {
         }
         _ => {}
     }
-    match commands::dispatch(&ctx, &ui, &invocation) {
+    match commands::dispatch(&ctx, &ui, &invocation, path) {
         Ok(()) => 0,
         Err(error) => ui.report(&error),
     }

@@ -180,6 +180,21 @@ The private configuration lives at `~/.config/cmail/.env` (or
 `CMAIL_CONFIG` or `ENV_FILE`; `cmail config path` prints the one in use.
 Environment variables override the file, and command-line options override both.
 
+Each further domain can have a file of its own in the same format,
+`~/.config/cmail/domains/<domain>.env`, with its own token and settings:
+
+```bash
+cfg=~/.config/cmail/domains/example.org.env
+cmail --config "$cfg" config init
+cmail setup --domain example.org              # uses that file, because it exists
+cmail list --domain example.org
+```
+
+`setup`, `list` and `forward` use the domain's file when you pass `--domain`; the
+other commands need `--config "$cfg"`. Without `--domain`, or when the default file is
+for the same domain, cmail uses the default file, so an existing `.env` keeps working
+as it is. A file chosen with `--config`, `CMAIL_CONFIG` or `ENV_FILE` always goes first.
+
 The file holds literal `NAME=value` lines. cmail parses it and never evaluates it:
 expansions, commands and unquoted shell syntax are rejected. It must be a regular
 file you own with mode `600`. `cmail config set KEY VALUE` updates one setting
