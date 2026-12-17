@@ -238,3 +238,177 @@ pub fn view(ui: &mut egui::Ui, overview: &Overview) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::tests::cloudflare;
+    use crate::tests::{environment, Silent, TempDir};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    fn row(setup: Setup, problem: &str, zone: Lookup<String>, routing: Lookup<Routing>) -> Row {
+        Row { domain: "example.com".into(), default: false, setup, problem: problem.into(), zone, routing }
+    }
+
+    fn found(status: &str) -> Lookup<String> {
+        Lookup::Found(status.into())
+    }
+
+    fn routing(enabled: bool) -> Lookup<Routing> {
+        Lookup::Found(Routing { enabled, status: "ready".into() })
+    }
+
+    #[test]
+    fn what_needs_attention_follows_cmail_status_and_domains_list() {
+        let healthy = row(Setup::Ready, "", found("active"), routing(true));
+        assert_eq!(healthy.attention(), Vec::<String>::new());
+        assert_eq!((healthy.zone_text(), healthy.routing_text()), ("active".into(), "enabled (ready)".into()));
+        assert_eq!(healthy.attention_text(), "nothing");
+        for (zone, said) in [("pending", "the zone is pending"), ("moved", "the zone is moved")] {
+            assert_eq!(row(Setup::Ready, "", found(zone), routing(true)).attention(), [said]);
+        }
+        let disabled = row(Setup::Ready, "", found("active"), routing(false));
+        assert_eq!(disabled.routing_text(), "disabled (ready)");
+        assert_eq!(disabled.attention(), ["Email Routing is disabled"]);
+        let incomplete = row(Setup::Incomplete, "DEST_EMAIL is required", found("active"), routing(false));
+        assert_eq!(incomplete.attention_text(), "DEST_EMAIL is required; Email Routing is disabled");
+        let failed = row(Setup::Ready, "", Lookup::Failed("zone «x» failed".into()), Lookup::Skipped);
+        assert_eq!((failed.zone_text(), failed.routing_text()), ("could not read".into(), "not read".into()));
+        assert_eq!(failed.attention(), ["zone «x» failed"]);
+        let routing_failed = row(Setup::Ready, "", found("active"), Lookup::Failed("routing failed".into()));
+        assert_eq!(routing_failed.attention(), ["routing failed"]);
+        let invalid = row(Setup::Invalid, "DOMAIN is other.example", Lookup::Skipped, Lookup::Skipped);
+        assert_eq!(invalid.attention(), ["DOMAIN is other.example"]);
+    }
+
+    #[test]
+    fn an_unused_file_is_listed_with_its_reason_but_needs_nothing() {
+        let unused = row(Setup::Unused, "the default file is used instead", Lookup::Skipped, Lookup::Skipped);
+        assert_eq!(unused.attention(), Vec::<String>::new());
+        assert_eq!(unused.attention_text(), "nothing (the default file is used instead)");
+        let overview = Overview { rows: vec![unused] };
+        assert_eq!(overview.summary(), "1 domain, 0 need attention");
+    }
+
+    #[test]
+    fn the_summary_counts_the_domains_that_need_attention() {
+        let rows = vec![
+            row(Setup::Ready, "", found("active"), routing(true)),
+            row(Setup::Ready, "", found("pending"), routing(true)),
+            row(Setup::Invalid, "it is not valid", Lookup::Skipped, Lookup::Skipped),
+        ];
+        assert_eq!(Overview { rows: rows[..2].to_vec() }.summary(), "2 domains, 1 needs attention");
+        assert_eq!(Overview { rows }.summary(), "3 domains, 2 need attention");
+    }
+
+    /// The rows as the screen shows them: name, setup, zone, routing and what needs attention.
+    fn shown(overview: &Overview) -> Vec<[String; 5]> {
+        let cells = |row: &Row| {
+            [row.name(), row.setup.as_str().into(), row.zone_text(), row.routing_text(), row.attention_text()]
+        };
+        overview.rows.iter().map(cells).collect()
+    }
+
+    /// Every file domains list shows becomes a row, from a loopback Cloudflare. A zone or routing
+    /// read that fails, or a file that cannot be used, stays in its own row.
+    #[test]
+    fn every_configured_domain_is_listed_and_a_failing_one_does_not_hide_the_others() {
+        let _environment = environment();
+        let id = |c: char| c.to_string().repeat(32);
+        let mut routes = HashMap::new();
+        let zone = |name: &str, status: &str| json!({"id": "z", "name": name, "status": status});
+        let enabled = |enabled: bool| json!({"enabled": enabled, "status": "ready"});
+        // example.com is healthy; example.dev's routing and example.org's zone answer 500;
+        // example.net's zone is another domain's; example.app's routing gives no state;
+        // example.io is incomplete, its zone pending and its routing disabled.
+        routes.insert(format!("GET /zones/{}", id('a')), zone("example.com", "active"));
+        routes.insert(format!("GET /zones/{}/email/routing", id('a')), enabled(true));
+        routes.insert(format!("GET /zones/{}", id('b')), zone("example.dev", "active"));
+        routes.insert(format!("GET /zones/{}", id('d')), zone("other.example", "active"));
+        routes.insert(format!("GET /zones/{}/email/routing", id('d')), enabled(true));
+        routes.insert(format!("GET /zones/{}", id('f')), zone("example.app", "active"));
+        routes.insert(format!("GET /zones/{}/email/routing", id('f')), json!({"status": "ready"}));
+        routes.insert(format!("GET /zones/{}", id('e')), zone("example.io", "pending"));
+        routes.insert(format!("GET /zones/{}/email/routing", id('e')), json!({"enabled": false}));
+        let (url, requests) = cloudflare(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let settings = |domain: &str, zone: char| {
+            format!(
+                "DOMAIN={domain}\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={}\n",
+                id(zone)
+            )
+        };
+        let path = directory.config(&settings("example.com", 'a'));
+        std::fs::create_dir(directory.0.join("domains")).unwrap();
+        let private = |name: &str, text: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let own = directory.0.join("domains").join(format!("{name}.env"));
+            std::fs::write(&own, text).unwrap();
+            std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        private("example.com", &settings("example.com", 'a'));
+        private("example.dev", &settings("example.dev", 'b'));
+        private("example.org", &settings("example.org", 'c'));
+        private("example.net", &settings("example.net", 'd'));
+        private("example.app", &settings("example.app", 'f'));
+        private(
+            "example.io",
+            &format!("DOMAIN=example.io\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={}\n", id('e')),
+        );
+        private("broken.example", "DOMAIN=other.example\n");
+        let overview = load(&Context::new(&Silent), path).unwrap();
+        let http_500 = |path: &str| {
+            format!("Cloudflare API error: GET /zones/{path} (HTTP 500): non-JSON response: unexpected request")
+        };
+        let mismatch =
+            "zone does not match DOMAIN or returned malformed data; check the configuration file and the Cloudflare dashboard";
+        let expected = [
+            ["example.com (default)", "ready", "active", "enabled (ready)", "nothing"],
+            [
+                "broken.example",
+                "invalid",
+                "not read",
+                "not read",
+                "DOMAIN is other.example, but the file name is for another domain",
+            ],
+            ["example.app", "ready", "active", "could not read", "Cloudflare returned invalid Email Routing state"],
+            [
+                "example.com",
+                "unused",
+                "not read",
+                "not read",
+                "nothing (the default file is for this domain and is used instead)",
+            ],
+            ["example.dev", "ready", "active", "could not read", &http_500(&format!("{}/email/routing", id('b')))],
+            [
+                "example.io",
+                "incomplete",
+                "pending",
+                "disabled (unknown)",
+                "DEST_EMAIL is required; the zone is pending; Email Routing is disabled",
+            ],
+            ["example.net", "ready", "could not read", "not read", mismatch],
+            ["example.org", "ready", "could not read", "not read", &http_500(&id('c'))],
+        ];
+        assert_eq!(shown(&overview), expected.map(|row| row.map(String::from)));
+        assert_eq!(overview.summary(), "8 domains, 6 need attention");
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().all(|request| request.starts_with("GET ")), "{requests:?}");
+        // Routing is never read from a zone that failed, or that is another domain's.
+        for zone in [id('c'), id('d')] {
+            assert!(!requests.contains(&format!("GET /zones/{zone}/email/routing")), "{requests:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_file_says_what_is_required() {
+        let directory = TempDir::new();
+        let error = load(&Context::new(&Silent), directory.0.join("missing.env")).unwrap_err();
+        assert_eq!(
+            describe(&error),
+            "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file are required; run cmail setup in a terminal first"
+        );
+    }
+}

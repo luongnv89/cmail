@@ -901,6 +901,104 @@ mod tests {
         }
     }
 
+    fn sample_overview() -> Overview {
+        use cmail::domains::State as Setup;
+        use domains::{Lookup, Routing, Row};
+        let row = |domain: &str, default, setup, problem: &str, zone, routing| Row {
+            domain: domain.into(),
+            default,
+            setup,
+            problem: problem.into(),
+            zone,
+            routing,
+        };
+        let routing = |enabled| Lookup::Found(Routing { enabled, status: "ready".into() });
+        Overview {
+            rows: vec![
+                row("example.com", true, Setup::Ready, "", Lookup::Found("active".into()), routing(true)),
+                row("example.org", false, Setup::Ready, "", Lookup::Failed("HTTP 500".into()), Lookup::Skipped),
+                row(
+                    "example.dev",
+                    false,
+                    Setup::Incomplete,
+                    "DEST_EMAIL is required",
+                    Lookup::Found("pending".into()),
+                    routing(false),
+                ),
+                row(
+                    "broken.example",
+                    false,
+                    Setup::Invalid,
+                    "DOMAIN is other.example",
+                    Lookup::Skipped,
+                    Lookup::Skipped,
+                ),
+            ],
+        }
+    }
+
+    /// The texts of the cells in the row that holds `text`, in column order.
+    fn row_of(window: &Harness<'_>, text: &str) -> Vec<String> {
+        let cell = window.get_by_label(text).accesskit_node().parent().unwrap();
+        let row = cell.parent().unwrap();
+        assert_eq!(row.role(), Role::Row, "{text}");
+        row.children()
+            .map(|cell| cell.children().filter_map(|node| node.label().or(node.value())).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn the_domains_screen_lists_every_domain_with_its_setup_zone_and_routing() {
+        let mut window = Harness::new_ui(move |ui| {
+            domains_view(ui, &State::Loaded(sample_overview()), &header(), &mut false);
+        });
+        window.run();
+        for text in ["Domains", "4 domains, 3 need attention", "Reload"] {
+            window.get_by_label(text);
+        }
+        let table = window.get_by_label("Configured domains").accesskit_node();
+        assert_eq!(
+            (table.role(), table.data().row_count(), table.data().column_count()),
+            (Role::Table, Some(5), Some(5))
+        );
+        assert_eq!(row_of(&window, "Needs attention"), ["Domain", "Setup", "Zone", "Email Routing", "Needs attention"]);
+        assert_eq!(
+            row_of(&window, "example.com (default)"),
+            ["example.com (default)", "ready", "active", "enabled (ready)", "nothing"]
+        );
+        // The domain that could not be read says why in its own row, beside the others.
+        assert_eq!(row_of(&window, "example.org"), ["example.org", "ready", "could not read", "not read", "HTTP 500"]);
+        assert_eq!(
+            row_of(&window, "example.dev"),
+            [
+                "example.dev",
+                "incomplete",
+                "pending",
+                "disabled (ready)",
+                "DEST_EMAIL is required; the zone is pending; Email Routing is disabled"
+            ]
+        );
+        assert_eq!(
+            row_of(&window, "broken.example"),
+            ["broken.example", "invalid", "not read", "not read", "DOMAIN is other.example"]
+        );
+    }
+
+    #[test]
+    fn the_domains_screen_says_while_it_loads_and_when_it_fails() {
+        for (state, heading, status) in [
+            (State::Loading, "Domains", "Loading domains…"),
+            (State::Failed("no network".into()), "Could not load domains", "no network"),
+        ] {
+            let mut window = Harness::new_ui(move |ui| {
+                domains_view(ui, &state, &header(), &mut false);
+            });
+            window.run();
+            assert_eq!(window.get_by_label(heading).accesskit_node().role(), Role::Heading);
+            window.get_by_label(status);
+        }
+    }
+
     #[test]
     fn the_switcher_starts_on_addresses_and_chooses_inboxes() {
         let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
@@ -912,6 +1010,9 @@ mod tests {
         window.get_by_label("Addresses").click();
         window.run();
         assert_eq!(window.state(), &Screen::Addresses);
+        window.get_by_label("Domains").click();
+        window.run();
+        assert_eq!(window.state(), &Screen::Domains);
     }
 
     #[test]
