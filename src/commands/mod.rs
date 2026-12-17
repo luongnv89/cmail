@@ -95,23 +95,21 @@ fn file_note(path: &Path, domain: &str) -> Option<String> {
 /// Name the exported variables that go before a domain's file: with several domains, one that is meant
 /// for another domain is easy to miss.
 fn warn_exported(ui: &Ui, command: Option<&Command>, source: &Source) {
-    let reads = !matches!(
-        command,
-        Some(
-            Command::Domains { .. }
-                | Command::Completion { .. }
-                | Command::Config {
-                    command: Some(ConfigCommand::Init | ConfigCommand::Set { .. } | ConfigCommand::Path)
-                }
-        )
-    );
+    let overrides = match command {
+        Some(Command::Setup(args)) => setup::overrides(source.domain.clone(), args),
+        Some(Command::Domains { .. } | Command::Completion { .. }) => return,
+        Some(Command::Config {
+            command: Some(ConfigCommand::Init | ConfigCommand::Set { .. } | ConfigCommand::Path),
+        }) => return,
+        _ if !config::exists_or_link(&source.path) => return,
+        _ => source.overrides(),
+    };
     let default_for =
         |domain: &String| source.path == config::default_path() && config::saved_for(&source.path, domain);
-    let of_domain = config::is_own_file(&source.path) || source.domain.as_ref().is_some_and(default_for);
-    if !reads || !of_domain {
+    if !config::is_own_file(&source.path) && !source.domain.as_ref().is_some_and(default_for) {
         return;
     }
-    let names = source.exported();
+    let names = config::exported(&source.path, &overrides);
     if !names.is_empty() {
         let (are, them) = if names.len() == 1 { ("is", "it") } else { ("are", "them") };
         ui.warn(&format!(

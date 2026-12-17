@@ -142,17 +142,15 @@ impl Source {
     pub fn overrides(&self) -> Overrides {
         Overrides { domain: self.domain.clone(), ..Overrides::default() }
     }
+}
 
-    /// The environment variables that change what this file says, by name.
-    pub fn exported(&self) -> Vec<&'static str> {
-        let (path, overrides) = (&self.path, self.overrides());
-        match (Config::read(path.clone(), &overrides), Config::merge(path.clone(), unset(), &overrides)) {
-            (Ok(used), Ok(saved)) => KEYS
-                .into_iter()
-                .filter(|key| std::env::var_os(key).is_some() && used.get(key) != saved.get(key))
-                .collect(),
-            _ => Vec::new(),
+/// The environment variables that change what a file says in a run with these overrides, by name.
+pub fn exported(path: &Path, overrides: &Overrides) -> Vec<&'static str> {
+    match (Config::read(path.into(), overrides), Config::merge(path.into(), unset(), overrides)) {
+        (Ok(used), Ok(saved)) => {
+            KEYS.into_iter().filter(|key| std::env::var_os(key).is_some() && used.get(key) != saved.get(key)).collect()
         }
+        _ => Vec::new(),
     }
 }
 
@@ -788,17 +786,16 @@ pub fn delete_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `cmail config init`: create a private template, for `domain` if given; keep an existing file.
-pub fn init(path: &Path, domain: Option<&str>) -> Result<String> {
+/// Create a private template, for `domain` if given. False when there is a file already, which is kept.
+pub fn init(path: &Path, domain: Option<&str>) -> Result<bool> {
     if exists_or_link(path) {
         read_file(path)?;
-        return Ok(format!("Configuration already exists: {}", path.display()));
+        return Ok(false);
     }
     let domain = domain.map(str::to_ascii_lowercase);
     let settings: Vec<(&str, &str)> = domain.iter().map(|domain| ("DOMAIN", domain.as_str())).collect();
     create_files(&[(path.to_path_buf(), with_settings(TEMPLATE.as_bytes(), &settings))])?;
-    let option = domain.map(|domain| format!(" --domain {domain}")).unwrap_or_default();
-    Ok(format!("Created private configuration: {}\nNext: cmail setup{option}", path.display()))
+    Ok(true)
 }
 
 /// Setup-only creation and permission repair (the old `env_init`).

@@ -7,6 +7,7 @@ use crate::output::{check, envelope, record};
 use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mode, Role};
 use crate::term;
 use crate::ui::Ui;
+use cmail::forward::quoted;
 use serde_json::{Map, Value};
 
 pub fn run(ui: &Ui, command: &ConfigCommand, source: Source) -> Result<()> {
@@ -14,10 +15,7 @@ pub fn run(ui: &Ui, command: &ConfigCommand, source: Source) -> Result<()> {
         return config_error("DOMAIN has an invalid value"); // before it can name the wrong file
     }
     match command {
-        ConfigCommand::Init => {
-            ui.print(&config::init(&source.path, source.domain.as_deref())?);
-            Ok(())
-        }
+        ConfigCommand::Init => init(ui, &source),
         ConfigCommand::Show => show(ui, source),
         ConfigCommand::Check => check_ready(ui, source),
         ConfigCommand::Set { key, value, stdin } => set(ui, source, key, value.as_deref(), *stdin),
@@ -26,6 +24,23 @@ pub fn run(ui: &Ui, command: &ConfigCommand, source: Source) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn init(ui: &Ui, source: &Source) -> Result<()> {
+    let path = source.path.display().to_string();
+    if !config::init(&source.path, source.domain.as_deref())? {
+        ui.print(&format!("Configuration already exists: {path}"));
+        return Ok(());
+    }
+    let setup = match &source.domain {
+        None => "cmail setup".into(),
+        Some(domain) if config::home_path(domain) == source.path => {
+            format!("cmail setup --domain {}", domain.to_ascii_lowercase())
+        }
+        Some(_) => format!("cmail --config {} setup", quoted(&path)), // --domain alone would find another file
+    };
+    ui.print(&format!("Created private configuration: {path}\nNext: {setup}"));
+    Ok(())
 }
 
 fn show(ui: &Ui, source: Source) -> Result<()> {
@@ -176,14 +191,33 @@ fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool) -> 
     // Compare a new DOMAIN with the saved one, as errors name the zone ID it clears.
     let mut config = Config::read(source.path.clone(), &source.overrides())?;
     if let Ok(saved) = config::read_file(&config.path) {
-        let saved = config::value_of(&saved, "DOMAIN");
-        if let Some(domain) = source.domain.filter(|domain| !saved.is_empty() && !saved.eq_ignore_ascii_case(domain)) {
-            let path = source.path.display();
-            return config_error(format!("{path} is for {saved}, not for {domain}; nothing was saved"));
+        config.put("DOMAIN", config::value_of(&saved, "DOMAIN"));
+        if let Some(domain) = source.domain {
+            return set_for(ui, config, &domain.to_ascii_lowercase(), key, &value);
         }
-        config.put("DOMAIN", saved);
     }
     config.set(key, &value)?;
+    ui.print(&format!("Updated {key} (value hidden)."));
+    Ok(())
+}
+
+/// Update a setting of `domain` only. A file without a `DOMAIN` becomes the file of this one, so that the
+/// setting is not taken for another domain's later.
+fn set_for(ui: &Ui, mut config: Config, domain: &str, key: &str, value: &str) -> Result<()> {
+    let locked = config.lock()?;
+    let saved = locked.get("DOMAIN");
+    if !saved.is_empty() && !saved.eq_ignore_ascii_case(domain) {
+        let path = config.path.display();
+        return config_error(format!("{path} is for {saved}, not for {domain}; nothing was saved"));
+    }
+    if saved.is_empty() && key != "DOMAIN" {
+        let zone = (key != "CF_ZONE_ID").then_some(("CF_ZONE_ID", ""));
+        let changes: Vec<_> = zone.into_iter().chain([("DOMAIN", domain), (key, value)]).collect();
+        config.save(locked, &changes)?;
+    } else {
+        drop(locked); // set takes the lock itself
+        config.set(key, value)?;
+    }
     ui.print(&format!("Updated {key} (value hidden)."));
     Ok(())
 }

@@ -600,6 +600,25 @@ class Domains(unittest.TestCase):
                 self.assertIn('DOMAIN has an invalid value', err)
         self.assertEqual(self.files(), before)
 
+    def test_config_set_claims_a_file_without_a_domain(self):
+        self.private(self.default, 'DOMAIN=\nCF_ZONE_ID=' + 'a' * 32 + '\n')
+        self.cmail('config', 'set', 'DEST_EMAIL', OWNER, '--domain', 'Example.org')
+        saved = self.default.read_text()
+        self.assertEqual(saved, f"CF_ZONE_ID=''\nDOMAIN='example.org'\nDEST_EMAIL='{OWNER}'\n")
+        # So the next domain cannot replace the value of this one.
+        _, err = self.cmail('config', 'set', 'DEST_EMAIL', 'b@example.net', '--domain', 'example.net', code=3)
+        self.assertIn('example.net has no configuration file', err)
+        self.assertEqual(self.default.read_text(), saved)
+        self.cmail('config', 'set', 'DOMAIN', 'example.net', '--domain', 'example.org')
+        self.assertIn("DOMAIN='example.net'\n", self.default.read_text())
+
+    def test_config_init_names_the_file_it_made(self):
+        chosen = self.home / 'chosen.env'
+        out, _ = self.cmail('config', 'init', '--config', chosen, '--domain', 'example.org')
+        self.assertEqual(out, f"Created private configuration: {chosen}\nNext: cmail --config '{chosen}' setup\n")
+        self.assertIn("DOMAIN='example.org'\n", chosen.read_text())
+        self.assertEqual(self.cmail('config', 'init', '--config', chosen)[0], f'Configuration already exists: {chosen}\n')
+
     def test_a_chosen_file_with_a_domain(self):
         self.private(self.own, self.ORG)
         chosen = self.home / 'chosen.env'
@@ -628,6 +647,10 @@ class Domains(unittest.TestCase):
         # --config can name the same file, and then DOMAIN goes before it too.
         self.assertIn('DOMAIN, DEST_EMAIL, CLOUDFLARE_API_TOKEN are exported', self.cmail('config', 'show', '--config', self.own, env=env)[1])
         self.assertIn('DEST_EMAIL is exported and used', self.cmail('config', 'show', '--domain', 'example.com', env={'DEST_EMAIL': 'env@example.net'})[1])
+        # An option goes before the variable, so only the others are named.
+        _, err = self.cmail('setup', '--domain', 'example.org', '--dry-run', '--destination', OWNER, env=env)
+        self.assertIn('CLOUDFLARE_API_TOKEN is exported and used', err)
+        self.assertNotIn('exported', self.cmail('doctor', '--domain', 'example.net', env=env, code=3)[1])
         # No warning when nothing differs, when the file is not read, or for a chosen file or the default one on its own.
         chosen = self.home / 'chosen.env'
         self.private(chosen, config('example.org', 'token-org'))

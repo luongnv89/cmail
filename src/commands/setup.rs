@@ -86,6 +86,16 @@ pub fn setup(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<Strin
     }
 }
 
+/// What the options of this run replace in the configuration.
+pub fn overrides(domain: Option<String>, args: &SetupArgs) -> Overrides {
+    Overrides {
+        domain,
+        destination: args.destination.clone(),
+        addresses: args.addresses.clone(),
+        registrar: args.registrar.map(|r| r.as_str().to_string()),
+    }
+}
+
 /// The configuration cannot be read: say why, then what to correct.
 fn unreadable(ctx: &Context<'_>, ui: &Ui, error: &Error, advice: &str) -> Result<()> {
     ui.report(error);
@@ -94,13 +104,7 @@ fn unreadable(ctx: &Context<'_>, ui: &Ui, error: &Error, advice: &str) -> Result
 }
 
 fn run(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, args: &SetupArgs) -> Result<()> {
-    let overrides = Overrides {
-        domain: source.domain,
-        destination: args.destination.clone(),
-        addresses: args.addresses.clone(),
-        registrar: args.registrar.map(|r| r.as_str().to_string()),
-    };
-    let setup = match Setup::load(source.path, overrides) {
+    let setup = match Setup::load(source.path, overrides(source.domain, args)) {
         Ok(setup) => setup,
         Err(error) => {
             let advice = "cmail: could not load config; correct the selected private configuration.\n";

@@ -195,7 +195,7 @@ If the domain has no file of its own:
 - `config init` creates it with `DOMAIN` set, and so does `domains add`. `config path` prints where it would be, and `doctor` reports it as missing.
 - The other commands stop with exit 3 and say how to create it.
 
-`config set` refuses to change a file that is for another domain than `--domain`. `domains` and `completion` do not accept the option.
+`config set` refuses to change a file that is for another domain than `--domain`. If the file has no `DOMAIN` yet, it also saves this one. `domains` and `completion` do not accept the option.
 
 Environment values go before a domain's file as before any other, so a variable exported for one domain also applies to the next. When one replaces a value in a domain's file, cmail names the variable on stderr, never its value. It does not warn for the default file used without `--domain`.
 
