@@ -66,9 +66,9 @@ without a terminal, add --yes.";
 
 const APP_ABOUT: &str = "\
 Open the desktop app, cmail-app, installed next to cmail or on PATH. It needs a
-graphical session; the other commands work without one. The app reads only its
+graphical session; the other commands work without one. The app uses only its
 configuration file (--config, else the default file), never exported settings
-such as DOMAIN or CLOUDFLARE_API_TOKEN.";
+such as DOMAIN or CLOUDFLARE_API_TOKEN, and asks before it changes it.";
 
 const NOTIFY_ABOUT: &str = "\
 Send a plain-text message through Cloudflare Email Sending to your own verified

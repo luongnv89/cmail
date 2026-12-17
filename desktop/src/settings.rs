@@ -1,0 +1,939 @@
+//! The Settings screen: every setting of the configuration file, changed with the checks of
+//! `cmail config set`, and existing files imported as `cmail domains import` imports them.
+//!
+//! A token is shown only as set or not set. A new one is typed into a masked field that starts
+//! empty and is emptied when it is saved, so the window never holds or shows a token it could read
+//! back. Each change asks first; No changes nothing.
+//!
+//! Each setting's field has an id of its own, and a token field's state, undo history included, is
+//! dropped once it closes, so undo in another field never brings a typed token back.
+
+use crate::runner::describe;
+use cmail::config::{self, Config};
+use cmail::context::Context;
+use cmail::domains;
+use cmail::error::{die, Result};
+use cmail::forward::quoted;
+use eframe::egui;
+use egui::accesskit::{Live, Role};
+use std::path::{Path, PathBuf};
+
+/// One setting as the screen shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setting {
+    pub key: &'static str,
+    pub secret: bool,
+    /// The value, or `set` or `not set` for a token.
+    pub shown: String,
+    /// What a change starts with: the value, unless it is a token or redacted.
+    pub start: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// Every setting; none when the file does not exist.
+    pub rows: Vec<Setting>,
+    /// What the last change did, or why it did not.
+    pub outcome: Option<std::result::Result<Vec<String>, String>>,
+    /// The outcome is of an import, so it is shown under Import; else under the settings.
+    pub import: bool,
+}
+
+impl Settings {
+    pub fn summary(&self) -> String {
+        if self.rows.is_empty() {
+            return "No configuration file yet".into();
+        }
+        let set = self.rows.iter().filter(|row| row.shown != "not set").count();
+        format!("{set} of {} settings set", self.rows.len())
+    }
+
+    /// A change was saved.
+    pub fn changed(&self) -> bool {
+        matches!(self.outcome, Some(Ok(_)))
+    }
+}
+
+/// Every setting the file at `path` saves, as `cmail config show` shows them.
+pub fn load(path: &Path) -> Result<Settings> {
+    if !config::exists_or_link(path) {
+        return Ok(Settings { rows: Vec::new(), outcome: None, import: false });
+    }
+    let config = Config::saved(path.to_path_buf())?;
+    let rows = config::KEYS
+        .into_iter()
+        .map(|key| {
+            let secret = config::is_secret(key);
+            let value = if secret { String::new() } else { config::public_value(&config, key) };
+            let shown = match (secret, config.get(key).is_empty()) {
+                (true, false) => "set".to_string(),
+                (_, true) => "not set".to_string(),
+                (false, false) => value.clone(),
+            };
+            let start = if value == "<redacted>" { String::new() } else { value };
+            Setting { key, secret, shown, start }
+        })
+        .collect();
+    Ok(Settings { rows, outcome: None, import: false })
+}
+
+/// What the user asked the screen to change.
+pub enum Action {
+    Save { key: &'static str, value: String },
+    Import(Vec<PathBuf>),
+}
+
+/// Save one setting once the user approves it; then the settings as they are now, with the outcome.
+pub fn save(ctx: &Context<'_>, path: PathBuf, key: &'static str, value: String) -> Result<Settings> {
+    let saved = set(ctx, &path, key, &value);
+    load(&path).map(|settings| Settings { outcome: Some(saved.map_err(|error| describe(&error))), ..settings })
+}
+
+fn set(ctx: &Context<'_>, path: &Path, key: &'static str, value: &str) -> Result<Vec<String>> {
+    config::check_value(key, value)?;
+    let change = match (value.is_empty(), config::is_secret(key)) {
+        (true, _) => "Clear",
+        (false, true) => "Replace",
+        (false, false) => "Change",
+    };
+    if !ctx.prompts.confirm(&format!("{change} {key} in {}?", path.display())) {
+        return die("cancelled — nothing was changed");
+    }
+    config::set_checked(|| Config::saved(path.to_path_buf()), None, key, value)?;
+    Ok(vec![format!("Updated {key} (value hidden).")])
+}
+
+/// Copy configuration files, each to the file of its DOMAIN in `domains/` beside `path`, once the
+/// user approves it; then the settings as they are now, with the outcome.
+pub fn import(ctx: &Context<'_>, path: PathBuf, sources: Vec<PathBuf>) -> Result<Settings> {
+    let imported = copy(ctx, &path, &sources);
+    let outcome = Some(imported.map_err(|error| describe(&error)));
+    load(&path).map(|settings| Settings { outcome, import: true, ..settings })
+}
+
+fn copy(ctx: &Context<'_>, path: &Path, sources: &[PathBuf]) -> Result<Vec<String>> {
+    for source in sources {
+        ctx.info(&source.display().to_string());
+    }
+    let folder = path.with_file_name("domains");
+    let question = format!("Copy these files to {}, each to the file of its DOMAIN?", folder.display());
+    if !ctx.prompts.confirm(&question) {
+        return die("cancelled — nothing was imported");
+    }
+    let imported = domains::import(path, sources)?;
+    let mut lines = Vec::new();
+    for file in imported.iter().filter(|file| file.mode & 0o077 != 0) {
+        let source = file.source.display().to_string();
+        lines.push(format!(
+            "Warning: {source} has mode {:o}, so other users may be able to read the tokens in it — delete it, or run: chmod 600 {}",
+            file.mode,
+            quoted(&source)
+        ));
+    }
+    lines.extend(imported.iter().map(|file| format!("Imported {}: {}", file.domain, file.path.display())));
+    lines.push("These are copies; the original files are unchanged.".into());
+    Ok(lines)
+}
+
+/// The files typed into the import field, one full path per line.
+pub fn paths(typed: &str) -> std::result::Result<Vec<PathBuf>, String> {
+    let paths: Vec<PathBuf> = typed.lines().map(str::trim).filter(|line| !line.is_empty()).map(PathBuf::from).collect();
+    if paths.is_empty() {
+        return Err("Give the full path of at least one file.".into());
+    }
+    match paths.iter().find(|path| !path.is_absolute()) {
+        Some(path) => {
+            Err(format!("{} is not a full path; give each file's full path, starting with /.", path.display()))
+        }
+        None => Ok(paths),
+    }
+}
+
+/// What has been typed on the screen. It lives outside [`Settings`], so a reload keeps it.
+#[derive(Default)]
+pub struct Form {
+    /// The setting being changed and the value typed for it. A token's field starts empty.
+    editing: Option<(&'static str, String)>,
+    /// The files to import, one per line.
+    import: String,
+    /// Why the typed files cannot be imported.
+    import_error: Option<String>,
+    /// The field for a change has just opened: it gets the keyboard and is scrolled into view.
+    focus: bool,
+    /// The setting last opened for a change. Its button gets the keyboard back when the field closes.
+    opened: Option<&'static str>,
+    /// Give that button the keyboard on the next frame.
+    refocus: bool,
+    /// A change has just ended: scroll its outcome into view.
+    reveal: bool,
+    /// A change was refused or cancelled and its field stays open: the field gets the keyboard back,
+    /// and the refusal is read with it.
+    refused: Option<&'static str>,
+    /// Give the field the keyboard on the next frame; the outcome is scrolled to instead of the field.
+    refocus_field: bool,
+    /// An import has just ended: Import gets the keyboard back, or the field when nothing was imported.
+    refocus_import: bool,
+}
+
+impl Form {
+    /// A change ended with `settings`. What was typed for a saved change is done with, the outcome
+    /// is scrolled into view, and a setting whose field has closed gets the keyboard back. That
+    /// waits until now, so the question asked first could take the keyboard.
+    pub fn finished(&mut self, settings: &Settings) {
+        if settings.outcome.is_none() {
+            return;
+        }
+        if settings.changed() {
+            *self = Form { opened: self.opened, ..Form::default() };
+        }
+        self.reveal = true;
+        self.refocus = !settings.import && self.editing.is_none();
+        self.refused = if settings.import { None } else { self.editing.as_ref().map(|(key, _)| *key) };
+        self.refocus_field = self.refused.is_some();
+        self.refocus_import = settings.import;
+    }
+}
+
+/// The id of the field for `key`: each setting has its own, so no field loads another's state.
+fn field_id(key: &str) -> egui::Id {
+    egui::Id::unique(("setting", key))
+}
+
+/// Draw the settings, the field for a change and the import; the change the user asked for, if any.
+pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<Action> {
+    let mut action = None;
+    // A token's field keeps nothing once it closes, undo history included.
+    for row in settings.rows.iter().filter(|row| row.secret) {
+        if form.editing.as_ref().is_none_or(|(key, _)| *key != row.key) {
+            ui.ctx().data_mut(|data| data.remove::<egui::text_edit::TextEditState>(field_id(row.key)));
+        }
+    }
+    if settings.rows.is_empty() {
+        ui.label("There is no configuration file yet. Run cmail config init in a terminal to create it.");
+    } else {
+        // Grid cells do not wrap; values get the width the other columns leave, so Change stays in view.
+        let wrapped = |ui: &egui::Ui, text: &str, width: f32| {
+            egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
+        };
+        let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
+        let keys = settings.rows.iter().map(|row| width(row.key)).fold(width("Setting"), f32::max);
+        let button = width("Replace").max(width("Change")) + 2.0 * ui.spacing().button_padding.x;
+        let value_width = (ui.available_width() - keys - button - 2.0 * 24.0).max(160.0);
+        egui::Grid::new("settings").num_columns(3).striped(true).spacing([24.0, 6.0]).show(ui, |ui| {
+            ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                node.set_role(Role::Table);
+                node.set_label("Every setting");
+                node.set_row_count(settings.rows.len() + 1);
+                node.set_column_count(3);
+            });
+            let title = |text: &str| egui::RichText::new(text).strong();
+            let titles = [title("Setting"), title("Value"), title("Change")];
+            row(ui, 0, Role::ColumnHeader, titles.map(|text| move |ui: &mut egui::Ui| ui.label(text)));
+            for (index, setting) in settings.rows.iter().enumerate() {
+                let verb = if setting.secret { "Replace" } else { "Change" };
+                let name = format!("{verb} {}", setting.key);
+                let refocus = form.refocus && form.opened == Some(setting.key);
+                // After Cancel the button is scrolled to; when a change ends, its outcome is instead.
+                let scroll = refocus && !form.reveal;
+                let value: egui::WidgetText = wrapped(ui, &setting.shown, value_width).into();
+                let mut clicked = false;
+                row(
+                    ui,
+                    index + 1,
+                    Role::Cell,
+                    [
+                        Box::new(|ui: &mut egui::Ui| ui.label(setting.key))
+                            as Box<dyn FnOnce(&mut egui::Ui) -> egui::Response>,
+                        Box::new(|ui: &mut egui::Ui| ui.label(value)),
+                        Box::new(|ui: &mut egui::Ui| {
+                            let button = ui.button(verb);
+                            if refocus {
+                                button.request_focus();
+                            }
+                            if scroll {
+                                button.scroll_to_me(None);
+                            }
+                            ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(name.as_str()));
+                            clicked = button.clicked();
+                            button
+                        }),
+                    ],
+                );
+                if clicked {
+                    form.refused = None;
+                    form.editing = Some((setting.key, setting.start.clone()));
+                    form.opened = Some(setting.key);
+                    form.focus = true;
+                }
+            }
+        });
+        form.refocus = false;
+    }
+    if !settings.import {
+        outcome(ui, settings, form);
+    }
+    if !settings.rows.is_empty() {
+        if let Some(save) = change(ui, settings, form) {
+            action = Some(save);
+        }
+    }
+    ui.add_space(12.0);
+    crate::subheading(ui, "Import configuration files");
+    let label = ui.label(
+        "Copy existing .env-* files, each to the file of its DOMAIN in the domains folder beside the configuration \
+         file. The files themselves are not changed. Give one full path per line:",
+    );
+    let field = ui.add(egui::TextEdit::multiline(&mut form.import).desired_rows(2)).labelled_by(label.id);
+    if let Some(error) = &form.import_error {
+        // Read out when it appears, and with the field it is about.
+        ui.ctx().accesskit_node_builder(field.id, |node| node.set_description(error.as_str()));
+        live(ui, error);
+    }
+    let button = ui.button("Import");
+    if std::mem::take(&mut form.refocus_import) {
+        if settings.changed() {
+            button.request_focus();
+        } else {
+            field.request_focus();
+        }
+    }
+    if button.clicked() {
+        match paths(&form.import) {
+            Ok(sources) => {
+                form.import_error = None;
+                action = Some(Action::Import(sources));
+            }
+            Err(error) => form.import_error = Some(error),
+        }
+    }
+    if settings.import {
+        outcome(ui, settings, form);
+    }
+    action
+}
+
+/// What the last change did, next to what asked for it; scrolled into view when it has just ended.
+fn outcome(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) {
+    let lines = match &settings.outcome {
+        Some(Ok(lines)) => lines.clone(),
+        Some(Err(message)) => vec![format!("Not saved: {message}")],
+        None => return,
+    };
+    let shown = lines.iter().map(|line| live(ui, line).rect).fold(egui::Rect::NOTHING, egui::Rect::union);
+    if std::mem::take(&mut form.reveal) {
+        ui.scroll_to_rect(shown, None);
+    }
+}
+
+/// The field for the setting being changed, and Save; the save once the user asks for it.
+fn change(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<Action> {
+    let (key, typed) = form.editing.as_mut()?;
+    let key = *key;
+    let secret = settings.rows.iter().any(|row| row.key == key && row.secret);
+    ui.add_space(8.0);
+    let heading = if secret { format!("Replacing {key}") } else { format!("Changing {key}") };
+    crate::subheading(ui, &heading);
+    let hint = if secret {
+        "Type the new token. It is saved as typed and never shown. An empty field removes the token."
+    } else {
+        "An empty field clears the setting."
+    };
+    let label = ui.label(format!("New value of {key}. {hint}"));
+    let field = ui.add(egui::TextEdit::singleline(typed).id(field_id(key)).password(secret)).labelled_by(label.id);
+    if std::mem::take(&mut form.focus) {
+        // egui does not scroll to a field that gets the keyboard; it may open below the window.
+        field.request_focus();
+        field.scroll_to_me(Some(egui::Align::Center));
+    }
+    if std::mem::take(&mut form.refocus_field) {
+        field.request_focus();
+    }
+    if let (Some(Err(message)), false, true) = (&settings.outcome, settings.import, form.refused == Some(key)) {
+        let refusal = format!("Not saved: {message}");
+        ui.ctx().accesskit_node_builder(field.id, |node| node.set_description(refusal.as_str()));
+    }
+    let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let (save, cancel) = ui.horizontal(|ui| (ui.button("Save").clicked(), ui.button("Cancel").clicked())).inner;
+    if cancel {
+        form.editing = None;
+        form.refocus = true;
+        return None;
+    }
+    if !(save || entered) {
+        return None;
+    }
+    // A token leaves the window at once; a public value stays typed until it is saved.
+    let value = if secret { form.editing.take().map(|(_, typed)| typed).unwrap_or_default() } else { typed.clone() };
+    Some(Action::Save { key, value })
+}
+
+/// A line a screen reader reads out when it appears or changes.
+fn live(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let label = ui.label(text);
+    ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
+    label
+}
+
+/// One grid row, also a table row for a screen reader, as [`crate::table_row`] draws one; a cell here
+/// may hold a button as well as text.
+fn row<F: FnOnce(&mut egui::Ui) -> egui::Response>(ui: &mut egui::Ui, index: usize, role: Role, cells: [F; 3]) {
+    let row = ui.new_child(egui::UiBuilder::new().accessibility_role(Role::Row)).unique_id();
+    let mut bounds = egui::Rect::NOTHING;
+    for (column, cell) in cells.into_iter().enumerate() {
+        let builder = egui::UiBuilder::new().accessibility_role(role).accessibility_parent(row);
+        let cell = ui.scope_builder(builder, cell).response;
+        ui.ctx().accesskit_node_builder(cell.id, |node| {
+            node.set_row_index(index);
+            node.set_column_index(column);
+        });
+        bounds = bounds.union(cell.rect);
+    }
+    ui.ctx().accesskit_node_builder(row, |node| {
+        node.set_row_index(index);
+        node.set_bounds(egui::accesskit::Rect::new(
+            bounds.min.x.into(),
+            bounds.min.y.into(),
+            bounds.max.x.into(),
+            bounds.max.y.into(),
+        ));
+    });
+    ui.end_row();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::tests::{done, question};
+    use crate::runner::{Answer, Kind, Operation, Workers};
+    use crate::tests::{header, tree_text, TempDir};
+    use crate::{settings_view, State};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::Harness;
+    use std::os::unix::fs::PermissionsExt;
+
+    const OLD: &str = "synthetic-old-token-41c7";
+    const NEW: &str = "synthetic-new-token-8d2b";
+
+    fn file(directory: &TempDir) -> PathBuf {
+        directory.config(&format!(
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN={OLD}\n\
+             CF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+        ))
+    }
+
+    /// A change run as the window runs it. Its question, if it asks one, gets `answer`.
+    fn run(path: &Path, action: Action, answer: Option<Answer>) -> (Option<(Vec<String>, Kind)>, Settings) {
+        let path = path.to_path_buf();
+        let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| match action {
+            Action::Save { key, value } => save(ctx, path, key, value),
+            Action::Import(sources) => import(ctx, path, sources),
+        });
+        let asked = answer.map(|answer| {
+            let asked = question(&operation);
+            let seen = (asked.shown.clone(), asked.kind.clone());
+            asked.answer(answer);
+            seen
+        });
+        (asked, done(&operation).0.unwrap())
+    }
+
+    fn save_of(key: &'static str, value: &str) -> Action {
+        Action::Save { key, value: value.into() }
+    }
+
+    fn outcome(settings: &Settings) -> std::result::Result<Vec<String>, String> {
+        settings.outcome.clone().expect("an outcome")
+    }
+
+    fn shown(settings: &Settings, key: &str) -> (String, String) {
+        let row = settings.rows.iter().find(|row| row.key == key).unwrap();
+        (row.shown.clone(), row.start.clone())
+    }
+
+    /// The Settings screen with `settings` loaded, and the change it asks for.
+    fn window(settings: Settings) -> Harness<'static, (Form, Option<Action>)> {
+        window_at(settings, egui::vec2(900.0, 1000.0))
+    }
+
+    /// The Settings screen in a window of `size`.
+    fn window_at(settings: Settings, size: egui::Vec2) -> Harness<'static, (Form, Option<Action>)> {
+        let header = header();
+        let mut harness = Harness::new_ui_state(
+            move |ui, (form, change): &mut (Form, Option<Action>)| {
+                let (_, asked) = settings_view(ui, &State::Loaded(settings.clone()), &header, &mut false, form);
+                if asked.is_some() {
+                    *change = asked;
+                }
+            },
+            (Form::default(), None),
+        );
+        harness.set_size(size).run();
+        harness
+    }
+
+    #[test]
+    fn every_setting_is_shown_and_a_token_only_as_set_or_not_set() {
+        let directory = TempDir::new();
+        let path = file(&directory);
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.rows.iter().map(|row| row.key).collect::<Vec<_>>(), config::KEYS);
+        assert_eq!(shown(&settings, "DOMAIN"), ("example.com".into(), "example.com".into()));
+        assert_eq!(shown(&settings, "CLOUDFLARE_API_TOKEN"), ("set".into(), String::new()));
+        assert_eq!(shown(&settings, "GDDY_PAT"), ("not set".into(), String::new()));
+        assert_eq!(shown(&settings, "NOTIFY_FROM"), ("not set".into(), String::new()));
+        assert_eq!(settings.summary(), "8 of 13 settings set");
+        assert!(!format!("{settings:?}").contains(OLD));
+        let window = window(settings);
+        for text in ["Settings", "8 of 13 settings set", "DOMAIN", "example.com", "Change DOMAIN", "Replace GDDY_PAT"] {
+            window.get_by_label(text);
+        }
+        assert_eq!(window.get_by_label("Settings").accesskit_node().role(), Role::Heading);
+        let texts = tree_text(&window);
+        assert!(texts.iter().all(|text| !text.contains(OLD)), "{texts:?}");
+    }
+
+    #[test]
+    fn a_value_with_a_token_in_it_is_neither_shown_nor_offered_for_a_change() {
+        let directory = TempDir::new();
+        let path = directory.config(&format!("DOMAIN=example.com\nNOTIFY_FROM={}\n", "n".repeat(40)));
+        let settings = load(&path).unwrap();
+        assert_eq!(shown(&settings, "NOTIFY_FROM"), ("<redacted>".into(), String::new()));
+    }
+
+    #[test]
+    fn a_missing_file_says_how_to_create_it_and_still_offers_import() {
+        let directory = TempDir::new();
+        let settings = load(&directory.0.join("config.env")).unwrap();
+        assert_eq!(settings.rows, []);
+        let window = window(settings);
+        window.get_by_label("No configuration file yet");
+        window.get_by_label("There is no configuration file yet. Run cmail config init in a terminal to create it.");
+        window.get_by_label("Import");
+    }
+
+    #[test]
+    fn a_setting_is_checked_as_config_set_checks_it_and_saved_only_after_yes() {
+        let directory = TempDir::new();
+        let path = file(&directory);
+        let before = std::fs::read_to_string(&path).unwrap();
+        for (key, value, error) in [
+            ("DOMAIN", "bad..example", "DOMAIN has invalid input"),
+            ("DOMAIN", "exämple.com", "DOMAIN has invalid input"),
+            ("DEST_EMAIL", "\"owner\"@example.net <b>", "DEST_EMAIL has invalid input"),
+            ("REGISTRAR", "namecheap", "REGISTRAR has invalid input"),
+            ("ADDRESSES", &"a".repeat(4097), "value exceeds 4096 bytes"),
+        ] {
+            // Refused before anything is asked: run() would fail on a question.
+            let (_, settings) = run(&path, save_of(key, value), None);
+            assert_eq!(outcome(&settings), Err(error.to_string()), "{key}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{key}");
+        }
+        let question = Kind::Confirm(format!("Change DOMAIN in {}?", path.display()));
+        let (asked, settings) = run(&path, save_of("DOMAIN", "example.org"), Some(Answer::No));
+        assert_eq!(asked, Some((vec![], question.clone())));
+        assert_eq!(outcome(&settings), Err("cancelled — nothing was changed".into()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "No must change nothing");
+
+        let (asked, settings) = run(&path, save_of("DOMAIN", "example.org"), Some(Answer::Yes));
+        assert_eq!(asked, Some((vec![], question)));
+        assert_eq!(outcome(&settings), Ok(vec!["Updated DOMAIN (value hidden).".into()]));
+        assert!(settings.changed());
+        assert_eq!(shown(&settings, "DOMAIN").0, "example.org");
+        assert_eq!(shown(&settings, "CF_ZONE_ID").0, "not set", "a new DOMAIN clears the zone ID, as with config set");
+
+        let (asked, settings) = run(&path, save_of("DEST_EMAIL", ""), Some(Answer::Yes));
+        assert_eq!(asked.unwrap().1, Kind::Confirm(format!("Clear DEST_EMAIL in {}?", path.display())));
+        assert_eq!(shown(&settings, "DEST_EMAIL").0, "not set");
+    }
+
+    #[test]
+    fn a_token_is_replaced_in_a_masked_empty_field_and_never_shown() {
+        let directory = TempDir::new();
+        let path = file(&directory);
+        let no_token = |texts: Vec<String>, when: &str| {
+            assert!(texts.iter().all(|text| !text.contains(OLD) && !text.contains(NEW)), "{when}: {texts:?}");
+        };
+        let mut window = window(load(&path).unwrap());
+        no_token(tree_text(&window), "before");
+        window.get_by_label("Replace CLOUDFLARE_API_TOKEN").click();
+        window.run();
+        window.get_by_label("Replacing CLOUDFLARE_API_TOKEN");
+        let field = window.get_by_role(Role::PasswordInput);
+        assert!(field.accesskit_node().value().unwrap_or_default().is_empty(), "never prefilled");
+        field.type_text(NEW);
+        window.run();
+        no_token(tree_text(&window), "typed");
+        window.get_by_label("Save").click();
+        window.run();
+        assert_eq!(window.query_all_by_role(Role::PasswordInput).count(), 0, "the field goes once saved");
+        no_token(tree_text(&window), "after Save");
+        let Some(Action::Save { key, value }) = window.state_mut().1.take() else { panic!("Save asked for nothing") };
+        assert_eq!((key, value.as_str()), ("CLOUDFLARE_API_TOKEN", NEW));
+        assert!(window.state().0.editing.is_none(), "the typed token is not kept");
+
+        let (asked, settings) = run(&path, Action::Save { key, value }, Some(Answer::Yes));
+        let (shown_lines, kind) = asked.unwrap();
+        assert_eq!(kind, Kind::Confirm(format!("Replace CLOUDFLARE_API_TOKEN in {}?", path.display())));
+        no_token(shown_lines, "question");
+        assert_eq!(outcome(&settings), Ok(vec!["Updated CLOUDFLARE_API_TOKEN (value hidden).".into()]));
+        assert_eq!(config::value_of(&config::read_file(&path).unwrap(), "CLOUDFLARE_API_TOKEN"), NEW);
+        no_token(vec![format!("{settings:?}")], "loaded state");
+        let window = self::window(settings);
+        window.get_by_label("Updated CLOUDFLARE_API_TOKEN (value hidden).");
+        no_token(tree_text(&window), "after the reload");
+
+        let bad = format!("{NEW}\t");
+        let (_, settings) = run(&path, save_of("CLOUDFLARE_API_TOKEN", &bad), None);
+        assert_eq!(outcome(&settings), Err("CLOUDFLARE_API_TOKEN has invalid input".into()));
+    }
+
+    #[test]
+    fn a_typed_token_cannot_be_read_back_through_undo() {
+        let directory = TempDir::new();
+        let path = file(&directory);
+        let typed = |window: &Harness<'_, (Form, Option<Action>)>| {
+            window.state().0.editing.as_ref().map(|(key, typed)| format!("{key}={typed}")).unwrap_or_default()
+        };
+        let undo = |window: &mut Harness<'_, (Form, Option<Action>)>| {
+            window.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+            window.run();
+        };
+        for close in ["Cancel", "Save", "Change DOMAIN"] {
+            let mut window = window(load(&path).unwrap());
+            window.get_by_label("Replace CLOUDFLARE_API_TOKEN").click();
+            window.run();
+            window.get_by_role(Role::PasswordInput).type_text(NEW);
+            // Past egui's one second without a change, so the typed token is a point undo goes back to.
+            window.run_steps(8);
+            window.get_by_label(close).click();
+            window.run();
+            if close != "Change DOMAIN" {
+                window.get_by_label("Change DOMAIN").click();
+                window.run();
+            }
+            undo(&mut window);
+            assert!(!typed(&window).contains(NEW), "{close}, then undo in DOMAIN: {}", typed(&window));
+            assert!(tree_text(&window).iter().all(|text| !text.contains(NEW)), "{close}: {:?}", tree_text(&window));
+
+            window.get_by_label("Replace CLOUDFLARE_API_TOKEN").click();
+            window.run();
+            undo(&mut window);
+            assert_eq!(typed(&window), "CLOUDFLARE_API_TOKEN=", "{close}, then undo in a new token field");
+        }
+    }
+
+    #[test]
+    fn a_public_value_stays_typed_until_it_is_saved_and_cancel_drops_it() {
+        let directory = TempDir::new();
+        let mut window = window(load(&file(&directory)).unwrap());
+        window.get_by_label("Change DOMAIN").click();
+        window.run();
+        let field = window.get_by_role(Role::TextInput);
+        assert_eq!(field.accesskit_node().value().as_deref(), Some("example.com"), "starts with the value");
+        field.type_text(".au");
+        window.run();
+        window.get_by_label("Save").click();
+        window.run();
+        let saved = match &window.state().1 {
+            Some(Action::Save { key, value }) => format!("{key}={value}"),
+            _ => "none".into(),
+        };
+        assert_eq!(saved, "DOMAIN=example.com.au");
+        assert_eq!(window.get_by_role(Role::TextInput).accesskit_node().value().as_deref(), Some("example.com.au"));
+        window.get_by_label("Cancel").click();
+        window.run();
+        assert_eq!(window.query_all_by_label("Change DOMAIN").count(), 1, "only the button is left");
+        assert!(window.state().0.editing.is_none());
+    }
+
+    /// The Settings screen as the app draws it: a change that ends replaces the settings, as the app does.
+    type App = Harness<'static, (Settings, Form, Option<Action>)>;
+
+    fn app(path: &Path, size: egui::Vec2) -> App {
+        let header = header();
+        let mut harness = Harness::new_ui_state(
+            move |ui, (settings, form, change): &mut (Settings, Form, Option<Action>)| {
+                let loaded = State::Loaded(settings.clone());
+                let (_, asked) = settings_view(ui, &loaded, &header, &mut false, form);
+                if asked.is_some() {
+                    *change = asked;
+                }
+            },
+            (load(path).unwrap(), Form::default(), None),
+        );
+        harness.set_size(size).run();
+        harness
+    }
+
+    /// Run the change the screen asked for; its question, if it asks one, gets `answer`.
+    fn end(window: &mut App, path: &Path, answer: Option<Answer>) {
+        let action = window.state_mut().2.take().expect("a change");
+        let (_, settings) = run(path, action, answer);
+        let (shown, form, _) = window.state_mut();
+        form.finished(&settings);
+        *shown = settings;
+        window.run();
+    }
+
+    const DEFAULT_SIZE: egui::Vec2 = egui::vec2(720.0, 420.0);
+
+    fn in_view(window: &App, label: &str) -> bool {
+        let rect = window.get_by_label(label).rect();
+        rect.top() >= 0.0 && rect.bottom() <= DEFAULT_SIZE.y && rect.right() <= DEFAULT_SIZE.x
+    }
+
+    #[test]
+    fn at_the_default_size_a_change_opens_in_view_and_its_outcome_shows_where_it_was_asked() {
+        let (directory, sources) = (TempDir::new(), TempDir::new());
+        let path = file(&directory);
+        let mut window = app(&path, DEFAULT_SIZE);
+        window.get_by_label("Change DOMAIN").click();
+        window.run();
+        let field = window.get_by_role(Role::TextInput).rect();
+        assert!(field.top() >= 0.0 && field.bottom() <= DEFAULT_SIZE.y, "the field is out of view: {field:?}");
+        assert!(in_view(&window, "Save") && in_view(&window, "Cancel"));
+        window.get_by_role(Role::TextInput).type_text("..");
+        window.run();
+        window.get_by_label("Save").click(); // a click at its middle, so this also checks it is in view
+        window.run();
+        end(&mut window, &path, None);
+        assert!(in_view(&window, "Not saved: DOMAIN has invalid input"), "the refusal is out of view");
+        assert!(in_view(&window, "Save"), "the field stays open, so it can be put right");
+
+        window.get_by_role(Role::MultilineTextInput).scroll_to_me();
+        window.run();
+        let org = source(
+            &sources,
+            ".env-example.org",
+            "DOMAIN=example.org
+",
+            0o600,
+        );
+        window.get_by_role(Role::MultilineTextInput).focus();
+        window.run();
+        window.get_by_role(Role::MultilineTextInput).type_text(&org.display().to_string());
+        window.run();
+        window.get_by_label("Import").click();
+        window.run();
+        end(&mut window, &path, Some(Answer::Yes));
+        assert!(in_view(&window, "These are copies; the original files are unchanged."), "the import's outcome");
+        assert_eq!(window.query_all_by_label("Not saved: DOMAIN has invalid input").count(), 0);
+    }
+
+    #[test]
+    fn long_values_wrap_so_every_change_button_stays_in_the_window() {
+        let directory = TempDir::new();
+        let addresses = (0..80).map(|n| format!("team{n}")).collect::<Vec<_>>().join(",");
+        let path = directory.config(&format!("DOMAIN=example.com\nADDRESSES={addresses}\n"));
+        let window = app(&path, DEFAULT_SIZE);
+        for key in config::KEYS {
+            let verb = if config::is_secret(key) { "Replace" } else { "Change" };
+            let button = window.get_by_label(&format!("{verb} {key}")).rect();
+            assert!(button.right() <= DEFAULT_SIZE.x - 8.0, "{verb} {key} is cut off: {button:?}");
+        }
+        let height = |text: &str| window.get_by_label(text).rect().height();
+        assert!(height(&addresses) > 1.5 * height("example.com"), "the addresses must wrap");
+    }
+
+    #[test]
+    fn a_closed_field_gives_the_keyboard_back_to_its_setting() {
+        let directory = TempDir::new();
+        let path = file(&directory);
+        let mut window = app(&path, egui::vec2(900.0, 1000.0));
+        window.get_by_label("Change DOMAIN").click();
+        window.run();
+        window.get_by_label("Cancel").click();
+        window.run();
+        assert!(window.get_by_label("Change DOMAIN").is_focused(), "after Cancel");
+
+        window.get_by_label("Replace CLOUDFLARE_API_TOKEN").click();
+        window.run();
+        window.get_by_role(Role::PasswordInput).type_text(NEW);
+        window.run();
+        window.get_by_label("Save").click();
+        window.run();
+        // Nothing has the keyboard while the question is asked, so the question can take it.
+        assert!(!window.get_by_label("Replace CLOUDFLARE_API_TOKEN").is_focused(), "before the question");
+        end(&mut window, &path, Some(Answer::No));
+        assert!(window.get_by_label("Replace CLOUDFLARE_API_TOKEN").is_focused(), "after the token's change");
+
+        window.get_by_label("Change DEST_EMAIL").click();
+        window.run();
+        window.get_by_role(Role::TextInput).type_text(".au");
+        window.run();
+        window.get_by_label("Save").click();
+        window.run();
+        end(&mut window, &path, Some(Answer::Yes));
+        window.get_by_label("Updated DEST_EMAIL (value hidden).");
+        assert_eq!(window.query_all_by_role(Role::TextInput).count(), 0, "the field goes once saved");
+        assert!(window.get_by_label("Change DEST_EMAIL").is_focused(), "after a saved change");
+    }
+
+    #[test]
+    fn a_refused_or_cancelled_change_gives_the_keyboard_back_to_its_open_field() {
+        let directory = TempDir::new();
+        let path = file(&directory);
+        let mut window = app(&path, egui::vec2(900.0, 1000.0));
+        window.get_by_label("Change DOMAIN").click();
+        window.run();
+        window.get_by_role(Role::TextInput).type_text("..");
+        window.run();
+        window.key_press(egui::Key::Enter);
+        window.run();
+        end(&mut window, &path, None);
+        let field = window.get_by_role(Role::TextInput);
+        assert!(field.is_focused(), "after Enter with an invalid value");
+        let refusal = "Not saved: DOMAIN has invalid input";
+        assert_eq!(field.accesskit_node().description().as_deref(), Some(refusal), "read with the field");
+
+        window.get_by_label("Change DEST_EMAIL").click();
+        window.run();
+        let field = window.get_by_role(Role::TextInput);
+        assert_eq!(field.accesskit_node().description(), None, "the refusal is about another setting");
+        field.type_text(".au");
+        window.run();
+        window.get_by_label("Save").click();
+        window.run();
+        end(&mut window, &path, Some(Answer::No));
+        let field = window.get_by_role(Role::TextInput);
+        assert!(field.is_focused(), "after No on a public value");
+        assert_eq!(field.accesskit_node().description().as_deref(), Some("Not saved: cancelled — nothing was changed"));
+    }
+
+    #[test]
+    fn an_import_gives_the_keyboard_back_to_import_or_to_its_field() {
+        let (directory, sources) = (TempDir::new(), TempDir::new());
+        let path = file(&directory);
+        let org = source(&sources, ".env-example.org", "DOMAIN=example.org\n", 0o600);
+        let mut window = app(&path, egui::vec2(900.0, 1000.0));
+        window.get_by_role(Role::MultilineTextInput).focus();
+        window.run();
+        window.get_by_role(Role::MultilineTextInput).type_text(&org.display().to_string());
+        window.run();
+        window.get_by_label("Import").click();
+        window.run();
+        end(&mut window, &path, Some(Answer::No));
+        assert!(window.get_by_role(Role::MultilineTextInput).is_focused(), "after No, so the files can be put right");
+
+        window.get_by_label("Import").click();
+        window.run();
+        end(&mut window, &path, Some(Answer::Yes));
+        window.get_by_label("These are copies; the original files are unchanged.");
+        assert!(window.get_by_label("Import").is_focused(), "after an import");
+    }
+
+    #[test]
+    fn at_the_default_size_cancel_gives_the_keyboard_back_to_a_button_in_view() {
+        let directory = TempDir::new();
+        let mut window = app(&file(&directory), DEFAULT_SIZE);
+        window.get_by_label("Change DOMAIN").click();
+        window.run();
+        window.get_by_label("Cancel").click();
+        window.run();
+        assert!(window.get_by_label("Change DOMAIN").is_focused());
+        assert!(in_view(&window, "Change DOMAIN"), "{:?}", window.get_by_label("Change DOMAIN").rect());
+    }
+
+    /// A source file at `mode` in a directory of its own.
+    fn source(directory: &TempDir, name: &str, text: &str, mode: u32) -> PathBuf {
+        let path = directory.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn existing_files_are_imported_after_yes_as_private_copies() {
+        let (directory, sources) = (TempDir::new(), TempDir::new());
+        let path = file(&directory);
+        let text = format!("DOMAIN=example.org\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN={OLD}\n");
+        let org = source(&sources, ".env-example.org", &text, 0o640);
+        let net = source(&sources, ".env-example.net", "DOMAIN=example.net\n", 0o600);
+        let copy = directory.0.join("domains").join("example.org.env");
+        let question = Kind::Confirm(format!(
+            "Copy these files to {}, each to the file of its DOMAIN?",
+            directory.0.join("domains").display()
+        ));
+
+        let (asked, settings) = run(&path, Action::Import(vec![org.clone()]), Some(Answer::No));
+        assert_eq!(asked, Some((vec![org.display().to_string()], question.clone())));
+        assert_eq!(outcome(&settings), Err("cancelled — nothing was imported".into()));
+        assert!(!copy.exists(), "No must import nothing");
+
+        let (asked, settings) = run(&path, Action::Import(vec![org.clone(), net.clone()]), Some(Answer::Yes));
+        let (org_shown, net_shown) = (org.display().to_string(), net.display().to_string());
+        assert_eq!(asked, Some((vec![org_shown.clone(), net_shown], question)));
+        // Only the file others may read is warned about.
+        let warning = format!(
+            "Warning: {org_shown} has mode 640, so other users may be able to read the tokens in it — \
+             delete it, or run: chmod 600 {}",
+            quoted(&org_shown)
+        );
+        let net_copy = directory.0.join("domains").join("example.net.env");
+        assert_eq!(
+            outcome(&settings),
+            Ok(vec![
+                warning,
+                format!("Imported example.org: {}", copy.display()),
+                format!("Imported example.net: {}", net_copy.display()),
+                "These are copies; the original files are unchanged.".into(),
+            ])
+        );
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+        for file in [&copy, &net_copy] {
+            assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600, "{}", file.display());
+        }
+        assert_eq!(std::fs::metadata(&org).unwrap().permissions().mode() & 0o777, 0o640, "the source is unchanged");
+        assert!(settings.changed());
+    }
+
+    #[test]
+    fn an_import_with_one_file_that_cannot_be_imported_imports_none() {
+        let (directory, sources) = (TempDir::new(), TempDir::new());
+        let path = file(&directory);
+        let good = source(&sources, ".env-example.net", "DOMAIN=example.net\n", 0o600);
+        let taken = source(&sources, ".env-example.com", "DOMAIN=example.com\n", 0o600);
+        let (_, settings) = run(&path, Action::Import(vec![good, taken.clone()]), Some(Answer::Yes));
+        let error = format!(
+            "nothing was imported — {}: example.com is already configured in {}",
+            taken.display(),
+            path.display()
+        );
+        assert_eq!(outcome(&settings), Err(error));
+        assert!(!directory.0.join("domains").join("example.net.env").exists(), "all or none");
+    }
+
+    #[test]
+    fn files_to_import_are_full_paths_one_per_line() {
+        let expected = vec![PathBuf::from("/a/.env-example.org"), PathBuf::from("/b c/.env-zoë.example")];
+        assert_eq!(paths("  /a/.env-example.org \n\n/b c/.env-zoë.example\n"), Ok(expected));
+        assert_eq!(paths(" \n "), Err("Give the full path of at least one file.".into()));
+        assert_eq!(
+            paths("/a/.env-x\n.env-example.org"),
+            Err(".env-example.org is not a full path; give each file's full path, starting with /.".into())
+        );
+    }
+
+    #[test]
+    fn import_says_what_is_wrong_with_the_typed_files_or_asks_for_them() {
+        let directory = TempDir::new();
+        let mut window = window(load(&file(&directory)).unwrap());
+        window.get_by_label("Import").click();
+        window.run();
+        let error = "Give the full path of at least one file.";
+        assert_eq!(window.get_by_label(error).accesskit_node().live(), Live::Polite, "read out when it appears");
+        let field = window.get_by_role(Role::MultilineTextInput);
+        assert_eq!(field.accesskit_node().description().as_deref(), Some(error), "and with the field");
+        assert!(window.state().1.is_none());
+        window.get_by_role(Role::MultilineTextInput).focus();
+        window.run();
+        window.get_by_role(Role::MultilineTextInput).type_text("/home/me/.env-example.org");
+        window.run();
+        window.get_by_label("Import").click();
+        window.run();
+        assert!(
+            matches!(&window.state().1, Some(Action::Import(paths)) if paths == &[PathBuf::from("/home/me/.env-example.org")])
+        );
+        assert_eq!(window.query_all_by_label("Give the full path of at least one file.").count(), 0);
+    }
+}

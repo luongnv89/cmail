@@ -182,42 +182,8 @@ fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool) -> 
     } else {
         value.unwrap_or_default().to_string()
     };
-    if value.len() > 4096 {
-        return config_error("value exceeds 4096 bytes");
-    }
-    if !value.is_empty() && !config::field_valid(key, &value) {
-        return config_error(format!("{key} has invalid input"));
-    }
-    // Compare a new DOMAIN with the saved one, as errors name the zone ID it clears.
-    let mut config = Config::read(source.path.clone(), &source.overrides())?;
-    if let Ok(saved) = config::read_file(&config.path) {
-        config.put("DOMAIN", config::value_of(&saved, "DOMAIN"));
-        if let Some(domain) = source.domain {
-            return set_for(ui, config, &domain.to_ascii_lowercase(), key, &value);
-        }
-    }
-    config.set(key, &value)?;
-    ui.print(&format!("Updated {key} (value hidden)."));
-    Ok(())
-}
-
-/// Update a setting of `domain` only. A file without a `DOMAIN` becomes the file of this one, so that the
-/// setting is not taken for another domain's later.
-fn set_for(ui: &Ui, mut config: Config, domain: &str, key: &str, value: &str) -> Result<()> {
-    let locked = config.lock()?;
-    let saved = locked.get("DOMAIN");
-    if !saved.is_empty() && !saved.eq_ignore_ascii_case(domain) {
-        let path = config.path.display();
-        return config_error(format!("{path} is for {saved}, not for {domain}; nothing was saved"));
-    }
-    if saved.is_empty() && key != "DOMAIN" {
-        let zone = (key != "CF_ZONE_ID").then_some(("CF_ZONE_ID", ""));
-        let changes: Vec<_> = zone.into_iter().chain([("DOMAIN", domain), (key, value)]).collect();
-        config.save(locked, &changes)?;
-    } else {
-        drop(locked); // set takes the lock itself
-        config.set(key, value)?;
-    }
+    let read = || Config::read(source.path.clone(), &source.overrides());
+    config::set_checked(read, source.domain.as_deref(), key, &value)?;
     ui.print(&format!("Updated {key} (value hidden)."));
     Ok(())
 }

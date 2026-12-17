@@ -16,7 +16,7 @@ mod probe;
 mod support;
 
 // Modules here reach the shared core as `crate::config`, `crate::context` and so on.
-use cmail::{cloudflare, config, context, error, find_in_path, godaddy, output, style};
+use cmail::{cloudflare, config, context, error, find_in_path, output, style};
 use std::sync::Arc;
 
 fn env_value(key: &str) -> Option<String> {

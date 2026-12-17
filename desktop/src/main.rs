@@ -1,32 +1,39 @@
 //! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them,
-//! the inboxes of every configured domain by Cloudflare account, and an overview of every configured
-//! domain.
+//! the inboxes of every configured domain by Cloudflare account, an overview of every configured
+//! domain, the checks of `cmail doctor`, and the settings, which it changes as `cmail config set`
+//! does.
 //!
-//! It links the cmail core and reads only its configuration file. Every core operation runs
+//! It links the cmail core and uses only its configuration file and the domain files beside it.
+//! Every core operation runs
 //! through [`runner`], whose dialogs show what a change does and ask first.
 
 mod domains;
+mod health;
 mod inboxes;
 mod list;
 mod runner;
+mod settings;
 mod startup;
 
 use cmail::config::{self, Config};
 use domains::Overview;
 use eframe::egui;
 use egui::accesskit::{Live, Role};
+use health::Health;
 use inboxes::Inboxes;
 use list::Listing;
 use runner::{Answer, Kind, Message, Operation, Question, Workers};
+use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
 
 Shows the addresses of the domain in your cmail configuration file, the inboxes
-of every configured domain by Cloudflare account, and every configured domain
-with its setup, zone and Email Routing. Settings exported in the environment,
-such as DOMAIN, are ignored: only the files count.
+of every configured domain by Cloudflare account, every configured domain with
+its setup, zone and Email Routing, the checks of cmail doctor, and the settings,
+which you can change there. Settings exported in the environment, such as
+DOMAIN, are ignored: only the files count.
 
   --config FILE      configuration file (default: ~/.config/cmail/.env)
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
@@ -98,6 +105,8 @@ enum Screen {
     Addresses,
     Inboxes,
     Domains,
+    Health,
+    Settings,
 }
 
 /// How a --screenshot run ended; None until it has.
@@ -116,6 +125,17 @@ struct App {
     /// None until the Domains screen is first shown.
     domains: Option<State<Overview>>,
     loading_domains: Option<Operation<Overview>>,
+    /// None until the Health screen is first shown.
+    health: Option<State<Health>>,
+    loading_health: Option<Operation<Health>>,
+    /// The Health screen leaves out the checks that ask Cloudflare and GoDaddy.
+    offline: health::Offline,
+    /// None until the Settings screen is first shown.
+    settings: Option<State<Settings>>,
+    /// Loading the settings, or a change to them, which loads them again when it ends.
+    loading_settings: Option<Operation<Settings>>,
+    /// What has been typed on the Settings screen.
+    form: settings::Form,
     /// The question on screen and what has been typed into it.
     dialog: Option<(Question, String)>,
     workers: Workers,
@@ -144,6 +164,12 @@ impl App {
             loading_inboxes: None,
             domains: None,
             loading_domains: None,
+            health: None,
+            loading_health: None,
+            offline: health::Offline::default(),
+            settings: None,
+            loading_settings: None,
+            form: settings::Form::default(),
             dialog: None,
             workers,
             screenshot,
@@ -176,12 +202,42 @@ impl App {
         self.loading_domains = Some(Operation::start(&self.workers, ctx, move |run| domains::load(run, path)));
     }
 
+    fn load_health(&mut self, ctx: &egui::Context) {
+        let (path, offline) = (self.config.clone(), self.offline.on);
+        self.header = Header::read(&path);
+        self.health = Some(State::Loading);
+        self.loading_health = Some(Operation::start(&self.workers, ctx, move |run| health::load(run, path, offline)));
+    }
+
+    fn load_settings(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.settings = Some(State::Loading);
+        self.loading_settings = Some(Operation::start(&self.workers, ctx, move |_| settings::load(&path)));
+    }
+
+    /// Start the change the Settings screen asked for. It asks first, and the screen keeps showing
+    /// the settings until it ends.
+    fn change_settings(&mut self, ctx: &egui::Context, action: settings::Action) {
+        let path = self.config.clone();
+        self.loading_settings = Some(match action {
+            settings::Action::Save { key, value } => {
+                Operation::start(&self.workers, ctx, move |run| settings::save(run, path, key, value))
+            }
+            settings::Action::Import(sources) => {
+                Operation::start(&self.workers, ctx, move |run| settings::import(run, path, sources))
+            }
+        });
+    }
+
     /// Whether the screen on show is loading.
     fn busy(&self) -> bool {
         match self.screen {
             Screen::Addresses => self.loading.is_some(),
             Screen::Inboxes => self.loading_inboxes.is_some(),
             Screen::Domains => self.loading_domains.is_some(),
+            Screen::Health => self.loading_health.is_some(),
+            Screen::Settings => self.loading_settings.is_some(),
         }
     }
 }
@@ -211,6 +267,19 @@ impl eframe::App for App {
         if let Some(answer) = finished(&mut self.loading_domains, &mut self.dialog) {
             self.domains = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
+        if let Some(answer) = finished(&mut self.loading_health, &mut self.dialog) {
+            self.health = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
+            self.header = Header::read(&self.config);
+            if let Ok(settings) = &answer {
+                self.form.finished(settings);
+            }
+            if answer.as_ref().is_ok_and(Settings::changed) && self.loading_health.is_none() {
+                self.health = None; // checked again when next shown
+            }
+            self.settings = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
         let Some(answer) = finished(&mut self.loading, &mut self.dialog) else { return };
         let summary = answer.as_ref().map(summary).map_err(String::clone);
         self.state = answer.map_or_else(State::Failed, State::Loaded);
@@ -229,8 +298,11 @@ impl eframe::App for App {
             Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting),
             Screen::Inboxes => self.loading_inboxes.as_ref().and_then(Operation::waiting),
             Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
+            Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
+            Screen::Settings => self.loading_settings.as_ref().and_then(Operation::waiting),
         };
         let mut screen = self.screen;
+        let mut change = None;
         let (reload, stop) = egui::CentralPanel::default()
             .show(ui, |ui| {
                 switcher(ui, &mut screen);
@@ -242,6 +314,16 @@ impl eframe::App for App {
                     }
                     Screen::Domains => {
                         domains_view(ui, self.domains.as_ref().unwrap_or(&State::Loading), header, refocus)
+                    }
+                    Screen::Health => {
+                        let state = self.health.as_ref().unwrap_or(&State::Loading);
+                        health_view(ui, state, header, refocus, &mut self.offline)
+                    }
+                    Screen::Settings => {
+                        let state = self.settings.as_ref().unwrap_or(&State::Loading);
+                        let (reload, asked) = settings_view(ui, state, header, refocus, &mut self.form);
+                        change = asked;
+                        reload
                     }
                 };
                 let stop = waiting.is_some_and(|text| {
@@ -256,6 +338,8 @@ impl eframe::App for App {
                 Screen::Addresses => self.loading.iter().for_each(Operation::stop_waiting),
                 Screen::Inboxes => self.loading_inboxes.iter().for_each(Operation::stop_waiting),
                 Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
+                Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
+                Screen::Settings => self.loading_settings.iter().for_each(Operation::stop_waiting),
             }
         }
         self.screen = screen;
@@ -263,12 +347,22 @@ impl eframe::App for App {
             self.load_inboxes(ui.ctx());
         } else if screen == Screen::Domains && self.domains.is_none() {
             self.load_domains(ui.ctx());
+        } else if screen == Screen::Health && self.health.is_none() {
+            self.load_health(ui.ctx());
+        } else if screen == Screen::Settings && self.settings.is_none() {
+            self.load_settings(ui.ctx());
         } else if reload && !self.busy() {
             match screen {
                 Screen::Addresses => self.load(ui.ctx()),
                 Screen::Inboxes => self.load_inboxes(ui.ctx()),
                 Screen::Domains => self.load_domains(ui.ctx()),
+                Screen::Health => self.load_health(ui.ctx()),
+                Screen::Settings => self.load_settings(ui.ctx()),
             }
+        }
+        // One change at a time: there is one dialog for its question.
+        if let Some(action) = change.filter(|_| self.loading_settings.is_none()) {
+            self.change_settings(ui.ctx(), action);
         }
         let answer = match &mut self.dialog {
             Some((question, typed)) => dialog(ui.ctx(), &question.shown, &question.kind, typed),
@@ -287,6 +381,8 @@ impl eframe::App for App {
         self.loading = None;
         self.loading_inboxes = None;
         self.loading_domains = None;
+        self.loading_health = None;
+        self.loading_settings = None;
     }
 }
 
@@ -402,9 +498,14 @@ const TITLE: &str = "cmail";
 /// Choose a screen. Addresses comes first and is shown at start.
 fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
     ui.horizontal(|ui| {
-        for (value, name) in
-            [(Screen::Addresses, "Addresses"), (Screen::Inboxes, "Inboxes"), (Screen::Domains, "Domains")]
-        {
+        let screens = [
+            (Screen::Addresses, "Addresses"),
+            (Screen::Inboxes, "Inboxes"),
+            (Screen::Domains, "Domains"),
+            (Screen::Health, "Health"),
+            (Screen::Settings, "Settings"),
+        ];
+        for (value, name) in screens {
             ui.selectable_value(screen, value, name);
         }
     });
@@ -458,6 +559,64 @@ fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, header: &Header, refo
             });
         },
     )
+}
+
+/// Draw the Health screen; true when the user asked to run the checks again, also by turning
+/// offline mode on or off.
+fn health_view(
+    ui: &mut egui::Ui,
+    state: &State<Health>,
+    header: &Header,
+    refocus: &mut bool,
+    offline: &mut health::Offline,
+) -> bool {
+    let words = Words { loading: ("Health", "Running the checks…"), failed: "Could not run the checks" };
+    let mut turned = false;
+    let reload = screen(
+        ui,
+        state,
+        header,
+        refocus,
+        words,
+        |loaded| ("Health".into(), loaded.summary()),
+        |ui, loaded| {
+            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                turned = health::view(ui, loaded, offline);
+                scroll_with_keys(ui);
+            });
+        },
+    );
+    reload || turned
+}
+
+/// Draw the Settings screen: true when the user asked to reload, and the change they asked for.
+fn settings_view(
+    ui: &mut egui::Ui,
+    state: &State<Settings>,
+    header: &Header,
+    refocus: &mut bool,
+    form: &mut settings::Form,
+) -> (bool, Option<settings::Action>) {
+    let words = Words { loading: ("Settings", "Loading settings…"), failed: "Could not load settings" };
+    let mut change = None;
+    let reload = screen(
+        ui,
+        state,
+        header,
+        refocus,
+        words,
+        |loaded| ("Settings".into(), loaded.summary()),
+        |ui, loaded| {
+            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                change = settings::view(ui, loaded, form);
+                // The keys move the text cursor while a field is being typed in.
+                if !ui.ctx().egui_wants_keyboard_input() {
+                    scroll_with_keys(ui);
+                }
+            });
+        },
+    );
+    (reload, change)
 }
 
 /// Draw the Domains screen; true when the user asked to reload.
@@ -770,13 +929,13 @@ mod tests {
         fn progress(&self, _event: cmail::prompt::Progress<'_>) {}
     }
 
-    fn header() -> Header {
+    pub fn header() -> Header {
         let tokens = vec![("Cloudflare token", true), ("Sending token", false), ("GoDaddy token", false)];
         Header { config: "/home/me/.config/cmail/.env".into(), tokens }
     }
 
     /// Every name and value in the accessibility tree.
-    fn tree_text<State>(window: &Harness<'_, State>) -> Vec<String> {
+    pub fn tree_text<State>(window: &Harness<'_, State>) -> Vec<String> {
         let nodes = window.root().children_recursive().map(|node| node.accesskit_node());
         nodes.flat_map(|node| [node.label(), node.value()]).flatten().map(|text| text.to_string()).collect()
     }
@@ -1013,6 +1172,17 @@ mod tests {
         window.get_by_label("Domains").click();
         window.run();
         assert_eq!(window.state(), &Screen::Domains);
+    }
+
+    #[test]
+    fn the_switcher_chooses_health_and_settings() {
+        let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
+        window.run();
+        for (name, screen) in [("Health", Screen::Health), ("Settings", Screen::Settings)] {
+            window.get_by_label(name).click();
+            window.run();
+            assert_eq!(window.state(), &screen, "{name}");
+        }
     }
 
     #[test]

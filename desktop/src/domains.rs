@@ -368,7 +368,7 @@ mod tests {
         let http_500 =
             |path: &str| format!("Cloudflare API error: GET {path} (HTTP 500): non-JSON response: unexpected request");
         let mismatch =
-            "zone does not match DOMAIN or returned malformed data; check the configuration file and the Cloudflare dashboard";
+            "zone does not match DOMAIN or returned malformed data; check the Settings screen and the Cloudflare dashboard";
         let expected = [
             ["example.com (default)", "ready", "active", "enabled (ready)", "nothing"],
             [

@@ -639,6 +639,51 @@ impl Config {
     }
 }
 
+/// Change one setting as `cmail config set` does: `value` must fit and be valid for `key`, then `read`
+/// reads the file the program's way. With `domain`, the file must be for that domain, or for none yet:
+/// it then becomes this domain's, so the setting is not taken for another domain's later.
+pub fn set_checked(read: impl FnOnce() -> Result<Config>, domain: Option<&str>, key: &str, value: &str) -> Result<()> {
+    check_value(key, value)?;
+    // Compare a new DOMAIN with the saved one, as errors name the zone ID it clears.
+    let mut config = read()?;
+    if let Ok(saved) = read_file(&config.path) {
+        config.put("DOMAIN", value_of(&saved, "DOMAIN"));
+        if let Some(domain) = domain {
+            return set_for(config, &domain.to_ascii_lowercase(), key, value);
+        }
+    }
+    config.set(key, value)
+}
+
+/// Whether `cmail config set` would take `value` for `key`; empty clears a setting.
+pub fn check_value(key: &str, value: &str) -> Result<()> {
+    if value.len() > 4096 {
+        return config_error("value exceeds 4096 bytes");
+    }
+    if !value.is_empty() && !field_valid(key, value) {
+        return config_error(format!("{key} has invalid input"));
+    }
+    Ok(())
+}
+
+/// [`set_checked`] for a file that must be for `domain`.
+fn set_for(mut config: Config, domain: &str, key: &str, value: &str) -> Result<()> {
+    let locked = config.lock()?;
+    let saved = locked.get("DOMAIN");
+    if !saved.is_empty() && !saved.eq_ignore_ascii_case(domain) {
+        let path = config.path.display();
+        return config_error(format!("{path} is for {saved}, not for {domain}; nothing was saved"));
+    }
+    if saved.is_empty() && key != "DOMAIN" {
+        let zone = (key != "CF_ZONE_ID").then_some(("CF_ZONE_ID", ""));
+        let changes: Vec<_> = zone.into_iter().chain([("DOMAIN", domain), (key, value)]).collect();
+        config.save(locked, &changes)
+    } else {
+        drop(locked); // set takes the lock itself
+        config.set(key, value)
+    }
+}
+
 fn setting_valid(key: &str, value: &str) -> bool {
     key_valid(key) && (value.is_empty() || field_valid(key, value))
 }
@@ -1076,6 +1121,59 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         let reread = read_file(&path).unwrap();
         assert!(reread.contains(&("GDDY_PAT".into(), "it's secret".into())));
+    }
+
+    #[test]
+    fn set_checked_refuses_what_config_set_refuses_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n";
+        let path = private(dir.path(), body);
+        let message = |key: &str, value: &str| {
+            let read = || -> Result<Config> { panic!("{key} was read before its value was checked") };
+            match set_checked(read, None, key, value) {
+                Err(Error::Config(problem)) => problem.message,
+                other => panic!("{key}={value:?}: {other:?}"),
+            }
+        };
+        assert_eq!(message("DOMAIN", "bad..example"), "DOMAIN has invalid input");
+        assert_eq!(message("DEST_EMAIL", "nope"), "DEST_EMAIL has invalid input");
+        assert_eq!(message("GDDY_PAT", "tab\there"), "GDDY_PAT has invalid input");
+        assert_eq!(message("CF_ZONE_ID", "zone"), "CF_ZONE_ID has invalid input");
+        let long = format!("{}@example.net", "a".repeat(4085));
+        assert_eq!(message("DEST_EMAIL", &long), "value exceeds 4096 bytes");
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+    }
+
+    #[test]
+    fn set_checked_takes_a_value_of_4096_bytes_and_clears_with_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "DOMAIN=example.com\nGDDY_PAT=old\n");
+        let token = "t".repeat(4096);
+        set_checked(|| Config::saved(path.clone()), None, "GDDY_PAT", &token).unwrap();
+        assert!(read_file(&path).unwrap().contains(&("GDDY_PAT".into(), token)));
+        set_checked(|| Config::saved(path.clone()), None, "GDDY_PAT", "").unwrap();
+        assert!(read_file(&path).unwrap().contains(&("GDDY_PAT".into(), String::new())));
+    }
+
+    #[test]
+    fn set_checked_for_a_domain_refuses_another_domains_file_and_claims_one_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n";
+        let path = private(dir.path(), body);
+        let refused = set_checked(|| Config::saved(path.clone()), Some("Other.Example"), "DEST_EMAIL", "a@example.org");
+        let Err(Error::Config(problem)) = refused else { panic!("expected a refusal, got {refused:?}") };
+        let expected = format!("{} is for example.com, not for other.example; nothing was saved", path.display());
+        assert_eq!(problem.message, expected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        set_checked(|| Config::saved(path.clone()), Some("EXAMPLE.com"), "DEST_EMAIL", "a@example.org").unwrap();
+        assert!(read_file(&path).unwrap().contains(&("DEST_EMAIL".into(), "a@example.org".into())));
+
+        let path = private(dir.path(), "CF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        set_checked(|| Config::saved(path.clone()), Some("Example.NET"), "DEST_EMAIL", "a@example.org").unwrap();
+        let saved = read_file(&path).unwrap();
+        for (key, value) in [("DOMAIN", "example.net"), ("CF_ZONE_ID", ""), ("DEST_EMAIL", "a@example.org")] {
+            assert_eq!(value_of(&saved, key), value, "{key}");
+        }
     }
 
     #[test]
