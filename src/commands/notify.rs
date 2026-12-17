@@ -24,7 +24,7 @@ pub fn notify(ctx: &Context<'_>, ui: &Ui, source: Source, args: &NotifyArgs) -> 
         Some(message) => message.clone(),
         None => read_body(ui)?,
     };
-    let message = Notify::load(source, options, text)?;
+    let message = Notify::load(source, options, text)?.with_cmail(&ui.options.program);
     let sent = message.run_in(ctx)?;
     if ui.options.json {
         let data = json!({"message_id": sent.message_id, "delivered": sent.delivered, "queued": sent.queued});

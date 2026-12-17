@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import shlex
 import subprocess
 import sys
@@ -41,9 +42,16 @@ class Domains(unittest.TestCase):
         for domain, letter in (('example.com', 'a'), ('example.org', 'c')):
             fixtures.update(self.cloudflare(domain, letter * 32))
         responses.write_text(json.dumps(fixtures))
+        self.fixtures, self.responses = fixtures, responses
         server = FixtureServer(str(responses), str(self.calls), auth_log=str(self.auth))
         self.addCleanup(server.close)
-        self.env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'CMAIL_CF_API': server.url}
+        # Public DNS is a fixture too: no _dmarc record, for any domain.
+        dns = self.home / 'dns.json'
+        dns.write_text(json.dumps({f'/dns-query?name=_dmarc.{d}&type=TXT': {'Status': 3} for d in ('example.com', 'example.org')}))
+        doh = FixtureServer(str(dns), str(self.home / 'dns-calls'), prefix='')
+        self.addCleanup(doh.close)
+        self.env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'CMAIL_CF_API': server.url,
+                    'CMAIL_DOH_URL': doh.url + '/dns-query'}
 
     @staticmethod
     def private(path, text):
@@ -563,6 +571,72 @@ class Domains(unittest.TestCase):
         self.assertIn('hello@example.org', out)
         self.assertIn('org@example.net', out)
         self.assertEqual(self.files(), before)
+
+    def answer(self, **fixtures):
+        """Add Cloudflare answers, keyed by path (or 'METHOD path' for a write)."""
+        self.fixtures.update(fixtures)
+        self.responses.write_text(json.dumps(self.fixtures))
+
+    REJECTED = {'_status': 401, 'success': False, 'result': None, 'errors': [{'code': 10101, 'message': 'bad token'}]}
+    SENDING_LIST = '/zones/' + 'c' * 32 + '/email/sending/subdomains?per_page=50&page=1'
+
+    def run_printed(self, err, key, stdin):
+        """Run the one `config set KEY` command printed in `err`, exactly as printed, with `stdin`."""
+        commands = re.findall(r'(cmail (?:--config (?:\'[^\']*\'|\S+) )?config set ' + key + r' --stdin)', err)
+        self.assertEqual(len(set(commands)), 1, err)
+        words = shlex.split(commands[0])
+        result = subprocess.run([str(BIN), *words[1:]], input=stdin, capture_output=True, text=True,
+                                env=self.env, cwd=self.home, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return commands[0]
+
+    def test_sending_hints_after_api_errors_name_the_domains_file(self):
+        default = self.default.read_bytes()
+        printed = f"cmail --config '{self.own}' config set CF_SENDING_TOKEN --stdin"
+        cases = (
+            # notify: the send is refused.
+            (self.ORG, ('notify', 'done', '--to', OWNER), 1, {'POST /accounts/' + 'd' * 32 + '/email/sending/send': self.REJECTED}),
+            # sending enable: the subdomain list is refused.
+            (self.ORG + 'CF_ZONE_ID=' + 'c' * 32 + '\n', ('sending', 'enable', '--dry-run'), 1, {self.SENDING_LIST: self.REJECTED}),
+            # The read-only plan without a sending token says how to set one.
+            (self.ORG.replace('CF_SENDING_TOKEN=send-org\n', ''), ('sending', 'enable', '--dry-run'), 0, {}),
+        )
+        for text, args, code, fixtures in cases:
+            with self.subTest(args=args, code=code):
+                self.private(self.own, text)
+                self.answer(**fixtures)
+                out, err = self.cmail(*args, '--domain', 'example.org', code=code)
+                shown = out + err
+                self.assertIn(printed, shown)
+                self.assertNotIn('cmail config set', shown)
+                self.assertEqual(self.run_printed(shown, 'CF_SENDING_TOKEN', 'send-new\n'), printed)
+                self.assertIn("CF_SENDING_TOKEN='send-new'\n", self.own.read_text())
+                self.assertEqual(self.default.read_bytes(), default)
+        # The plan's other step names the file too.
+        self.assertIn(f"Run cmail --config '{self.own}' sending enable in a terminal", shown)
+
+    def test_onboarding_hints_after_a_refused_send_name_the_domains_file(self):
+        self.private(self.own, self.ORG + 'CF_ZONE_ID=' + 'c' * 32 + '\n')
+        unknown = dict(self.REJECTED, _status=403, errors=[{'code': 10000, 'message': 'forbidden'}])
+        self.answer(**{self.SENDING_LIST: {'success': True, 'result': []},
+                       'POST /accounts/' + 'd' * 32 + '/email/sending/send': unknown})
+        _, err = self.cmail('notify', 'done', '--to', OWNER, '--domain', 'example.org', code=1)
+        program = f"cmail --config '{self.own}'"
+        self.assertIn(f"legacy routing path; run {program} sending enable", err)
+        self.assertIn(f"onboard first: {program} sending enable", err)
+        self.assertNotIn('cmail sending enable', err)
+
+    def test_a_rejected_pasted_sending_token_hint_names_the_domains_file(self):
+        self.private(self.own, self.ORG.replace('CF_SENDING_TOKEN=send-org\n', '') + 'CF_ZONE_ID=' + 'c' * 32 + '\n')
+        self.answer(**{self.SENDING_LIST: self.REJECTED})
+        default = self.default.read_bytes()
+        out, err = self.typed('sending', 'enable', '--domain', 'example.org', '--dmarc', 'reject', text='send-bad\n\x04', code=1)
+        printed = f"cmail --config '{self.own}' config set CF_SENDING_TOKEN --stdin"
+        self.assertIn('sending token rejected — replace CF_SENDING_TOKEN (' + printed + ')', out + err)
+        self.assertNotIn('cmail config set', out + err)
+        self.run_printed(out + err, 'CF_SENDING_TOKEN', 'send-new\n')
+        self.assertIn("CF_SENDING_TOKEN='send-new'\n", self.own.read_text())
+        self.assertEqual(self.default.read_bytes(), default)
 
     def test_setup_creates_a_file_for_a_new_domain(self):
         before = self.files()
