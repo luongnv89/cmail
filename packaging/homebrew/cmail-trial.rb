@@ -48,6 +48,9 @@ class CmailTrial < Formula
       </plist>
     XML
     # The linker signs programs, not bundles; without this, codesign calls the bundle invalid.
+    # On Intel the linker signs nothing, and codesign refuses a bundle that holds an
+    # unsigned program, so sign cmail first. Signing the bundle also signs cmail-app.
+    system "codesign", "--force", "--sign", "-", contents/"MacOS/cmail"
     system "codesign", "--force", "--sign", "-", contents.parent
   end
 
@@ -55,5 +58,6 @@ class CmailTrial < Formula
     assert_match "cmail 0.7.0", shell_output("#{bin}/cmail --version")
     # --help opens no window, so this also passes without a display.
     assert_match "Usage: cmail-app", shell_output("#{bin}/cmail-app --help")
+    system "codesign", "--verify", "--deep", "--strict", prefix/"cmail trial.app" if OS.mac?
   end
 end
