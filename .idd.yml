@@ -146,7 +146,9 @@ review:
   auto_merge: false
   # squash | merge | rebase (rebase is tracker-only: no commit carries the PR body)
   merge_method: squash
-  confidence_threshold: 80
+  # Raised from 80 on 2026-12-17 to cut low-confidence pre-existing/note
+  # findings that get filed as `discovered` issues after each run.
+  confidence_threshold: 90
   run_tests: true
   # "CLI checks" (.github/workflows/cli.yml): make lint + make test on ubuntu
   # and macOS. Public repo, so the runners are free; keep CI review on.
