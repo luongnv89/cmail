@@ -166,7 +166,7 @@ impl App {
     /// Whether the screen on show is loading.
     fn busy(&self) -> bool {
         match self.screen {
-            Screen::Addresses => self.loading.is_some(),
+            Screen::Addresses => self.loading.is_some() || self.panel.busy(),
             Screen::Inboxes => self.loading_inboxes.is_some(),
         }
     }
@@ -282,6 +282,7 @@ impl eframe::App for App {
         self.dialog = None;
         self.loading = None;
         self.loading_inboxes = None;
+        self.panel = addresses::Panel::default();
     }
 }
 

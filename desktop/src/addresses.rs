@@ -79,9 +79,13 @@ impl Panel {
                 (Outcome::Done(lines), None)
             }
             Err(error) => {
-                let pending = matches!(error, Error::Pending(..));
-                let lines = std::iter::once(describe(&error)).chain(lines).collect();
-                (if pending { Outcome::Notice(lines) } else { Outcome::Failed(lines) }, None)
+                // Said in words too, not only by colour, and read out with the message.
+                let (cue, outcome): (_, fn(_) -> _) = match error {
+                    Error::Pending(..) => ("Action needed", Outcome::Notice),
+                    _ => ("Not changed", Outcome::Failed),
+                };
+                let lines = std::iter::once(format!("{cue}: {}", describe(&error))).chain(lines).collect();
+                (outcome(lines), None)
             }
         };
         // What was typed stays until it has been used, so a refused change can be corrected.
@@ -90,6 +94,11 @@ impl Panel {
         }
         self.outcome = Some(outcome);
         listing
+    }
+
+    /// A change is in progress.
+    pub fn busy(&self) -> bool {
+        self.running.is_some()
     }
 
     /// What the change in progress is waiting for.
@@ -151,7 +160,7 @@ impl Panel {
         let field =
             egui::TextEdit::singleline(&mut self.inbox).hint_text("you@example.net").desired_width(f32::INFINITY);
         ui.add(field).labelled_by(label.id);
-        let busy = self.running.is_some();
+        let busy = self.busy();
         let mut pressed = None;
         ui.add_enabled_ui(!busy, |ui| {
             for name in [CHANGE, SAVE, SWITCH] {
@@ -484,7 +493,10 @@ mod tests {
         press(&mut window, CHANGE);
         press(&mut window, "No");
         assert_eq!(writes(&window), Vec::<String>::new());
-        announced(&window, "cancelled — nothing was changed; hello@example.com still forwards to owner@example.net");
+        announced(
+            &window,
+            "Not changed: cancelled — nothing was changed; hello@example.com still forwards to owner@example.net",
+        );
         assert_eq!(typed(&window), "new@example.net");
         window.get_by_label("example.com");
     }
@@ -503,7 +515,7 @@ mod tests {
             assert_eq!(writes(&window), Vec::<String>::new(), "{answer}: saving changes no rule");
             if answer == "No" {
                 assert_eq!(config(&window), before);
-                announced(&window, "cancelled — nothing was changed");
+                announced(&window, "Not changed: cancelled — nothing was changed");
                 continue;
             }
             assert!(config(&window).contains("SAVED_INBOXES='hello@example.com:owner@example.net,work@example.org'"));
@@ -518,7 +530,7 @@ mod tests {
         let before = config(&window);
         choose(&mut window, "hello@example.com", "not an inbox");
         press(&mut window, SAVE);
-        announced(&window, "the inbox to save must be an email address such as you@example.net");
+        announced(&window, "Not changed: the inbox to save must be an email address such as you@example.net");
         assert_eq!(config(&window), before);
     }
 
@@ -552,7 +564,7 @@ mod tests {
         press(&mut window, SWITCH);
         announced(
             &window,
-            "hello@example.com forwards to owner@example.net and has no other saved inbox. To save one, run: Save this inbox on the Addresses screen",
+            "Not changed: hello@example.com forwards to owner@example.net and has no other saved inbox. To save one, run: Save this inbox on the Addresses screen",
         );
         assert_eq!(writes(&window), Vec::<String>::new());
     }
@@ -572,7 +584,7 @@ mod tests {
             assert_eq!(writes(&window), [format!("POST /accounts/{ACCOUNT}/email/routing/addresses")]);
             announced(
                 &window,
-                "ghost@example.io registered — click the Cloudflare verification link in ghost@example.io's inbox \
+                "Action needed: ghost@example.io registered — click the Cloudflare verification link in ghost@example.io's inbox \
                  (check Spam), then rerun: Change to this inbox with ghost@example.io on the Addresses screen. \
                  hello@example.com is unchanged and still forwards to owner@example.net",
             );
@@ -591,7 +603,7 @@ mod tests {
         assert!(window.state().dialog.is_none(), "nothing to ask");
         announced(
             &window,
-            "pending@example.org is registered but not verified yet — click the Cloudflare verification link in \
+            "Not changed: pending@example.org is registered but not verified yet — click the Cloudflare verification link in \
              pending@example.org's inbox (check Spam; resend it from Cloudflare > example.com > Email > Email Routing > \
              Destination addresses), then rerun: Change to this inbox with pending@example.org on the Addresses screen. \
              hello@example.com is unchanged and still forwards to owner@example.net",
