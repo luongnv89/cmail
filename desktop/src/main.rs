@@ -251,11 +251,11 @@ impl eframe::App for App {
         }
         if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
             self.header = Header::read(&self.config);
-            if answer.as_ref().is_ok_and(Settings::changed) {
-                self.form.saved();
-                if self.loading_health.is_none() {
-                    self.health = None; // checked again when next shown
-                }
+            if let Ok(settings) = &answer {
+                self.form.finished(settings);
+            }
+            if answer.as_ref().is_ok_and(Settings::changed) && self.loading_health.is_none() {
+                self.health = None; // checked again when next shown
             }
             self.settings = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
