@@ -10,6 +10,8 @@ config and an empty HOME, so no real config, token or network is involved:
      it lists no windows for an app that is minimised or on another Space.
      Linux needs a display and a
      session bus: xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py
+     The tree must also name the window and hold the domain as a heading and the
+     addresses as a table.
   3. Both again when Cloudflare refuses the request with an error that repeats
      the token: the window shows the error without it.
 Options: --screenshot FILE and --tree FILE keep the results.
@@ -40,6 +42,11 @@ SHOWN = ('example.com', '3 addresses, 2 enabled', 'contact@example.com',
          'owner@example.net (verified)', 'spam@example.com', 'drop', 'enabled', 'disabled', 'catch-all', 'Reload')
 DUMP = ['swift', str(HERE / 'ax_tree.swift')] if sys.platform == 'darwin' else \
     ['/usr/bin/python3', str(HERE / 'atspi_tree.py')]
+# Beyond the text: the window's name, the domain as a heading and the addresses as a table (#106),
+# as each dumper prints a role and a name. accesskit names the macOS heading role 'Heading', not 'AXHeading'.
+STRUCTURE = ("AXWindow 'cmail'", "Heading 'example.com'", "AXTable 'Addresses'", 'AXRow', 'AXCell') \
+    if sys.platform == 'darwin' else \
+    ("frame 'cmail'", "heading 'example.com'", "table 'Addresses'", 'table row', 'column header', 'table cell')
 
 
 def fixtures():
@@ -125,10 +132,11 @@ def main():
         if options.screenshot:
             shutil.copy(png, options.screenshot)
 
-        tree, printed = read_tree(command, env, [repr(name) for name in SHOWN])
+        tree, printed = read_tree(command, env, [*(repr(name) for name in SHOWN), *STRUCTURE])
         if options.tree:
             options.tree.write_text(tree)
         print(f'PASS accessibility tree names every address ({len(tree.splitlines())} elements)')
+        print('PASS the window is named, the domain is a heading and the addresses are a table')
 
         refused = {'_status': 403, 'success': False, 'errors': [{'code': 10000, 'message': f'denied {TOKEN}'}]}
         (tmp / 'responses.json').write_text(json.dumps({'/zones?name=example.com': refused}))

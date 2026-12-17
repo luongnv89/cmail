@@ -52,32 +52,36 @@ same check on Linux only; the packages it needs are in
 Not tried: a Linux desktop session with a real screen, a Wayland desktop, an
 Intel Mac, a graphics card on Linux.
 
-## Screen reader support (checked 2026-12-16)
+## Screen reader support (checked 2026-12-17)
 
 egui describes its widgets through [AccessKit](https://accesskit.dev), the
 `accesskit` feature of `eframe`. No one has listened to the app with a screen
 reader yet: the results below are what the operating system hands to one.
+`window_check.py` checks the name, heading and table rows on both systems; CI runs
+it on Linux.
 
 | Check | Method | macOS 27.3 | Linux (Debian 13, Xvfb) |
 |---|---|---|---|
 | The window is in the accessibility tree | `ax_tree.swift` (AXUIElement), `atspi_tree.py` (AT-SPI) | Yes | Yes |
 | Every address, destination and status is readable text | Same | Yes, `AXStaticText` | Yes, `label` |
 | Reload is a named button | Same | Yes, `AXButton` | Yes, `button` |
-| The window has a name | Same | Yes, `cmail` | **No**, the `frame` has no name |
-| The domain is a heading | Same | **No**, plain text | **No**, plain text |
-| The addresses are a table with rows and columns | Same | **No**, a flat list of texts | **No**, a flat list of texts |
+| The window has a name | Same | Yes, `cmail` | Yes, a `frame` named `cmail` |
+| The domain is a heading | Same | Yes, role `Heading`, the name AccessKit gives it | Yes, `heading` |
+| The addresses are a table with rows and columns | Same | Yes, `AXTable` `Addresses` of `AXRow` and `AXCell` | Yes, `table` `Addresses` of `table row`, `column header` and `table cell` |
+| A finished or failed load is announced | The heading and the count or error are polite live regions that keep their place (`cargo test`) | Set; AccessKit turns a change into an announcement | Set; same |
 | VoiceOver or Orca reads the window well | A person listening | **Not verified** | **Not verified** |
 
 The macOS tree is built when something first asks for it, so the first read can
 miss the content; a second read a second later had all of it. macOS lists no
 window for the app while the window is off screen.
 
-What this means for the decision on egui (#76): a screen reader is given all the
-text in reading order, row by row, but not which address a status belongs to, and
-it cannot jump by heading or table cell. `egui::Grid`, used here, adds no table
-information, so a full app would have to add those roles itself. The addresses
-are not keyboard stops either; only Reload is a control. Page Up, Page Down, Home
-and End scroll the list.
+What this means for the decision on egui (#76): `egui::Grid`, used here, adds no
+table information, so the window adds the table, row and cell roles and the
+heading, live regions and window name itself (#106). A full app would do the
+same. The addresses are not keyboard stops; only Reload is a control, and it keeps
+the focus through a reload started from the keyboard. Page Up, Page Down, Home and
+End scroll the list; Left and Right scroll it sideways when the window is too
+narrow or zoomed in for every column.
 
 To finish the check, turn on VoiceOver (Command-F5) or Orca, open the window, move
 through it and press Reload, then replace the "Not verified" cells.
@@ -196,5 +200,5 @@ Open; Luong decides. What there is to judge by:
   ![The trial window: a dark table with the columns Address, Forwards to and Status, and a Reload button](trial-window.png)
 - **Install:** [time](#install-time), [disk space](#what-takes-the-space), [macOS](#does-macos-warn-about-or-block-it) and
   [Linux libraries](#linux-libraries) above.
-- **Screen readers:** [all text is exposed, headings and table structure are not](#screen-reader-support-checked-2026-12-16),
+- **Screen readers:** [the text, a heading, a table and announcements are exposed](#screen-reader-support-checked-2026-12-17),
   and nobody has listened to it yet.
