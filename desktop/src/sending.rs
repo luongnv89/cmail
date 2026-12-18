@@ -78,8 +78,11 @@ impl Message {
     pub fn args(&self) -> Vec<String> {
         let mut args = vec!["notify".to_string()];
         for (flag, value) in self.given() {
-            if let Some(value) = value {
-                args.extend([flag.to_string(), value]);
+            match value {
+                // One word, so a value that starts like an option is still the value.
+                Some(value) if value.starts_with('-') => args.push(format!("{flag}={value}")),
+                Some(value) => args.extend([flag.to_string(), value]),
+                None => {}
             }
         }
         // A message that starts like an option is still the message.
@@ -95,6 +98,7 @@ impl Message {
 /// when a line break in it would end the crontab line. `cmail› is the program cron runs: give its
 /// full path, because cron runs with a short PATH. The file is always named, because cron does not
 /// set XDG_CONFIG_HOME, and every % is escaped, because cron turns an unescaped one into a line break.
+/// The caller gives `path` absolute: cron would read a relative one from HOME, not from where the app ran.
 pub fn cron(cmail: &str, path: &Path, message: &Message) -> Option<String> {
     let mut words = vec![cmail.to_string(), "--config".into(), path.display().to_string()];
     words.extend(message.args());
@@ -213,6 +217,14 @@ impl Page {
         self.plan.is_none()
     }
 
+    /// Read the plan again when the screen is next shown, as after a setting was saved, unless
+    /// something is running. What was typed and the last outcomes stay.
+    pub fn forget_plan(&mut self) {
+        if !self.busy() {
+            self.plan = None;
+        }
+    }
+
     /// Read the plan again, for the DMARC choice on screen. `keep› keeps the plan shown until the new
     /// one is read.
     pub fn load(&mut self, workers: &Workers, window: &egui::Context, path: PathBuf, keep: bool) {
@@ -268,7 +280,10 @@ impl Page {
                         Some(found) => (found.display().to_string(), true),
                         None => ("cmail".to_string(), false),
                     };
-                    let line = outgoing.and_then(|(message, path)| cron(&cmail, &path, &message));
+                    let line = outgoing.and_then(|(message, path)| {
+                        let path = std::path::absolute(&path).unwrap_or(path);
+                        cron(&cmail, &path, &message)
+                    });
                     self.cron = line.map(|line| (line, full));
                 }
                 Err(error) => lines.insert(0, format!("Not sent: {}", describe(&error))),
@@ -634,6 +649,11 @@ pub mod tests {
             cron("cmail", Path::new("/c.env"), &message).as_deref(),
             Some("cmail --config /c.env notify --subject 'cmail test' -- '-1 day'")
         );
+        let message = Message { subject: "-1 day".into(), from: "--to".into(), ..Message::default() };
+        assert_eq!(
+            cron("cmail", Path::new("/c.env"), &message).as_deref(),
+            Some("cmail --config /c.env notify '--subject=-1 day' --from=--to 'it works'")
+        );
         let message = Message { text: "two\nlines".into(), ..Message::default() };
         assert_eq!(cron("cmail", Path::new("/c.env"), &message), None, "a line break would end the crontab line");
     }
@@ -702,6 +722,42 @@ pub mod tests {
             "manual: _dmarc.example.com is missing; a real run asks whether you send as @example.com elsewhere.",
         );
         assert!(!window.get_by_label(ENABLE).accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn a_saved_setting_has_the_plan_read_again_unless_something_runs() {
+        let mut page = Page { plan: Some(State::Loaded(read_plan(false, Dmarc::Auto))), ..Page::default() };
+        page.message.subject = "typed".into();
+        page.forget_plan();
+        assert!(page.unread(), "read again when next shown");
+        assert_eq!(page.message.subject, "typed");
+        let mut page = Page { plan: Some(State::Loaded(read_plan(false, Dmarc::Auto))), ..Page::default() };
+        page.loading = Some(Operation::start(&Workers::default(), &egui::Context::default(), |_| Err(Error::Exit(1))));
+        page.forget_plan();
+        assert!(!page.unread(), "the plan stays while something runs");
+    }
+
+    #[test]
+    fn the_cron_command_names_a_relative_file_by_its_absolute_path() {
+        let sent = Sent { message_id: Some("m1".into()), delivered: Vec::new(), queued: Vec::new() };
+        let mut page = Page {
+            outgoing: Some((Message::default(), PathBuf::from("relative.env"))),
+            sending: Some(Operation::start(&Workers::default(), &egui::Context::default(), move |_| {
+                Ok((sent, "owner@example.net".to_string()))
+            })),
+            ..Page::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while page.busy() {
+            page.finished(&mut None);
+            assert!(Instant::now() < deadline, "the send never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (line, _) = page.cron.expect("a cron command once the message is sent");
+        let absolute = std::path::absolute("relative.env").unwrap();
+        assert!(absolute.is_absolute());
+        assert!(line.contains(&absolute.display().to_string()), "{line}");
+        assert!(!line.contains(" relative.env "), "{line}");
     }
 
     /// The Sending screen as the app drives it, with its dialog, over a loopback Cloudflare.
