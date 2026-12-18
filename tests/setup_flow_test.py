@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Setup provider flows through the cmail binary: Cloudflare is a loopback
 fixture server and gddy is a fake on PATH. Credentials are synthetic."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -446,6 +449,57 @@ class Workflow(Flow):
         self.config.chmod(0o644)
         self.expect(self.setup(), 3, 'mode 600')
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o644, 'setup never repairs before loading')
+
+    def test_config_becoming_unreadable_at_step_2(self):
+        """The second read of the configuration, at step 2, fails: setup stops there with its own advice.
+
+        The file does not exist yet, so the first read succeeds on the exported values alone. Step 2
+        creates the file under the lock cmail takes on its directory, which this test holds, so the
+        run waits between its two reads; the test then writes an invalid file and lets step 2 go on.
+        """
+        config_dir = self.dir / 'step2'
+        config_dir.mkdir()
+        target = config_dir / 'config.env'
+        dir_fd = os.open(config_dir, os.O_RDONLY)
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        self.addCleanup(os.close, dir_fd)
+        env = dict(self.env, ENV_FILE=str(target), DOMAIN='example.com', DEST_EMAIL='owner@example.net',
+                   ADDRESSES='hello,contact', CLOUDFLARE_API_TOKEN=TOKEN)
+        master, slave = pty.openpty()
+        proc = subprocess.Popen([str(BIN), 'setup'], stdin=slave, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env)
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        os.write(master, b'\x04')
+        err = b''
+        deadline = time.monotonic() + 15
+        while b'step 2/9' not in err and time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stderr], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready:
+                break
+            chunk = os.read(proc.stderr.fileno(), 4096)
+            if not chunk:
+                break
+            err += chunk
+        # The first read has happened; make the configuration invalid, then let step 2 go on.
+        target.write_text('DOMAIN=$(touch /tmp/x)\n')
+        target.chmod(0o600)
+        fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        out, rest = proc.communicate(timeout=20)
+        text = (err + rest + out).decode('utf-8', 'replace')
+        self.assertEqual(proc.returncode, 3, text)
+        self.assertIn('step 2/9', text)
+        self.assertNotIn('step 3/9', text, 'setup stops at step 2')
+        self.assertIn('Setup stopped at: Configuration', text)
+        self.assertIn('expansions/commands are not allowed', text)
+        # The advice of this case, in full, not the one a config invalid from the first read gets.
+        self.assertIn('cmail: could not load config; use literal NAME=value assignments and valid shell '
+                      'assignment syntax, without sharing secrets; re-run cmail setup.', text)
+        self.assertNotIn('correct the selected private configuration', text)
+        self.assertEqual(self.log(), '', 'no provider request, tool, browser or sleep before the stop')
+        self.assertNotIn(TOKEN, text)
+        self.assertEqual(target.read_text(), 'DOMAIN=$(touch /tmp/x)\n', 'setup never rewrites the file')
 
     def test_prompts(self):
         self.write_config('CLOUDFLARE_API_TOKEN=' + TOKEN + '\n')
