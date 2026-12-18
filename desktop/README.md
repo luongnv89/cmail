@@ -100,10 +100,24 @@ form.
   and saved in place of the saved one; when the file holds no token, one must be
   typed.
 
-Only domains whose nameservers you change yourself (`REGISTRAR=manual`) are set up
-here; a file that uses GoDaddy is refused before anything is sent, so use
-`cmail setup` in a terminal for it. Error messages that point to setup point to
-this screen.
+A new domain is at any registrar, whose nameservers you change yourself
+(`REGISTRAR=manual`, the default), or at GoDaddy (`REGISTRAR=godaddy`), through
+the `gddy` CLI:
+
+- **Choose GoDaddy domain** signs in to GoDaddy (gddy opens the browser, and what
+  it prints is shown on the screen), then lists the account's domains. Pick one, or take **Another name, to register**: the app
+  checks it, asks before it gets a quote, shows the price and the agreements, and
+  buys it only once you type its name exactly. The name then goes in the Domain
+  field; choosing writes no file. `GDDY_ENV` and `GDDY_PAT` come from the app's
+  own file (`GDDY_ENV` defaults to `prod`).
+- **Start setup** then runs the nine steps with GoDaddy as the registrar. Before
+  it changes the nameservers, it shows the current ones and Cloudflare's, and
+  asks; **No** changes nothing at GoDaddy.
+
+A domain whose file exists keeps the registrar saved there. The app looks for
+`gddy` on its `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and
+`/usr/local/bin`, so it is found when the app is opened from Finder, whose
+`PATH` has none of them. Error messages that point to setup point to this screen.
 
 ## Check it offline
 

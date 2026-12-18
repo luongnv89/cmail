@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The desktop app's Setup screen sets up domains at GoDaddy (#96). Pick
+  GoDaddy as the registrar, then **Choose GoDaddy domain**: the app signs in
+  with `gddy`, shows the sign-in output on the screen, and lists the account's
+  domains. Pick one, or type another name: the app shows its quote and buys it
+  only once you type the name exactly. The name goes in the form, and Start
+  setup runs the nine steps with GoDaddy as the registrar, showing the current
+  and new nameservers before it asks to change them. A file that uses GoDaddy is
+  no longer refused. The app finds `gddy` in `~/.local/bin`,
+  `/opt/homebrew/bin` and `/usr/local/bin` when it is not on its `PATH`, as
+  when the app is opened from Finder. `cmail setup` and `cmail doctor` still
+  look on `PATH` only, and print what they printed before.
+
 - The desktop app has a Send as screen (#95). It shows the steps of
   `cmail send-as` as a checklist to tick, for sending from your custom address
   in Gmail, with the pages to open, what to do when a step is blocked and how
