@@ -1,6 +1,7 @@
 //! `forward` driven by scripted answers, in this process and without a terminal. What it prints
 //! at a terminal is covered by tests/cli_test.py.
 
+#[allow(dead_code)] // this file needs only part of it
 mod support;
 
 use cmail::error::{Error, Part, Result, Step};
