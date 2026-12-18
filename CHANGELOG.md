@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The Setup screen can use a Cloudflare API token already saved for another
+  domain (#92). When the domain has no token of its own, it offers one choice for
+  each different token in the other domains' files, named by those domains, beside
+  entering a new token, which stays the default. The token is never shown; setup
+  checks it with Cloudflare before saving it for the new domain. A token made for
+  specific zones may still stop setup when it looks for the new zone.
+
 - The desktop app has a Setup screen (#91). It sets up receiving for a domain at
   any registrar in the nine steps of `cmail setup`, without a terminal. Preview
   shows what setup would do and changes nothing. Start asks first, then shows each
