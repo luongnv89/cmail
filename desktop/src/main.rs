@@ -297,8 +297,15 @@ impl eframe::App for App {
             self.health = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
         if self.setup.finished(&mut self.dialog) {
-            // Setup changed a file and Cloudflare: the other screens load again when next shown.
+            // Setup changed a file and Cloudflare: the addresses load again now, the other screens
+            // when next shown.
+            if self.loading.is_none() && !self.panel.busy() {
+                self.load(ctx);
+            }
             self.header = Header::read(&self.config);
+            if self.loading_settings.is_none() {
+                self.settings = None;
+            }
             if self.loading_inboxes.is_none() {
                 self.inboxes = None;
             }
@@ -1258,10 +1265,10 @@ mod tests {
     }
 
     #[test]
-    fn the_switcher_chooses_health_and_settings() {
+    fn the_switcher_chooses_health_settings_and_setup() {
         let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
         window.run();
-        for (name, screen) in [("Health", Screen::Health), ("Settings", Screen::Settings)] {
+        for (name, screen) in [("Health", Screen::Health), ("Settings", Screen::Settings), ("Setup", Screen::Setup)] {
             window.get_by_label(name).click();
             window.run();
             assert_eq!(window.state(), &screen, "{name}");
@@ -1583,6 +1590,20 @@ mod tests {
         window.key_press(egui::Key::Escape);
         window.run();
         assert_eq!(window.state(), &Some(Answer::No), "Escape must answer no");
+    }
+
+    #[test]
+    fn a_long_text_before_a_question_scrolls_so_its_buttons_stay_in_the_window() {
+        let lines: Vec<String> =
+            (1..=40).map(|n| format!("Step {n}: Copy every DNS record you still need into Cloudflare.")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut window = question(&lines, Kind::Confirm("Set up example.com?".into()));
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        for button in ["No", "Yes"] {
+            let rect = window.get_by_label(button).rect();
+            assert!(rect.top() >= 0.0 && rect.bottom() <= 420.0, "{button} is out of the window: {rect:?}");
+        }
     }
 
     #[test]
