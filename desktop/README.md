@@ -24,6 +24,25 @@ change asks first, and No changes nothing. **Setup** sets up receiving for a dom
 at any registrar in the nine steps of `cmail setup`, without a terminal; see
 [The Setup screen](#the-setup-screen). It is part of v0.8.0 (#73) and is not
 released yet.
+**Sending** first shows the read-only plan
+of `cmail sending enable --dry-run`: the DNS records Cloudflare adds and what happens
+to DMARC, for the DMARC choice picked there (`auto`, `none` or `reject`, as
+`--dmarc` offers them). **Enable sending** then onboards the domain as
+`cmail sending enable` does, asking the same questions, with the records and the DMARC
+outcome shown again in the question that approves the write. It needs
+`CF_SENDING_TOKEN` set on the Settings screen first; `cmail sending enable` in a
+terminal can also create one. **Send test message** sends a message as `cmail notify`
+does, and then shows the crontab command that sends it again, with **Copy cron
+command**. That command names `cmail` by its full path when the app finds it on its
+`PATH`, always names the configuration file, and escapes `%`, because cron runs with
+a short `PATH`, no `XDG_CONFIG_HOME`, and turns `%` into a line break. It is part of
+v0.8.0 (#73) and is not released yet.
+**Send as** shows the steps of `cmail send-as` as a checklist to tick, for sending from
+your custom address in Gmail, with the pages to open and what to do when a step is
+blocked. Above them it shows Google's notice that it will remove third-party "Send as"
+starting January 2027. The steps come from the core, so they are the ones
+`cmail send-as` prints, and the screen changes nothing. It is part of v0.8.0 (#73) and
+is not released yet.
 
 The app links the cmail core (the `cmail` library crate) and loads every screen in its
 own process. It uses only its configuration files, the one given and the domain
@@ -51,7 +70,9 @@ cargo run --manifest-path desktop/Cargo.toml
 
 This uses your default config file. Loading makes read-only Cloudflare requests; the
 Addresses panel writes only after you answer yes, and the Settings screen changes the
-file only after you answer Yes. Add
+file only after you answer Yes. The Sending screen reads public DNS for the
+domain's `_dmarc` record, onboards it only after you answer yes, and sends a test
+message when you press its button. Add
 `--config FILE` for another file. `cmail-app --version` prints the same version
 as `cmail --version` and opens no window. With `cmail-app` installed next to
 `cmail` or on `PATH`, `cmail app` opens it too.
@@ -93,6 +114,20 @@ here; a file that uses GoDaddy is refused before anything is sent, so use
 `cmail setup` in a terminal for it. Error messages that point to setup point to
 this screen.
 
+## When a pending domain becomes active
+
+Nameserver changes can take 24–48 hours, longer than setup waits. While the app is
+open, whichever screen is shown, it lists the configured domains every minute and
+reads Cloudflare again for each zone that is pending, initializing or not read yet;
+a zone that is active, or that needs attention, is not read again until setup runs
+in the app. Each read is a GET. When a zone seen pending becomes active, a banner
+above every screen says so, and a screen reader reads it out. **Continue setup
+for** the domain puts it in the Setup screen's form and shows that screen, without
+starting anything; **Open Domains** shows the Domains screen, whose row already
+has the new status, and **Dismiss** clears the banner. What the app has seen is
+kept in memory only, so a domain that became active while the app was closed
+shows as active, without a banner.
+
 ## Check it offline
 
 ```bash
@@ -111,7 +146,11 @@ saving an inbox, saving a setting, the Setup screen's Preview against
 run against `cmail setup` on a file that holds the token (the same rule created).
 Both must send the same writes, with the same bodies and in the same order, ask the
 same questions and leave the same file. The one difference allowed: the app asks
-before it saves an inbox or a setting, or starts setup, and `cmail` does not. Two more share one file: an inbox `cmail forward --save` saves shows in the
+before it saves an inbox or a setting, or starts setup, and `cmail` does not. The Sending screen's actions have their own cases in `sending_cases()`
+(#94): enabling sending with each DMARC choice, public DNS answered by the same
+loopback server, and sending a test message with the arguments of the cron command
+the screen copies. Another test checks that the screen's DMARC choices are the ones
+`cmail sending enable --help` lists. Two more share one file: an inbox `cmail forward --save` saves shows in the
 app when it loads again, and a setting and an inbox the app saves show in
 `cmail config show`. An app task that adds an action adds its case to `cases()` there.
 

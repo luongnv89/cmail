@@ -18,6 +18,7 @@
 //! checks between its steps at the next check.
 
 use crate::addresses::{CHANGE, SAVE, SWITCH};
+use crate::sending::ENABLE;
 use cmail::context::Context;
 use cmail::error::{die, Error, Input, Result, Step, Words};
 use cmail::forward::Action;
@@ -315,16 +316,16 @@ impl<T: Send> Prompts for Dialogs<T> {
 
 /// How the app names what an error tells the user to do: a screen when it has one (the Setup screen
 /// for setup, the Addresses screen for where an address forwards, the Settings screen for a
-/// setting), else the command line.
+/// setting, the Sending screen for enabling sending again), else the command line. Creating the
+/// sending token is left to the command line: the Sending screen needs it set first.
 pub struct AppWords;
 
 impl Words for AppWords {
     fn step(&self, step: &Step) -> String {
         match step {
             Step::Setup | Step::AnswerSetup => "setup on the Setup screen".into(),
-            Step::EnableSending | Step::AnswerSending | Step::StartSending => {
-                "cmail sending enable in a terminal".into()
-            }
+            Step::EnableSending => format!("{ENABLE} on the Sending screen"),
+            Step::AnswerSending | Step::StartSending => "cmail sending enable in a terminal".into(),
             Step::Settings => "the Settings screen".into(),
             Step::CreateSettings => "cmail config init in a terminal".into(),
             Step::Set(key) => format!("{key} on the Settings screen"),
@@ -406,6 +407,26 @@ pub mod tests {
 
     /// [`cloudflare`], which also records each request with the body it carried, empty for a read.
     pub fn recording(routes: HashMap<String, Value>) -> (String, Log<String>, Log<(String, String)>) {
+        serving(routes.into_iter().map(|(request, result)| (request, vec![Reply::Result(result)])).collect())
+    }
+
+    /// One answer of a loopback server.
+    #[derive(Clone, Debug)]
+    pub enum Reply {
+        /// A Cloudflare answer: the value is its `result`.
+        Result(Value),
+        /// A body sent as it is, such as public DNS answers.
+        Raw(Value),
+        /// `before` until the server has received the write `after`, then `then`: what Cloudflare
+        /// lists changes once something is added to it.
+        Changes { after: String, before: Box<Reply>, then: Box<Reply> },
+    }
+
+    /// [`recording`], with answers taken in turn: each request takes the next answer of its route,
+    /// and the last one answers every request after it. Public DNS can be served here too.
+    pub fn serving(routes: HashMap<String, Vec<Reply>>) -> (String, Log<String>, Log<(String, String)>) {
+        let mut routes: HashMap<String, std::collections::VecDeque<Reply>> =
+            routes.into_iter().map(|(request, replies)| (request, replies.into())).collect();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -431,9 +452,22 @@ pub mod tests {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let (status, answer) = match routes.get(&request) {
-                    Some(result) => ("200 OK", json!({"success": true, "result": result}).to_string()),
-                    None => ("500 Internal Server Error", "unexpected request".to_string()),
+                let reply = routes.get_mut(&request).and_then(|replies| match replies.len() {
+                    0 => None,
+                    1 => replies.front().cloned(),
+                    _ => replies.pop_front(),
+                });
+                let mut reply = reply;
+                while let Some(Reply::Changes { after, before, then }) = reply {
+                    let written = seen.lock().unwrap().contains(&after);
+                    reply = Some(*if written { then } else { before });
+                }
+                let (status, answer) = match reply {
+                    Some(Reply::Result(result)) => ("200 OK", json!({"success": true, "result": result}).to_string()),
+                    Some(Reply::Raw(body)) => ("200 OK", body.to_string()),
+                    Some(Reply::Changes { .. }) | None => {
+                        ("500 Internal Server Error", "unexpected request".to_string())
+                    }
                 };
                 sent.lock().unwrap().push((request.clone(), String::from_utf8_lossy(&body).into_owned()));
                 seen.lock().unwrap().push(request);
@@ -684,6 +718,10 @@ pub mod tests {
             (Step::CreateSettings, "cmail config init in a terminal"),
             (Step::Give(Input::Domain), "enter the domain"),
             (Step::VerifyInbox, "Change to this inbox on the Addresses screen"),
+            (Step::EnableSending, "Enable sending on the Sending screen"),
+            // The Sending screen needs the token set first, so creating one is left to a terminal.
+            (Step::StartSending, "cmail sending enable in a terminal"),
+            (Step::AnswerSending, "cmail sending enable in a terminal"),
         ] {
             assert_eq!(AppWords.step(&step), words);
         }

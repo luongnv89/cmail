@@ -10,6 +10,36 @@
   specific zones may still fail at the zone step, where setup finds or adds the
   new zone; a token typed then replaces it.
 
+- The desktop app has a Send as screen (#95). It shows the steps of
+  `cmail send-as` as a checklist to tick, for sending from your custom address
+  in Gmail, with the pages to open, what to do when a step is blocked and how
+  to check that sending works. Above them it shows Google's notice that it will
+  remove third-party "Send as" starting January 2027. The app and `cmail
+  send-as` take the steps from the same place in the core, and `cmail send-as`
+  prints exactly what it printed before. The screen changes nothing.
+
+- The desktop app has a Sending screen (#94). It first shows the read-only plan
+  of `cmail sending enable --dry-run`: the DNS records Cloudflare adds and what
+  happens to DMARC, for the DMARC choice picked there (`auto`, `none` or
+  `reject`, as `--dmarc` offers them). Nothing is written before that plan is
+  shown. **Enable sending** onboards the domain as `cmail sending enable` does,
+  with the same questions; the records and the DMARC outcome come again with the
+  question that approves the write. It needs `CF_SENDING_TOKEN` set on the
+  Settings screen first. **Send test message** sends as `cmail notify` does, then
+  offers the crontab command that sends the same message, with cmail's full path
+  when the app finds it on its `PATH`, the configuration file and `%` escaped for
+  cron. A next step to enable sending
+  again now names the Sending screen. Parity tests check that the app and
+  `cmail` send the same requests for each DMARC choice and for the test message.
+
+- The desktop app rechecks pending domains while it is open (#93). Every minute,
+  whichever screen is shown, it reads Cloudflare again for each zone that is
+  pending, initializing or not read yet, with reads only. When a pending zone
+  becomes active, a banner says so, read out by screen readers, with Continue
+  setup for that domain, which opens the Setup screen with it filled in. The
+  Domains screen shows the new status without loading again. `cmail setup` and
+  the app now share one rule for what a zone status means.
+
 - The desktop app has a Setup screen (#91). It sets up receiving for a domain at
   any registrar in the nine steps of `cmail setup`, without a terminal. Preview
   shows what setup would do and changes nothing. Start asks first, then shows each
