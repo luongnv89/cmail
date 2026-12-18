@@ -62,6 +62,8 @@ struct Case {
     name: &'static str,
     /// The inboxes the starting file saves for hello@example.com.
     saved: &'static [&'static str],
+    /// The file both programs start from, given `saved`.
+    file: fn(&[&str]) -> String,
     /// Where hello@example.com forwards once its rule is changed.
     to: &'static str,
     /// The routes of the loopback Cloudflare, given `to`.
@@ -87,6 +89,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "change to a typed inbox",
             saved: &[],
+            file: start,
             to: "new@example.net",
             cloudflare: routes,
             app: forward(Action::Destination("new@example.net".into())),
@@ -99,6 +102,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "switch to the other saved inbox",
             saved: &["owner@example.net", "work@example.org"],
+            file: start,
             to: "work@example.org",
             cloudflare: routes,
             app: forward(Action::Switch),
@@ -111,6 +115,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "save an inbox",
             saved: &[],
+            file: start,
             to: "owner@example.net",
             cloudflare: routes,
             app: forward(Action::Save("work@example.org".into())),
@@ -124,6 +129,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "save a setting",
             saved: &[],
+            file: start,
             to: "owner@example.net",
             cloudflare: routes,
             app: App::Set("NOTIFY_FROM", "alerts"),
@@ -137,6 +143,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "preview setup",
             saved: &[],
+            file: without_zone,
             to: "owner@example.net",
             cloudflare: |_| setup::tests::cloudflare("active"),
             app: App::Setup { preview: true },
@@ -149,6 +156,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "run setup on a file that holds the token",
             saved: &[],
+            file: without_zone,
             to: "owner@example.net",
             cloudflare: |_| setup::tests::cloudflare("active"),
             app: App::Setup { preview: false },
@@ -170,6 +178,11 @@ fn start(saved: &[&str]) -> String {
         "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\n\
          CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n{saved}"
     )
+}
+
+/// [`start`] before setup has found the zone, so a run must save its ID.
+fn without_zone(saved: &[&str]) -> String {
+    start(saved).replace(&format!("CF_ZONE_ID={ZONE}\n"), "")
 }
 
 /// The account has owner, new and work verified; a change of the rule ends at `to`.
@@ -348,7 +361,7 @@ fn questions(stderr: &str) -> Vec<String> {
 fn both(case: &Case) -> (Run, Run) {
     let (app_url, _, app_requests) = recording((case.cloudflare)(case.to));
     let app_directory = TempDir::new();
-    let app_file = app_directory.config(&start(case.saved));
+    let app_file = app_directory.config(&(case.file)(case.saved));
     std::env::set_var("CMAIL_CF_API", &app_url);
     let (asked, outcome) = run_app(&case.app, &app_file);
     let app = Run {
@@ -360,7 +373,7 @@ fn both(case: &Case) -> (Run, Run) {
 
     let (cli_url, _, cli_requests) = recording((case.cloudflare)(case.to));
     let cli_directory = TempDir::new();
-    let cli_file = cli_directory.config(&start(case.saved));
+    let cli_file = cli_directory.config(&(case.file)(case.saved));
     let (_, stderr) = run_cli(&cli_file, &cli_url, case.cli, case.typed);
     let cli = Run {
         requests: cli_requests.lock().unwrap().clone(),
@@ -405,12 +418,12 @@ fn the_same_action_sends_the_same_requests_and_leaves_the_same_file() {
         assert_eq!(app.file, cli.file, "{name}: the file the app left, then the one cmail left");
         match case.leaves {
             Some((key, value)) => {
-                assert_ne!(app.file, start(case.saved), "{name}: the file was not changed");
+                assert_ne!(app.file, (case.file)(case.saved), "{name}: the file was not changed");
                 let file = TempDir::new();
                 let left = Config::saved(file.config(&app.file)).unwrap();
                 assert_eq!(left.get(key), value, "{name}: {key} in\n{}", app.file);
             }
-            None => assert_eq!(app.file, start(case.saved), "{name}: the file must not change"),
+            None => assert_eq!(app.file, (case.file)(case.saved), "{name}: the file must not change"),
         }
 
         let asked: Vec<&String> =

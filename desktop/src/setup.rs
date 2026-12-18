@@ -562,7 +562,8 @@ pub mod tests {
         press(&mut window, START);
         window.get_by_label("Yes").click();
         settle_until(&mut window, |window| window.wizard.waiting().is_some());
-        // While setup waits for Cloudflare, the screen says where it is and what to change at the registrar.
+        window.run(); // a frame drawn once the worker is in the wait
+                      // While setup waits for Cloudflare, the screen says where it is and what to change at the registrar.
         window.get_by_label("Step 6 of 9: Waiting for zone activation (nameserver propagation)");
         assert!(shown(&window, "Cloudflare assigned these nameservers to example.com:\n  alice.ns.cloudflare.com"));
         let sent = requests(&window).len();
@@ -586,6 +587,43 @@ pub mod tests {
         }
         assert_eq!(writes(&window), [format!("POST /zones/{ZONE}/email/routing/rules")]);
         assert!(requests(&window).iter().all(|(request, _)| request != "GET /accounts"), "no account was looked for");
+    }
+
+    #[test]
+    fn no_to_start_changes_nothing_and_keeps_the_form() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "active");
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        press(&mut window, "No");
+        window.get_by_label("Not started: cancelled — nothing was changed");
+        assert_eq!(requests(&window), Vec::new());
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+        assert_eq!(window.get_by_role_and_label(Role::TextInput, "Domain").value().as_deref(), Some("example.com"));
+        assert_eq!(window.state().wizard.token, "synthetic-token", "the token is kept to try again");
+    }
+
+    #[test]
+    fn a_new_domain_beside_a_file_for_another_gets_its_own_file() {
+        let directory = TempDir::new();
+        let other = "DOMAIN=other.example\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\n";
+        let config = directory.config(other);
+        let own = directory.0.join("domains/example.com.env");
+        let mut window = open(&config, "active");
+        window.get_by_label(CONTINUE); // the app's file is other.example's
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        window.get_by_label(&format!("Configuration file: {}", own.display()));
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, START);
+        window.get_by_label(&format!("Set up example.com with {}?", own.display()));
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        let saved = Config::saved(own).unwrap();
+        assert_eq!((saved.get("DOMAIN"), saved.get("CLOUDFLARE_API_TOKEN")), ("example.com", "synthetic-token"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), other, "the other domain's file is not changed");
     }
 
     #[test]
