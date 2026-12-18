@@ -90,15 +90,19 @@ fn absolute(path: PathBuf) -> PathBuf {
 /// Where the settings of `domain` belong when the user chose no file: in the default file if it is for
 /// this domain, or for none yet, and otherwise in the domain's own file, which may not exist.
 pub fn home_path(domain: &str) -> PathBuf {
-    let default = default_path();
-    if let Some(own) = own_file(&default, domain) {
+    home_path_in(&default_path(), domain)
+}
+
+/// [`home_path`] with `default` as the default file, such as the one a program was given to use.
+pub fn home_path_in(default: &Path, domain: &str) -> PathBuf {
+    if let Some(own) = own_file(default, domain) {
         return own;
     }
-    let of_another = read_file(&default).is_ok_and(|saved| {
+    let of_another = read_file(default).is_ok_and(|saved| {
         let saved = value_of(&saved, "DOMAIN");
         !saved.is_empty() && !saved.eq_ignore_ascii_case(domain)
     });
-    domain_path(&default, domain).filter(|_| of_another).unwrap_or(default)
+    domain_path(default, domain).filter(|_| of_another).unwrap_or_else(|| default.to_path_buf())
 }
 
 /// Whether `path` is in `domains/` beside the default file.
@@ -159,13 +163,15 @@ pub fn value_of<'a>(saved: &'a [(String, String)], key: &str) -> &'a str {
     saved.iter().find(|(k, _)| k == key).map(|(_, value)| value.as_str()).unwrap_or_default()
 }
 
-/// Values given on the command line (setup, list, forward).
+/// Values given on the command line (setup, list, forward), or typed into the desktop app.
 #[derive(Default, Clone, Debug)]
 pub struct Overrides {
     pub domain: Option<String>,
     pub destination: Option<String>,
     pub addresses: Option<String>,
     pub registrar: Option<String>,
+    /// A Cloudflare API token held only in memory until setup has checked and saved it.
+    pub token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -492,6 +498,7 @@ impl Config {
             ("DOMAIN", &overrides.domain),
             ("DEST_EMAIL", &overrides.destination),
             ("ADDRESSES", &overrides.addresses),
+            ("CLOUDFLARE_API_TOKEN", &overrides.token),
         ] {
             if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
                 config.put(key, value);

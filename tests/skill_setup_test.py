@@ -652,13 +652,15 @@ class SkillContractTests(unittest.TestCase):
                      "`Waiting for zone activation`", "`Enable Cloudflare Email Routing`",
                      "`Destination address:`", "`Forwarding addresses`", "`cmail send-as`"):
             self.assertIn(step, recovery)
-        # Recovery names each step by the prefix the binary's step header starts with.
-        steps = (ROOT / "src/commands/setup.rs").read_text()
+        # Recovery names each step by the prefix the binary's step header starts with. The core
+        # words it (src/setup.rs), so the desktop app gives the same guidance.
+        core = (ROOT / "src/setup.rs").read_text()
         for step in ("Dependencies", "Configuration", "GoDaddy authentication", "Choose domain",
                      "Cloudflare API token", "Cloudflare zone:", "GoDaddy: point",
                      "Waiting for zone activation", "Enable Cloudflare Email Routing",
                      "Destination address:", "Forwarding addresses"):
-            self.assertIn('step.starts_with("%s")' % step, steps)
+            self.assertIn('step.starts_with("%s")' % step, core)
+        steps = (ROOT / "src/commands/setup.rs").read_text()
         self.assertIn("aborted before nameserver change", (ROOT / "src/godaddy.rs").read_text())
         self.assertIn("Gmail guide paused without input", steps)
         self.assertIn("Receiving is set up", steps)
