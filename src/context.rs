@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Problem, Result};
 use crate::prompt::{Progress, Prompts, Wait, Waited};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -17,6 +18,12 @@ pub struct Context<'a> {
     pub timeout: u32,
     /// How long one wait for something outside cmail may take in all, in seconds.
     pub wait_timeout: u64,
+    /// Where to look for a tool such as `gddy` after PATH. The app fills it: opened from Finder, it
+    /// does not get the PATH a shell would give it. Empty by default, so PATH alone counts.
+    pub tool_dirs: Vec<PathBuf>,
+    /// Report what an external tool prints as lines of the run instead of on stderr, for a program
+    /// without a terminal. Off by default.
+    pub capture_tool_output: bool,
     trail: Arc<Trail>,
 }
 
@@ -65,7 +72,7 @@ impl<'a> Context<'a> {
     pub fn new(prompts: &'a dyn Prompts) -> Context<'a> {
         let reached = Mutex::new((String::new(), Nameservers::NotReached));
         let trail = Arc::new(Trail { started: Instant::now(), reached });
-        Context { prompts, timeout: 30, wait_timeout: 1200, trail }
+        Context { prompts, timeout: 30, wait_timeout: 1200, tool_dirs: Vec::new(), capture_tool_output: false, trail }
     }
 
     pub fn trail(&self) -> &Arc<Trail> {

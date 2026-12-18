@@ -5,7 +5,7 @@ use crate::cloudflare::Cf;
 use crate::config::Config;
 use crate::context::Context;
 use crate::error::{Error, Problem, Result};
-use crate::find_in_path;
+use crate::find_tool;
 use crate::godaddy;
 
 /// What a check that did not pass asks the user to do. Some name something each program offers in
@@ -81,7 +81,7 @@ pub fn checks(ctx: &Context<'_>, config: Option<Result<Config>>, registrar: &str
     let mut failed = false;
     // gddy is required only for opt-in GoDaddy automation (REGISTRAR=godaddy).
     if registrar == "godaddy" {
-        if find_in_path("gddy").is_some() {
+        if find_tool(ctx, "gddy").is_some() {
             rows.push(pass("gddy", "gddy available"));
         } else {
             let next = "Install gddy and check PATH, or set REGISTRAR=manual to update nameservers at your registrar yourself.";

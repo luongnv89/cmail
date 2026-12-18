@@ -8,7 +8,7 @@ use crate::cloudflare::{account_recovery, nonempty_str, Cf};
 use crate::config::{self, Config, Overrides};
 use crate::context::{Context, Nameservers, Trail, SETUP_STEPS};
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
-use crate::find_in_path;
+use crate::find_tool;
 use crate::godaddy::{self, normalize_nameservers, Io};
 use crate::output::{check, Check};
 use serde_json::{json, Value};
@@ -70,10 +70,8 @@ impl Setup {
         ctx.note("Sending is optional and not part of this setup (cmail send-as, only if you want it).");
         ctx.step_of(1, SETUP_STEPS, "Dependencies");
         if godaddy {
-            if find_in_path("gddy").is_none() {
-                die(Problem::new("gddy missing")
-                    .next(" — ", "Install manually: https://developer.godaddy.com/en/docs/api-users/cli/set-up; check GitHub/network access, add ~/.local/bin to PATH, then re-run ")
-                    .step(Step::Setup))?;
+            if find_tool(ctx, "gddy").is_none() {
+                die(Problem::new("gddy missing").next(" — ", gddy_install_hint(ctx)).step(Step::Setup))?;
             }
             ctx.done("gddy present");
         } else {
@@ -104,6 +102,7 @@ impl Setup {
         if godaddy {
             // Opt-in registrar automation; the only path that can offer a domain purchase.
             godaddy::ensure_auth(ctx, &config)?;
+            ctx.check()?;
             godaddy::pick_domain(ctx, &mut config)?;
         } else {
             // Default: an existing domain at any registrar; no gddy or GoDaddy login.
@@ -169,7 +168,7 @@ impl Setup {
                 "",
             );
         } else if !config.get("GDDY_PAT").is_empty() {
-            if find_in_path("gddy").is_none() {
+            if find_tool(ctx, "gddy").is_none() {
                 return die(Problem::new("gddy missing").next("; ", "install it before checking GoDaddy domain access"));
             }
             let env = config.get("GDDY_ENV").to_string();
@@ -395,6 +394,17 @@ pub fn recovery(trail: &Trail) -> Recovery {
         Nameservers::NotReached => "This run has not attempted a nameserver update. Earlier resources/configuration may have been saved.",
     };
     Recovery { step, next, dns }
+}
+
+/// How to get gddy found: on PATH, or in one of the run's tool directories when it has any.
+fn gddy_install_hint(ctx: &Context<'_>) -> String {
+    let install =
+        "Install manually: https://developer.godaddy.com/en/docs/api-users/cli/set-up; check GitHub/network access, ";
+    if ctx.tool_dirs.is_empty() {
+        return format!("{install}add ~/.local/bin to PATH, then re-run ");
+    }
+    let dirs: Vec<String> = ctx.tool_dirs.iter().map(|dir| dir.display().to_string()).collect();
+    format!("{install}put it in {} or on PATH, then re-run ", dirs.join(", "))
 }
 
 fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secret: bool) -> Result<()> {
