@@ -188,7 +188,7 @@ Password : Google App Password (NOT your Gmail password)
         let error = load(&directory.config("DOMAIN=example.com\nADDRESSES=contact\n")).err().unwrap();
         assert_eq!(
             describe(&error),
-            "no DEST_EMAIL in config — run cmail setup in a terminal first so receiving works"
+            "no DEST_EMAIL in config — run setup on the Setup screen first so receiving works"
         );
         let window = window(State::Failed(describe(&error)));
         window.get_by_label("Could not load the guide");
@@ -201,7 +201,7 @@ Password : Google App Password (NOT your Gmail password)
         let directory = TempDir::new();
         let path = directory.0.join("config.env");
         let error = load(&path).err().unwrap();
-        assert_eq!(describe(&error), "no DOMAIN in config — run cmail setup in a terminal first so receiving works");
+        assert_eq!(describe(&error), "no DOMAIN in config — run setup on the Setup screen first so receiving works");
         assert!(!path.exists(), "the screen only reads");
     }
 }
