@@ -25,11 +25,22 @@ pub enum Answer {
 pub struct Scripted {
     answers: RefCell<VecDeque<Answer>>,
     transcript: RefCell<Vec<String>>,
+    /// The user stops the command once it has said this entry.
+    stop_after: Option<String>,
 }
 
 impl Scripted {
     pub fn new(answers: impl IntoIterator<Item = Answer>) -> Scripted {
-        Scripted { answers: RefCell::new(answers.into_iter().collect()), transcript: RefCell::default() }
+        Scripted {
+            answers: RefCell::new(answers.into_iter().collect()),
+            transcript: RefCell::default(),
+            stop_after: None,
+        }
+    }
+
+    /// The user asks to stop as soon as the command has said `entry`, such as `step: Configuration`.
+    pub fn stop_after(self, entry: &str) -> Scripted {
+        Scripted { stop_after: Some(entry.into()), ..self }
     }
 
     /// What was asked and reported, one entry per call; every answer must have been used.
@@ -84,6 +95,10 @@ impl Prompts for Scripted {
 
     fn open_link(&self, url: &str) {
         self.say(format!("open: {url}"));
+    }
+
+    fn cancelled(&self) -> bool {
+        self.stop_after.as_ref().is_some_and(|entry| self.transcript.borrow().contains(entry))
     }
 
     fn progress(&self, event: Progress<'_>) {

@@ -1,0 +1,841 @@
+//! The Setup screen: receiving mail for a domain at any registrar, in the nine steps of
+//! `cmail setup`, without a terminal.
+//!
+//! Preview runs setup's read-only plan with what the form holds, the token only in memory: it
+//! creates no file and sends only reads. Start asks first, then runs the nine steps through
+//! [`crate::runner`], with the step and every line on screen as they come, such as the nameservers to
+//! set while setup waits for Cloudflare. Cancel stops the run before its next step, or at once in a
+//! wait; what earlier steps saved is kept. A domain whose file exists is continued instead: setup
+//! runs again on that file, as it was saved, and skips every step that is already done.
+//!
+//! The file is the one `cmail setup --domain` would use, beside the app's own file. Only the manual
+//! registrar is set up here: a file that uses GoDaddy is refused before anything is sent.
+
+use crate::runner::{describe, Message, Operation, Question, Workers};
+use cmail::config::{self, Config, Overrides};
+use cmail::context::Context;
+use cmail::error::{die, Error, Problem, Result};
+use cmail::setup::{self, Plan, Recovery, Setup, Stopped};
+use eframe::egui;
+use egui::accesskit::Live;
+use std::path::{Path, PathBuf};
+
+/// The screen's buttons.
+pub const PREVIEW: &str = "Preview";
+pub const START: &str = "Start setup";
+pub const CONTINUE: &str = "Continue setup";
+pub const CANCEL: &str = "Cancel setup";
+
+/// Why the form cannot be used without a token.
+const TOKEN_NEEDED: &str = "Enter a Cloudflare API token; Preview and setup use it to reach your Cloudflare account.";
+
+/// The file setup uses, and what replaces what it holds.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub path: PathBuf,
+    pub overrides: Overrides,
+}
+
+/// What the user asked for.
+pub enum Action {
+    Preview(Request),
+    Run(Request),
+}
+
+/// How a run of the nine steps ended, once it began.
+pub enum Ran {
+    Finished(Summary),
+    /// It stopped; what earlier steps saved is kept.
+    Stopped(Error, Recovery),
+}
+
+/// What a finished setup set up.
+#[derive(Debug)]
+pub struct Summary {
+    pub domain: String,
+    pub destination: String,
+    pub addresses: Vec<String>,
+}
+
+/// What the screen shows once an operation ended.
+enum Outcome {
+    Plan(Plan),
+    Finished(Summary),
+    Stopped {
+        error: Error,
+        recovery: Recovery,
+    },
+    /// Nothing was started or changed.
+    Failed(String),
+}
+
+/// The form, the run in progress and what the last one did. It lives in the app, so switching screens
+/// keeps it.
+pub struct Wizard {
+    domain: String,
+    inbox: String,
+    addresses: String,
+    token: String,
+    /// The domain of the app's file was put in the form when the screen was first shown.
+    filled: bool,
+    running: Option<Operation<Outcome>>,
+    /// The lines of the last run, once it ended.
+    log: Vec<String>,
+    outcome: Option<Outcome>,
+    /// Why the form cannot be used as it is.
+    problem: Option<String>,
+    /// Preview (true) or Start (false) had the keyboard focus when pressed. egui drops it once the
+    /// form is off: Cancel takes it while setup runs, and the button gets it back when setup ends.
+    refocus: Option<bool>,
+    /// A question is on screen: it keeps the keyboard focus.
+    asking: bool,
+}
+
+impl Default for Wizard {
+    fn default() -> Wizard {
+        Wizard {
+            domain: String::new(),
+            inbox: String::new(),
+            addresses: "hello".into(),
+            token: String::new(),
+            filled: false,
+            running: None,
+            log: Vec::new(),
+            outcome: None,
+            problem: None,
+            refocus: None,
+            asking: false,
+        }
+    }
+}
+
+impl Wizard {
+    /// Start `action`, unless something is in progress.
+    pub fn start(&mut self, workers: &Workers, window: &egui::Context, action: Action) {
+        if self.running.is_some() {
+            return;
+        }
+        (self.log, self.outcome) = (Vec::new(), None);
+        self.running = Some(match action {
+            Action::Preview(request) => Operation::start(workers, window, move |ctx| {
+                Ok(preview(ctx, request).map_or_else(|error| Outcome::Failed(describe(&error)), Outcome::Plan))
+            }),
+            Action::Run(request) => Operation::start(workers, window, move |ctx| {
+                Ok(match run(ctx, request) {
+                    Ok(Ran::Finished(summary)) => Outcome::Finished(summary),
+                    Ok(Ran::Stopped(error, recovery)) => Outcome::Stopped { error, recovery },
+                    Err(error) => Outcome::Failed(describe(&error)),
+                })
+            }),
+        });
+    }
+
+    /// Take what the operation in progress did once it ended; true when setup ran, so other screens
+    /// may show something old. A question it asks goes to the dialog.
+    pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) -> bool {
+        let ended = match self.running.as_ref().and_then(Operation::poll) {
+            Some(Message::Ask(question)) => {
+                *dialog = Some((question, String::new()));
+                None
+            }
+            // Read once Done has arrived: the worker reported every line before it sent Done.
+            Some(Message::Done(answer, _)) => {
+                self.log = self.running.take().map(|running| running.log()).unwrap_or_default();
+                Some(answer)
+            }
+            None => None,
+        };
+        self.asking = dialog.is_some();
+        let Some(ended) = ended else { return false };
+        let outcome = ended.unwrap_or_else(|error| Outcome::Failed(describe(&error)));
+        let ran = matches!(outcome, Outcome::Finished(_) | Outcome::Stopped { .. });
+        if ran {
+            self.token.clear(); // saved, or to be typed again
+        }
+        self.outcome = Some(outcome);
+        ran
+    }
+
+    pub fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// What the run in progress is waiting for.
+    pub fn waiting(&self) -> Option<String> {
+        self.running.as_ref().and_then(Operation::waiting)
+    }
+
+    pub fn stop_waiting(&self) {
+        self.running.iter().for_each(Operation::stop_waiting);
+    }
+
+    /// What the form asks for, with the app's file at `config`; why not, when it cannot be used.
+    fn request(&self, config: &Path, preview: bool) -> std::result::Result<Action, String> {
+        let Some(Target { path, continuing, token_saved }) = target(config, &self.domain) else {
+            return Err("Enter the domain as a name such as example.com, without https:// or a path.".into());
+        };
+        let typed = |value: &str| Some(value.trim().to_string()).filter(|value| !value.is_empty());
+        let token = typed(&self.token);
+        let overrides = if continuing {
+            if token.is_none() && !token_saved {
+                return Err(TOKEN_NEEDED.into());
+            }
+            // The file as it was saved: a domain given again would clear its zone, and the registrar
+            // stays the user's.
+            Overrides { token, ..Overrides::default() }
+        } else {
+            let Some(inbox) = typed(&self.inbox).filter(|inbox| config::field_valid("DEST_EMAIL", inbox)) else {
+                return Err("Enter the inbox that receives the mail, such as you@example.net.".into());
+            };
+            let Some(addresses) = typed(&self.addresses).filter(|list| config::field_valid("ADDRESSES", list)) else {
+                return Err("Enter the addresses to create, separated by commas, such as hello,contact.".into());
+            };
+            if token.is_none() {
+                return Err(TOKEN_NEEDED.into());
+            }
+            Overrides {
+                domain: Some(self.domain.trim().to_ascii_lowercase()),
+                destination: Some(inbox),
+                addresses: Some(addresses),
+                registrar: Some("manual".into()),
+                token,
+            }
+        };
+        let request = Request { path, overrides };
+        Ok(if preview { Action::Preview(request) } else { Action::Run(request) })
+    }
+}
+
+/// The file setup uses for a domain.
+struct Target {
+    path: PathBuf,
+    /// The file is already that domain's, so setup continues on it.
+    continuing: bool,
+    /// That file holds a Cloudflare API token, never shown.
+    token_saved: bool,
+}
+
+/// The file setup uses for `domain` beside the app's file at `config`. None when `domain` is not a
+/// domain name.
+fn target(config: &Path, domain: &str) -> Option<Target> {
+    let domain = domain.trim();
+    if !config::field_valid("DOMAIN", domain) {
+        return None;
+    }
+    let path = config::home_path_in(config, domain);
+    let saved = Config::saved(path.clone()).ok().filter(|saved| saved.get("DOMAIN").eq_ignore_ascii_case(domain));
+    let token_saved = saved.as_ref().is_some_and(|saved| !saved.get("CLOUDFLARE_API_TOKEN").is_empty());
+    Some(Target { path, continuing: saved.is_some(), token_saved })
+}
+
+/// Setup's read-only plan, as `cmail setup --dry-run` makes it: it asks nothing and sends only reads.
+pub(crate) fn preview(ctx: &Context<'_>, request: Request) -> Result<Plan> {
+    Setup::load(request.path, request.overrides)?.plan(ctx)
+}
+
+/// Ask first, then run the nine steps as `cmail setup` does. An error when nothing was started.
+pub(crate) fn run(ctx: &Context<'_>, request: Request) -> Result<Ran> {
+    let Request { path, overrides } = request;
+    let setup = Setup::load(path.clone(), overrides)?;
+    let domain = setup.config().get("DOMAIN").to_string();
+    if setup.config().registrar() == "godaddy" {
+        return die(Problem::new(format!("{domain} uses GoDaddy as its registrar in {}", path.display())).next(
+            "; ",
+            "the Setup screen only sets up domains whose nameservers you change yourself, so run cmail setup in a terminal for it",
+        ));
+    }
+    if !ctx.prompts.confirm(&format!("Set up {domain} with {}?", path.display())) {
+        return die("cancelled — nothing was changed");
+    }
+    Ok(match setup.run_in(ctx) {
+        Ok(config) => Ran::Finished(Summary {
+            domain: config.get("DOMAIN").into(),
+            destination: config.get("DEST_EMAIL").into(),
+            addresses: config.addresses(),
+        }),
+        Err(Stopped::Unreadable(error) | Stopped::Failed(error)) => Ran::Stopped(error, setup::recovery(ctx.trail())),
+    })
+}
+
+/// Draw the Setup screen for the app's file at `config`; what the user asked for, if anything.
+pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Action> {
+    if !std::mem::replace(&mut wizard.filled, true) && wizard.domain.is_empty() {
+        wizard.domain =
+            Config::saved(config.to_path_buf()).map(|saved| saved.get("DOMAIN").to_string()).unwrap_or_default();
+    }
+    let target = target(config, &wizard.domain);
+    let status = match (&wizard.running, &wizard.outcome) {
+        (Some(_), _) => wizard.running.as_ref().and_then(Operation::step).unwrap_or_else(|| "Starting…".into()),
+        (None, Some(Outcome::Plan(_))) => "Preview ready: nothing was changed".into(),
+        (None, Some(Outcome::Finished(_))) => "Setup finished".into(),
+        (None, Some(Outcome::Stopped { .. })) => "Setup did not finish".into(),
+        (None, Some(Outcome::Failed(_))) => "Nothing was changed".into(),
+        (None, None) => "Set up receiving for a domain at any registrar".into(),
+    };
+    crate::headline(ui, "Setup", &status);
+    let file = target.as_ref().map_or(config, |target| target.path.as_path());
+    ui.label(format!("Configuration file: {}", file.display()));
+    ui.separator();
+    let mut asked = None;
+    egui::ScrollArea::vertical().id_salt("setup").show(ui, |ui| {
+        asked = form(ui, wizard, config, target.as_ref());
+        progress(ui, wizard);
+        outcome(ui, wizard);
+        crate::scroll_with_keys(ui);
+    });
+    asked
+}
+
+/// The fields and the buttons; what the user asked for, if anything.
+fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&Target>) -> Option<Action> {
+    let busy = wizard.busy();
+    let continuing = target.is_some_and(|target| target.continuing);
+    let token_saved = target.is_some_and(|target| target.token_saved);
+    let mut pressed = None;
+    ui.add_enabled_ui(!busy, |ui| {
+        field(ui, "Domain", &mut wizard.domain, "example.com", false);
+        if continuing {
+            let saved = target.and_then(|target| Config::saved(target.path.clone()).ok());
+            let saved = |key| saved.as_ref().map_or("", |saved| saved.get(key)).to_string();
+            ui.label(format!(
+                "This domain has a configuration file. Setup goes on with the inbox ({}) and the addresses ({}) saved there, and skips every step that is already done.",
+                saved("DEST_EMAIL"),
+                saved("ADDRESSES")
+            ));
+        } else {
+            field(ui, "Inbox that receives the mail", &mut wizard.inbox, "you@example.net", false);
+            field(ui, "Addresses to create, separated by commas", &mut wizard.addresses, "hello,contact", false);
+        }
+        if token_saved {
+            field(ui, "Cloudflare API token (leave empty to use the saved one)", &mut wizard.token, "", true);
+        } else {
+            field(ui, "Cloudflare API token", &mut wizard.token, "", true);
+            ui.label("The token is kept in memory until setup has checked it with Cloudflare and saved it.");
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let preview = ui.button(PREVIEW);
+            let run = ui.button(if continuing { CONTINUE } else { START });
+            if let Some(back) = wizard.refocus.take_if(|_| !busy) {
+                let button = if back { &preview } else { &run };
+                button.request_focus();
+            }
+            for (button, is_preview) in [(&preview, true), (&run, false)] {
+                if button.clicked() {
+                    pressed = Some((is_preview, button.has_focus()));
+                }
+            }
+        });
+    });
+    if busy {
+        ui.label("The form is off until setup ends.");
+        // Shown here, beside Cancel: the app's own Stop waiting is not drawn on this screen.
+        if let Some(waiting) = wizard.waiting() {
+            ui.label(waiting);
+        }
+        let cancel = ui.button(CANCEL);
+        // Not under a question: the dialog would lose its default answer.
+        if wizard.refocus.is_some() && !wizard.asking && ui.memory(|memory| memory.focused().is_none()) {
+            cancel.request_focus();
+        }
+        if cancel.clicked() {
+            wizard.stop_waiting();
+        }
+    }
+    if let Some(problem) = &wizard.problem {
+        let label = ui.label(problem);
+        ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
+    }
+    let (preview, focused) = pressed?;
+    match wizard.request(config, preview) {
+        Ok(action) => {
+            wizard.problem = None;
+            wizard.refocus = focused.then_some(preview);
+            Some(action)
+        }
+        Err(problem) => {
+            wizard.problem = Some(problem);
+            None
+        }
+    }
+}
+
+/// One labelled field; a `secret` is never shown.
+fn field(ui: &mut egui::Ui, name: &str, text: &mut String, hint: &str, secret: bool) {
+    let label = ui.label(name);
+    let edit = egui::TextEdit::singleline(text).hint_text(hint).password(secret).desired_width(f32::INFINITY);
+    ui.add(edit).labelled_by(label.id);
+}
+
+/// What the run in progress, or the last one, reported. The step it is at is the screen's status.
+fn progress(ui: &mut egui::Ui, wizard: &Wizard) {
+    let log = wizard.running.as_ref().map_or_else(|| wizard.log.clone(), Operation::log);
+    if log.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    crate::subheading(ui, "Progress");
+    egui::ScrollArea::vertical().id_salt("setup log").max_height(200.0).stick_to_bottom(true).show(ui, |ui| {
+        for line in &log {
+            ui.label(line);
+        }
+    });
+}
+
+/// What the last preview or run ended with.
+fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
+    let Some(outcome) = &wizard.outcome else { return };
+    ui.add_space(8.0);
+    let said = |ui: &mut egui::Ui, text: &str| {
+        let label = ui.label(text);
+        ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
+    };
+    match outcome {
+        Outcome::Plan(plan) => {
+            crate::subheading(ui, &format!("Read-only setup plan for {} (registrar: {})", plan.domain, plan.registrar));
+            for check in &plan.actions {
+                ui.label(format!("{} — {}: {}", check.name, check.state, check.message));
+                if !check.next.is_empty() {
+                    ui.label(format!("Next: {}", check.next));
+                }
+            }
+        }
+        Outcome::Finished(Summary { domain, destination, addresses }) => {
+            crate::subheading(ui, "Receiving is set up");
+            for address in addresses {
+                ui.label(format!("{address}@{domain} -> {destination}"));
+            }
+            let first = addresses.first().map_or("", String::as_str);
+            said(
+                ui,
+                &format!("Test it: from a different mailbox (not {destination}), send to {first}@{domain} and check delivery (including Spam)."),
+            );
+            ui.label("Delivery is not verified automatically.");
+        }
+        Outcome::Stopped { error, recovery } => {
+            crate::subheading(ui, "Setup stopped");
+            said(ui, &format!("Stopped: {}", describe(error)));
+            ui.label(format!("Setup stopped at: {}", recovery.step));
+            // A stop the user asked for needs no fix.
+            if !matches!(error, Error::Cancelled(_)) {
+                ui.label(&recovery.next);
+            }
+            ui.label(recovery.dns);
+            ui.label("To go on, run setup again on this screen: every step that is already done is skipped.");
+        }
+        Outcome::Failed(message) => said(ui, &format!("Not started: {message}")),
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::runner::tests::{recording, Log, ACCOUNT, ZONE};
+    use crate::tests::{environment, tree_text, Environment, TempDir};
+    use egui::accesskit::Role;
+    use egui_kittest::{kittest::Queryable, Harness};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    /// Cloudflare for example.com: its zone is `status`, Email Routing is on, owner@example.net is
+    /// verified, and no address forwards yet. Setup then creates only the rule of hello@example.com.
+    pub fn cloudflare(status: &str) -> HashMap<String, Value> {
+        let zone = json!({"id": ZONE, "name": "example.com", "status": status, "account": {"id": ACCOUNT},
+                          "name_servers": ["alice.ns.cloudflare.com", "bob.ns.cloudflare.com"]});
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        HashMap::from([
+            ("GET /user/tokens/verify".to_string(), json!({"status": "active"})),
+            ("GET /zones?name=example.com".to_string(), json!([zone])),
+            (format!("GET /zones/{ZONE}"), zone),
+            (format!("GET /zones/{ZONE}/email/routing"), json!({"enabled": true})),
+            (
+                format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
+                json!([{"email": "owner@example.net", "verified": "2026-01-01T00:00:00Z"}]),
+            ),
+            (format!("GET {rules}?per_page=50&page=1"), json!([])),
+            (format!("POST {rules}"), json!({"id": "r1"})),
+        ])
+    }
+
+    /// The Setup screen as the app drives it, with its dialog, for the app's file at `config`.
+    struct Window {
+        wizard: Wizard,
+        dialog: Option<(Question, String)>,
+        workers: Workers,
+        config: PathBuf,
+        requests: Log<(String, String)>,
+        _environment: Environment,
+    }
+
+    /// The screen of an app just opened on `config`, with Cloudflare as [`cloudflare`] says.
+    fn open(config: &Path, status: &str) -> Harness<'static, Window> {
+        let environment = environment();
+        crate::drop_exported_settings();
+        let (url, _, requests) = recording(cloudflare(status));
+        std::env::set_var("CMAIL_CF_API", url);
+        let window = Window {
+            wizard: Wizard::default(),
+            dialog: None,
+            workers: Workers::default(),
+            config: config.to_path_buf(),
+            requests,
+            _environment: environment,
+        };
+        let mut harness = Harness::new_ui_state(
+            |ui, window: &mut Window| {
+                window.wizard.finished(&mut window.dialog);
+                if let Some(action) = view(ui, &mut window.wizard, &window.config) {
+                    window.wizard.start(&window.workers, ui.ctx(), action);
+                }
+                let answer = match &mut window.dialog {
+                    Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
+                    None => None,
+                };
+                if let Some(answer) = answer {
+                    if let Some((question, _)) = window.dialog.take() {
+                        question.answer(answer);
+                    }
+                }
+            },
+            window,
+        );
+        harness.set_size(egui::vec2(720.0, 420.0));
+        harness.run();
+        harness
+    }
+
+    /// Run frames until `done` holds and the window has settled. The worker's message and its repaint
+    /// can arrive in the middle of a run, so a run still repainting then goes on in the next one.
+    fn settle_until(window: &mut Harness<'_, Window>, done: impl Fn(&Window) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let settled = window.run_ok().is_some();
+            if settled && done(window.state()) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the screen never got there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Press a button of the screen or the dialog, then wait until setup asks or ends.
+    fn press(window: &mut Harness<'_, Window>, button: &str) {
+        window.get_by_label(button).click();
+        settle_until(window, |window| window.dialog.is_some() || !window.wizard.busy());
+    }
+
+    fn type_into(window: &mut Harness<'_, Window>, role: Role, label: &str, text: &str) {
+        window.get_by_role_and_label(role, label).focus();
+        window.run();
+        window.get_by_role_and_label(role, label).type_text(text);
+        window.run();
+    }
+
+    /// Fill in the form for a new domain.
+    fn fill(window: &mut Harness<'_, Window>, domain: &str) {
+        type_into(window, Role::TextInput, "Domain", domain);
+        type_into(window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+    }
+
+    fn requests(window: &Harness<'_, Window>) -> Vec<(String, String)> {
+        window.state().requests.lock().unwrap().clone()
+    }
+
+    fn writes(window: &Harness<'_, Window>) -> Vec<String> {
+        requests(window)
+            .into_iter()
+            .map(|(request, _)| request)
+            .filter(|request| !request.starts_with("GET "))
+            .collect()
+    }
+
+    fn shown(window: &Harness<'_, Window>, text: &str) -> bool {
+        tree_text(window).iter().any(|shown| shown.contains(text))
+    }
+
+    #[test]
+    fn preview_creates_no_file_and_only_reads() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "active");
+        fill(&mut window, "example.com");
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        window.get_by_label("Read-only setup plan for example.com (registrar: manual)");
+        window.get_by_label("hello@example.com — planned: Create forwarding to owner@example.net.");
+        let requests = requests(&window);
+        assert!(
+            !requests.is_empty() && requests.iter().all(|(request, _)| request.starts_with("GET ")),
+            "{requests:?}"
+        );
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0, "no file and no directory");
+        assert!(!shown(&window, "synthetic-token"), "the token is never shown");
+    }
+
+    #[test]
+    fn start_asks_first_then_sets_up_a_new_domain_without_a_terminal() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "active");
+        fill(&mut window, "Example.com");
+        press(&mut window, START);
+        window.get_by_label(&format!("Set up example.com with {}?", config.display()));
+        assert!((requests(&window).is_empty(), config.exists()) == (true, false), "nothing before the answer");
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        let forwards = window.query_all_by_label("hello@example.com -> owner@example.net").count();
+        assert_eq!(forwards, 2, "said as setup made it, then in the summary");
+        window.get_by_label("Cloudflare token verified and saved to .env");
+        let rules = format!("POST /zones/{ZONE}/email/routing/rules");
+        assert_eq!(writes(&window), std::slice::from_ref(&rules));
+        let (_, body) = requests(&window).into_iter().find(|(request, _)| *request == rules).unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["actions"], json!([{"type": "forward", "value": ["owner@example.net"]}]));
+        let saved = Config::saved(config.clone()).unwrap();
+        for (key, value) in
+            [("DOMAIN", "example.com"), ("CLOUDFLARE_API_TOKEN", "synthetic-token"), ("CF_ZONE_ID", ZONE)]
+        {
+            assert_eq!(saved.get(key), value, "{key}");
+        }
+        assert!(!shown(&window, "synthetic-token"), "the token is never shown");
+        assert_eq!(window.state().wizard.token, "", "the token field empties once setup ran");
+    }
+
+    #[test]
+    fn cancel_stops_setup_and_the_app_opened_again_continues_it() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "pending");
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        window.get_by_label("Yes").click();
+        settle_until(&mut window, |window| window.wizard.waiting().is_some());
+        window.run(); // a frame drawn once the worker is in the wait
+                      // While setup waits for Cloudflare, the screen says where it is and what to change at the registrar.
+        window.get_by_label("Step 6 of 9: Waiting for zone activation (nameserver propagation)");
+        assert!(shown(&window, "Cloudflare assigned these nameservers to example.com:\n  alice.ns.cloudflare.com"));
+        let sent = requests(&window).len();
+        press(&mut window, CANCEL);
+        window.get_by_label("Setup stopped");
+        window.get_by_label("Stopped: stopped waiting for activation");
+        window.get_by_label("Setup stopped at: Waiting for zone activation (nameserver propagation)");
+        assert_eq!(requests(&window).len(), sent, "nothing is sent after Cancel");
+        assert_eq!(writes(&window), Vec::<String>::new());
+        drop(window); // the app is closed
+
+        // Opened again once Cloudflare has activated the zone: the saved file is continued.
+        let mut window = open(&config, "active");
+        assert_eq!(window.query_all_by_label(START).count(), 0, "the domain is continued, not started again");
+        press(&mut window, CONTINUE);
+        window.get_by_label(&format!("Set up example.com with {}?", config.display()));
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        for skipped in ["zone already exists", "zone already active on Cloudflare — no registrar changes needed"] {
+            window.get_by_label(skipped);
+        }
+        assert_eq!(writes(&window), [format!("POST /zones/{ZONE}/email/routing/rules")]);
+        assert!(requests(&window).iter().all(|(request, _)| request != "GET /accounts"), "no account was looked for");
+    }
+
+    #[test]
+    fn a_wait_is_said_beside_cancel_and_the_app_adds_no_stop_waiting() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "pending");
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        window.get_by_label("Yes").click();
+        settle_until(&mut window, |window| window.wizard.waiting().is_some());
+        window.run();
+        let waiting = window.state().wizard.waiting().unwrap();
+        assert!(waiting.starts_with("status: pending — retrying in"), "{waiting}");
+        window.get_by_label(&waiting);
+        window.get_by_label(CANCEL);
+
+        // The whole app on the Setup screen, during that wait: one control stops it.
+        let ctx = egui::Context::default();
+        let mut app = crate::App::new(&ctx, config.clone(), Workers::default(), None, crate::Outcome::default());
+        app.screen = crate::Screen::Setup;
+        std::mem::swap(&mut app.setup, &mut window.state_mut().wizard);
+        let mut shown_app = Harness::new_ui_state(
+            |ui, app: &mut crate::App| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()),
+            app,
+        );
+        shown_app.set_size(egui::vec2(720.0, 420.0));
+        shown_app.run();
+        assert!(shown_app.state().setup.waiting().is_some(), "still waiting");
+        shown_app.get_by_label(CANCEL);
+        shown_app.get_by_label(&waiting);
+        assert_eq!(shown_app.query_all_by_label("Stop waiting").count(), 0, "no second Stop waiting");
+    }
+
+    #[test]
+    fn no_to_start_changes_nothing_and_keeps_the_form() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "active");
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        press(&mut window, "No");
+        window.get_by_label("Not started: cancelled — nothing was changed");
+        assert_eq!(requests(&window), Vec::new());
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+        assert_eq!(window.get_by_role_and_label(Role::TextInput, "Domain").value().as_deref(), Some("example.com"));
+        assert_eq!(window.state().wizard.token, "synthetic-token", "the token is kept to try again");
+    }
+
+    #[test]
+    fn a_new_domain_beside_a_file_for_another_gets_its_own_file() {
+        let directory = TempDir::new();
+        let other = "DOMAIN=other.example\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\n";
+        let config = directory.config(other);
+        let own = directory.0.join("domains/example.com.env");
+        let mut window = open(&config, "active");
+        window.get_by_label(CONTINUE); // the app's file is other.example's
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        window.get_by_label(&format!("Configuration file: {}", own.display()));
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, START);
+        window.get_by_label(&format!("Set up example.com with {}?", own.display()));
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        let saved = Config::saved(own).unwrap();
+        assert_eq!((saved.get("DOMAIN"), saved.get("CLOUDFLARE_API_TOKEN")), ("example.com", "synthetic-token"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), other, "the other domain's file is not changed");
+    }
+
+    #[test]
+    fn a_form_that_cannot_be_used_says_why_and_keeps_what_was_typed() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "active");
+        let domain_problem = "Enter the domain as a name such as example.com, without https:// or a path.";
+        let addresses_problem = "Enter the addresses to create, separated by commas, such as hello,contact.";
+        for (domain, inbox, addresses, problem) in [
+            ("https://example.com/", "owner@example.net", "hello", domain_problem),
+            ("../example.com", "owner@example.net", "hello", domain_problem),
+            (
+                "example.com",
+                "not an inbox",
+                "hello",
+                "Enter the inbox that receives the mail, such as you@example.net.",
+            ),
+            ("example.com", "owner@example.net", "a,,b", addresses_problem),
+            ("example.com", "owner@example.net", "", addresses_problem),
+            ("example.com", "owner@example.net", "hello", TOKEN_NEEDED), // the token field is empty
+        ] {
+            window.state_mut().wizard.domain = domain.into();
+            window.state_mut().wizard.inbox = inbox.into();
+            window.state_mut().wizard.addresses = addresses.into();
+            window.run();
+            press(&mut window, START);
+            window.get_by_label(problem);
+            assert!(window.state().dialog.is_none(), "{problem}");
+            assert_eq!(window.get_by_role_and_label(Role::TextInput, "Domain").value().as_deref(), Some(domain));
+            let typed = window.get_by_role_and_label(Role::TextInput, "Addresses to create, separated by commas");
+            assert_eq!(typed.value().as_deref(), Some(addresses));
+        }
+        assert_eq!(requests(&window), Vec::new());
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_saved_domain_without_a_token_asks_for_one() {
+        let directory = TempDir::new();
+        let text = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n";
+        let config = directory.config(text);
+        let mut window = open(&config, "active");
+        window.get_by_label(CONTINUE);
+        let saved = "Cloudflare API token (leave empty to use the saved one)";
+        assert_eq!(window.query_all_by_label(saved).count(), 0, "no token is saved");
+        for button in [PREVIEW, CONTINUE] {
+            press(&mut window, button);
+            window.get_by_label(TOKEN_NEEDED);
+            assert!(window.state().dialog.is_none(), "{button}");
+        }
+        assert_eq!(requests(&window), Vec::new());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text, "Preview saves nothing");
+
+        // Once a token is saved, the field may stay empty.
+        std::fs::write(&config, format!("{text}CLOUDFLARE_API_TOKEN=synthetic-token\n")).unwrap();
+        window.state_mut().wizard.token.clear();
+        window.run();
+        window.get_by_role_and_label(Role::PasswordInput, saved);
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert!(!shown(&window, "synthetic-token"), "the token is never shown");
+    }
+
+    #[test]
+    fn the_screen_scrolls_from_the_keyboard() {
+        let directory = TempDir::new();
+        let mut window = open(&directory.0.join("config.env"), "active");
+        window.set_size(egui::vec2(720.0, 200.0));
+        window.run();
+        let top = |window: &Harness<'_, Window>| window.get_by_label(PREVIEW).rect().top();
+        let start = top(&window);
+        window.key_press(egui::Key::End);
+        window.run();
+        assert!(top(&window) < start, "End must bring the buttons into view");
+        window.key_press(egui::Key::Home);
+        window.run();
+        assert_eq!(top(&window), start, "Home must scroll back to the top");
+    }
+
+    #[test]
+    fn preview_and_setup_started_from_the_keyboard_keep_the_focus_on_the_screen() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "pending");
+        fill(&mut window, "example.com");
+        // By mouse, no button takes the focus.
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert!(!window.get_by_label(PREVIEW).is_focused());
+
+        window.get_by_label(PREVIEW).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle_until(&mut window, |window| !window.wizard.busy() && window.wizard.outcome.is_some());
+        window.get_by_label("Preview ready: nothing was changed");
+        assert!(window.get_by_label(PREVIEW).is_focused(), "Preview must get the focus back");
+
+        window.get_by_label(START).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle_until(&mut window, |window| window.dialog.is_some());
+        window.run();
+        assert!(window.get_by_label("No").is_focused(), "the question keeps its default");
+        window.get_by_label("Yes").click();
+        settle_until(&mut window, |window| window.wizard.waiting().is_some());
+        window.run();
+        assert!(window.get_by_label(CANCEL).is_focused(), "Cancel takes the focus while setup runs");
+        window.key_press(egui::Key::Enter);
+        settle_until(&mut window, |window| !window.wizard.busy());
+        window.get_by_label("Setup stopped");
+        assert!(window.get_by_label(CONTINUE).is_focused(), "the button pressed gets the focus back");
+    }
+
+    #[test]
+    fn a_domain_at_godaddy_is_refused_before_anything_is_sent() {
+        let directory = TempDir::new();
+        let text = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nREGISTRAR=godaddy\nCLOUDFLARE_API_TOKEN=synthetic-token\n";
+        let config = directory.config(text);
+        let mut window = open(&config, "active");
+        press(&mut window, CONTINUE);
+        window.get_by_label(&format!(
+            "Not started: example.com uses GoDaddy as its registrar in {}; the Setup screen only sets up domains whose nameservers you change yourself, so run cmail setup in a terminal for it",
+            config.display()
+        ));
+        assert_eq!(requests(&window), Vec::new());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    }
+}
