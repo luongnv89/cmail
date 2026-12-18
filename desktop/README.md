@@ -1,6 +1,6 @@
 # cmail desktop trial
 
-A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with five screens.
+A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with six screens.
 **Addresses** shows what `cmail list` reports for the domain in your config: each
 address, where it forwards and whether it is enabled. A panel beside the list shows
 where the chosen address forwards, whether each inbox is verified, and the inboxes
@@ -20,7 +20,9 @@ the checks of `cmail config set`. A token shows only as set or not set: **Replac
 opens an empty masked field, which is emptied when you save, so a token is never
 shown or read back. **Import** copies existing `.env-*` files, given by their full
 paths, as `cmail domains import` does, into `domains/` beside your config. Each
-change asks first, and No changes nothing. It is part of v0.8.0 (#73) and is not
+change asks first, and No changes nothing. **Setup** sets up receiving for a domain
+at any registrar in the nine steps of `cmail setup`, without a terminal; see
+[The Setup screen](#the-setup-screen). It is part of v0.8.0 (#73) and is not
 released yet.
 
 The app links the cmail core (the `cmail` library crate) and loads every screen in its
@@ -54,6 +56,33 @@ file only after you answer Yes. Add
 as `cmail --version` and opens no window. With `cmail-app` installed next to
 `cmail` or on `PATH`, `cmail app` opens it too.
 
+## The Setup screen
+
+Enter the domain, the inbox that receives the mail, the addresses to create
+(`hello` unless you change it) and a Cloudflare API token, typed into a masked field.
+The token stays in memory until setup has checked it with Cloudflare and saved it.
+The screen uses the file `cmail setup --domain` would use, relative to the app's
+file (that file itself, or `domains/<domain>.env` beside it), and names it above the
+form.
+
+- **Preview** runs setup's read-only plan, as `cmail setup --dry-run` does: it
+  creates no file, sends only reads and lists what setup would do.
+- **Start setup** asks first, then runs the nine steps. The screen shows the step it
+  is at and every line as it comes, such as the nameservers to set at your
+  registrar while it waits for Cloudflare to activate the zone, then the addresses
+  it set up.
+- **Cancel setup** stops the run before its next step, or at once while it waits;
+  what earlier steps saved is kept, and the screen says where it stopped.
+- **Continue setup** replaces Start for a domain whose file exists, also after the
+  app was closed: setup runs again on that file, with the inbox and addresses saved
+  there, and skips every step that is already done. A token typed here is checked
+  and saved in place of the saved one.
+
+Only domains whose nameservers you change yourself (`REGISTRAR=manual`) are set up
+here; a file that uses GoDaddy is refused before anything is sent, so use
+`cmail setup` in a terminal for it. Error messages that point to setup point to
+this screen.
+
 ## Check it offline
 
 ```bash
@@ -67,10 +96,12 @@ xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py    # Linux
 takes one action through the app's own code and through the `cmail` built at the
 repository root, each against its own loopback Cloudflare with a copy of the same
 configuration file: changing where an address forwards, switching to a saved inbox,
-saving an inbox and saving a setting. Both must send the same writes, with the same
-bodies and in the same order, ask the same questions and leave the same file. The one
-difference allowed: the app asks before it saves an inbox or a setting, and `cmail`
-does not. Two more share one file: an inbox `cmail forward --save` saves shows in the
+saving an inbox, saving a setting, the Setup screen's Preview against
+`cmail setup --dry-run` (only reads, and the file is left as it was), and its setup
+run against `cmail setup` on a file that holds the token (the same rule created).
+Both must send the same writes, with the same bodies and in the same order, ask the
+same questions and leave the same file. The one difference allowed: the app asks
+before it saves an inbox or a setting, or starts setup, and `cmail` does not. Two more share one file: an inbox `cmail forward --save` saves shows in the
 app when it loads again, and a setting and an inbox the app saves show in
 `cmail config show`. An app task that adds an action adds its case to `cases()` there.
 
