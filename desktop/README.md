@@ -22,7 +22,8 @@ shown or read back. **Import** copies existing `.env-*` files, given by their fu
 paths, as `cmail domains import` does, into `domains/` beside your config. Each
 change asks first, and No changes nothing. **Setup** sets up receiving for a domain
 at any registrar in the nine steps of `cmail setup`, without a terminal; see
-[The Setup screen](#the-setup-screen).
+[The Setup screen](#the-setup-screen). It is part of v0.8.0 (#73) and is not
+released yet.
 **Sending** first shows the read-only plan
 of `cmail sending enable --dry-run`: the DNS records Cloudflare adds and what happens
 to DMARC, for the DMARC choice picked there (`auto`, `none` or `reject`, as

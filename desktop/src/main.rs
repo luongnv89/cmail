@@ -269,6 +269,7 @@ impl App {
         if self.loading_health.is_none() {
             self.health = None;
         }
+        self.sending.forget_plan();
     }
 
     /// Whether the screen on show is loading.
@@ -1463,11 +1464,21 @@ mod tests {
         // A load still in progress is left to end.
         app.loading_health = Some(Operation::start(&app.workers, &ctx, |_| cmail::error::die("still loading")));
         app.state = State::Failed("old".into());
+        // The Sending plan read before setup, such as an error that points to setup.
+        app.sending.load(&app.workers, &ctx, config.clone(), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.sending.busy() {
+            app.sending.finished(&mut app.dialog);
+            assert!(std::time::Instant::now() < deadline, "the plan was never read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.sending.unread());
         app.after_setup(&ctx);
         assert!(app.loading.is_some() && matches!(app.state, State::Failed(_)), "the load in progress goes on");
         assert!(app.header.tokens.contains(&token), "the header is read again");
         assert!(app.inboxes.is_none() && app.domains.is_none() && app.settings.is_none(), "loaded when next shown");
         assert!(matches!(app.health, Some(State::Failed(_))), "the checks in progress keep their screen");
+        assert!(app.sending.unread(), "the Sending plan is read again when next shown");
         app.loading = None;
         app.after_setup(&ctx);
         assert!(app.loading.is_some() && matches!(app.state, State::Loading), "the addresses load again");
