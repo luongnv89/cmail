@@ -523,10 +523,78 @@ fn table(ui: &mut egui::Ui, checks: &[Check]) {
         for (index, check) in checks.iter().enumerate() {
             let result = format!("{}: {}", check.state, check.message);
             let result = crate::theme::wrapped(ui, crate::theme::toned(result), rest).into();
-            let cells = [check.name.as_str().into(), result, wrapped(ui, &check.next, rest).into()];
+            let next = crate::theme::wrapped(ui, next_step(ui, &check.next), rest).into();
+            let cells = [check.name.as_str().into(), result, next];
             crate::table_row(ui, index + 1, Role::Cell, cells);
         }
     });
+}
+
+/// What the plan's next steps run after `cmail` or `cmail --config FILE`. A command ends where
+/// one of these does; the words around it ("Run", "first.", "in a terminal") are not part of it.
+const COMMANDS: [&str; 3] = ["config set CF_SENDING_TOKEN --stdin", "sending enable", "setup"];
+
+/// Where `text` names a cmail command, as byte ranges from "cmail" to the end of the command.
+fn commands(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find("cmail ") {
+        let start = from + offset;
+        from = start + "cmail".len();
+        if text[..start].ends_with(|c: char| !c.is_whitespace()) {
+            continue;
+        }
+        let mut end = from;
+        if let Some(rest) = text[end..].strip_prefix(" --config ") {
+            end += " --config ".len() + word(rest);
+        }
+        let tail = text[end..].strip_prefix(' ').and_then(|rest| {
+            COMMANDS.into_iter().find(|command| {
+                rest.strip_prefix(command)
+                    .is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '-'))
+            })
+        });
+        if let Some(command) = tail {
+            end += 1 + command.len();
+            found.push(start..end);
+            from = end;
+        }
+    }
+    found
+}
+
+/// The length of the shell word `text` starts with, such as a path `quoted` wrote: 'a b'\''s.env'.
+fn word(text: &str) -> usize {
+    let mut quoted = false;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted => {
+                chars.next();
+            }
+            ' ' if !quoted => return at,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// A next step with the commands it names in Plex Mono, as the cron command is, and the rest as
+/// body text. The text itself is the step's, unchanged.
+fn next_step(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut append = |part: egui::RichText| {
+        part.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+    };
+    let mut at = 0;
+    for command in commands(text) {
+        append(egui::RichText::new(&text[at..command.start]));
+        append(crate::theme::mono(&text[command.clone()]));
+        at = command.end;
+    }
+    append(egui::RichText::new(&text[at..]));
+    job
 }
 
 #[cfg(test)]
@@ -715,6 +783,32 @@ pub mod tests {
         let message =
             Message { subject: " ".into(), text: "done".into(), to: " me@example.net ".into(), from: "".into() };
         assert_eq!(message.args(), ["notify", "--to", "me@example.net", "done"]);
+    }
+
+    #[test]
+    fn the_commands_in_a_next_step_are_set_in_mono_and_the_text_is_unchanged() {
+        let path = "cmail --config '/home/me/it'\\''s mail.env'";
+        let text = format!(
+            "Run {path} sending enable in a terminal to create one, or cmail config set CF_SENDING_TOKEN --stdin."
+        );
+        let shown = text.clone();
+        let mut window = crate::theme::harness().build_ui_state(
+            move |ui, job: &mut Option<egui::text::LayoutJob>| *job = Some(next_step(ui, &shown)),
+            None,
+        );
+        window.run();
+        let job = window.state().clone().unwrap();
+        assert_eq!(job.text, text);
+        let mono: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|section| section.format.font_id.family == egui::FontFamily::Monospace)
+            .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+            .collect();
+        assert_eq!(mono, [format!("{path} sending enable").as_str(), "cmail config set CF_SENDING_TOKEN --stdin"]);
+        assert_eq!(commands("Run cmail setup first.").first(), Some(&(4..15)));
+        assert!(commands("Add TXT _dmarc v=DMARC1; p=none; in Cloudflare DNS, then rerun.").is_empty());
+        assert!(commands("Run mycmail setup, or cmail setupx.").is_empty(), "only cmail's own commands");
     }
 
     /// A plan for example.com, read as the screen reads it, with or without a sending token.
