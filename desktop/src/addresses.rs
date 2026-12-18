@@ -54,8 +54,12 @@ pub struct Panel {
     running: Option<Operation<Result<Listing>>>,
     /// The button that started the last change.
     pressed: Option<&'static str>,
-    /// A change has just ended: its button gets the keyboard back, and its outcome is scrolled into
-    /// view. That waits until now, so the question asked first could take the keyboard.
+    /// Whether that button had the keyboard focus when it was pressed. Only a press from the
+    /// keyboard gets the focus back when the change ends, as Reload does; a mouse click leaves no
+    /// focus ring the user did not cause.
+    keyboard: bool,
+    /// A change has just ended: a button pressed from the keyboard gets it back, and its outcome is
+    /// scrolled into view. That waits until now, so the question asked first could take the keyboard.
     ended: bool,
 }
 
@@ -167,11 +171,12 @@ impl Panel {
         ui.add_enabled_ui(!busy, |ui| {
             for name in [CHANGE, SAVE, SWITCH] {
                 let button = ui.button(name);
-                if self.ended && self.pressed == Some(name) {
+                if self.ended && self.pressed == Some(name) && self.keyboard {
                     button.request_focus();
                 }
                 if button.clicked() {
                     pressed = Some(name);
+                    self.keyboard = button.has_focus();
                 }
             }
         });
@@ -284,14 +289,14 @@ pub(crate) fn program(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::tests::{cloudflare, rule, ACCOUNT, ZONE};
+    use crate::runner::tests::{rule, serving, Reply, ACCOUNT, ZONE};
     use crate::tests::{environment, Environment, Silent, TempDir};
     use egui::accesskit::Role;
     use egui_kittest::{
         kittest::{NodeT, Queryable},
         Harness,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -308,16 +313,12 @@ mod tests {
         _environment: Environment,
     }
 
-    /// hello@example.com forwards to owner@example.net, and its file saves `saved` for it. The account
-    /// has owner, new and work verified, and pending unverified; ghost@example.io is unregistered. A change
-    /// that goes through ends at `to`.
-    fn open(saved: &[&str], to: &str) -> Harness<'static, Window> {
-        let environment = environment();
-        crate::drop_exported_settings();
+    /// The loopback Cloudflare's answers: every read the screen and a change make, and the write.
+    fn routes(to: &str) -> HashMap<String, Value> {
         let rules = format!("/zones/{ZONE}/email/routing/rules");
         let addresses = format!("/accounts/{ACCOUNT}/email/routing/addresses");
         let verified = |email: &str| json!({"email": email, "verified": "2026-01-01T00:00:00Z"});
-        let routes = HashMap::from([
+        HashMap::from([
             (format!("GET /zones/{ZONE}"), json!({"id": ZONE, "name": "example.com", "account": {"id": ACCOUNT}})),
             (format!("GET {rules}?per_page=50&page=1"), json!([rule("owner@example.net")])),
             (
@@ -337,8 +338,26 @@ mod tests {
             (format!("PUT {rules}/r1"), rule(to)),
             (format!("GET {rules}/r1"), rule(to)),
             (format!("POST {addresses}"), json!({"email": "ghost@example.io", "verified": null})),
-        ]);
-        let (url, requests) = cloudflare(routes);
+        ])
+    }
+
+    /// hello@example.com forwards to owner@example.net, and its file saves `saved` for it. The account
+    /// has owner, new and work verified, and pending unverified; ghost@example.io is unregistered. A change
+    /// that goes through ends at `to`.
+    fn open(saved: &[&str], to: &str) -> Harness<'static, Window> {
+        open_answering(saved, to, HashMap::new())
+    }
+
+    /// [`open`], with answers that can change once a write has been seen, so a read can fail after it.
+    fn open_answering(saved: &[&str], to: &str, overrides: HashMap<String, Vec<Reply>>) -> Harness<'static, Window> {
+        let environment = environment();
+        crate::drop_exported_settings();
+        let answers: HashMap<String, Vec<Reply>> = routes(to)
+            .into_iter()
+            .map(|(request, answer)| (request, vec![Reply::Result(answer)]))
+            .chain(overrides)
+            .collect();
+        let (url, requests, _) = serving(answers);
         std::env::set_var("CMAIL_CF_API", url);
         let directory = TempDir::new();
         let saved = if saved.is_empty() {
@@ -666,5 +685,135 @@ mod tests {
         assert_eq!(program(&config::default_path()), "cmail");
         let path = Path::new("/home/me/Zoë's \"mail\"/<b>.env");
         assert_eq!(program(path), r#"cmail --config '/home/me/Zoë'\''s "mail"/<b>.env'"#);
+    }
+
+    #[test]
+    fn a_mouse_click_does_not_leave_the_focus_on_the_button_when_the_change_ends() {
+        let mut window = open(&[], "new@example.net");
+        choose(&mut window, "hello@example.com", "new@example.net");
+        press(&mut window, CHANGE);
+        press(&mut window, "Yes");
+        announced(&window, "hello@example.com now forwards to new@example.net (was owner@example.net)");
+        assert!(!window.get_by_label(CHANGE).is_focused(), "a mouse click must not leave a focus ring on the button");
+    }
+
+    #[test]
+    fn a_press_from_the_keyboard_gives_the_button_its_focus_back_when_the_change_ends() {
+        let mut window = open(&[], "new@example.net");
+        choose(&mut window, "hello@example.com", "new@example.net");
+        window.get_by_label(CHANGE).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle(&mut window);
+        press(&mut window, "Yes");
+        announced(&window, "hello@example.com now forwards to new@example.net (was owner@example.net)");
+        assert!(window.get_by_label(CHANGE).is_focused(), "a press from the keyboard gets the focus back");
+    }
+
+    #[test]
+    fn a_change_that_goes_through_but_whose_reload_fails_is_done_and_says_so() {
+        // The catch-all read fails once the rule has been written: the change itself succeeded.
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            format!("GET /zones/{ZONE}/email/routing/rules/catch_all"),
+            vec![Reply::Changes {
+                after: format!("PUT /zones/{ZONE}/email/routing/rules/r1"),
+                before: Box::new(Reply::Result(json!({"enabled": true, "matchers": [{"type": "all"}],
+                    "actions": [{"type": "forward", "value": ["pending@example.org"]}]}))),
+                then: Box::new(Reply::Raw(
+                    json!({"success": false, "errors": [{"code": 1000, "message": "synthetic reload failure"}]}),
+                )),
+            }],
+        );
+        let mut window = open_answering(&[], "new@example.net", overrides);
+        choose(&mut window, "hello@example.com", "new@example.net");
+        press(&mut window, CHANGE);
+        press(&mut window, "Yes");
+        assert_eq!(writes(&window), [format!("PUT /zones/{ZONE}/email/routing/rules/r1")]);
+        // The change is reported done, and the failed reload is shown with it.
+        announced(&window, "hello@example.com now forwards to new@example.net (was owner@example.net)");
+        let reload = window.get_by_label_contains("Could not load the addresses again:");
+        assert_eq!(reload.accesskit_node().live(), Live::Polite, "the reload failure is read out");
+        // The addresses on screen are the ones from before the change, and the typed inbox was used.
+        window.get_by_label("owner@example.net (verified)");
+        assert_eq!(typed(&window), "", "a change that went through empties the field");
+    }
+
+    #[test]
+    fn the_arrow_and_page_keys_do_not_scroll_the_table_while_the_inbox_field_has_focus() {
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
+        let row = |n| list::Row { address: format!("a{n}@example.com"), target: "drop".into(), enabled: true };
+        listing.rows = (0..60).map(row).collect();
+        let mut window = crate::theme::harness().build_ui_state(
+            |ui, (state, panel): &mut (State<Listing>, Panel)| {
+                screen(ui, state, &mut false, panel);
+            },
+            (State::Loaded(listing), Panel::default()),
+        );
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        // The list is longer than the window, so the keys would scroll it if they were not guarded.
+        let bottom = window.ctx.content_rect().bottom();
+        assert!(window.get_by_label("a59@example.com").rect().top() > bottom, "the list must not fit");
+        // Choose an address, so the inbox field exists, and give it the focus.
+        window.get_by_role(Role::ComboBox).click();
+        window.run();
+        window.get_by_role_and_label(Role::Button, "hello@example.com").click();
+        window.run();
+        window.get_by_role(Role::TextInput).focus();
+        window.run();
+        let top = window.get_by_label("a0@example.com").rect().top();
+        for key in [egui::Key::ArrowDown, egui::Key::PageDown] {
+            window.key_press(key);
+            window.run();
+            assert_eq!(
+                window.get_by_label("a0@example.com").rect().top(),
+                top,
+                "{key:?} must move the text cursor, not scroll the table, while the field has focus"
+            );
+        }
+        // Once no field has the focus the same key does scroll, so the guard is what stops it.
+        window.key_press(egui::Key::Escape);
+        window.run();
+        window.key_press(egui::Key::PageDown);
+        window.run();
+        assert!(
+            window.get_by_label("a0@example.com").rect().top() < top,
+            "Page Down must scroll the table once no field has the focus"
+        );
+    }
+
+    #[test]
+    fn a_narrow_window_stacks_the_panel_under_the_table_and_keeps_its_controls_reachable() {
+        let listing = list::tests::parse(list::tests::SAMPLE);
+        let mut window = crate::theme::harness().build_ui_state(
+            |ui, (state, panel): &mut (State<Listing>, Panel)| {
+                screen(ui, state, &mut false, panel);
+            },
+            (State::Loaded(listing), Panel::default()),
+        );
+        let heading = "Change where an address forwards";
+        // Wide: the panel sits beside the table, its heading above the first row.
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        let row = window.get_by_label("hello@example.com").rect();
+        assert!(window.get_by_label(heading).rect().top() < row.top(), "wide: the panel is beside the table");
+        // Narrow: the panel stacks under the table, so the table keeps the whole width.
+        window.set_size(egui::vec2(500.0, 800.0));
+        window.run();
+        let row = window.get_by_label("hello@example.com").rect();
+        assert!(window.get_by_label(heading).rect().top() > row.top(), "narrow: the panel must stack under the table");
+        let status = window.get_by_label("Status").rect();
+        assert!(status.right() <= 500.0, "the Status column must stay in the window: {status:?}");
+        // The panel's controls stay reachable by keyboard at the narrow width.
+        window.get_by_role(Role::ComboBox).click();
+        window.run();
+        window.get_by_role_and_label(Role::Button, "hello@example.com").click();
+        window.run();
+        window.get_by_role(Role::TextInput).focus();
+        window.run();
+        window.key_press(egui::Key::Tab);
+        window.run();
+        assert!(window.get_by_label(CHANGE).is_focused(), "Tab must reach the panel's buttons at a narrow width");
     }
 }
