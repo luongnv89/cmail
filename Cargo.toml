@@ -6,7 +6,6 @@ rust-version = "1.82"
 description = "Free custom-domain email with Cloudflare Email Routing"
 license = "MIT"
 repository = "https://github.com/luongnv89/cmail"
-homepage = "https://github.com/luongnv89/cmail"
 readme = "README.md"
 keywords = ["email", "cloudflare", "cli", "dns", "forwarding"]
 categories = ["command-line-utilities", "email"]
