@@ -825,12 +825,11 @@ pub mod tests {
         // A stop on a real error, not a Cancel: the screen names the step and shows its advice.
         window.get_by_label("Setup stopped");
         window.get_by_label("Setup stopped at: Waiting for zone activation (nameserver propagation)");
-        assert!(
-            shown(&window, "zone status 'moved' needs attention"),
-            "{}",
-            tree_text(&window).join("\n")
-        );
-        assert!(shown(&window, "Next: compare the nameservers at your domain registrar with those on Cloudflare Overview"));
+        assert!(shown(&window, "zone status 'moved' needs attention"), "{}", tree_text(&window).join("\n"));
+        assert!(shown(
+            &window,
+            "Next: compare the nameservers at your domain registrar with those on Cloudflare Overview"
+        ));
         assert!(shown(&window, "Wait for propagation (up to 24–48 hours)"));
         assert_eq!(writes(&window), Vec::<String>::new(), "a failed step changes nothing at Cloudflare");
     }
