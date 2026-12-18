@@ -209,6 +209,11 @@ pub struct Page {
     /// its full path.
     cron: Option<(String, bool)>,
     copied: bool,
+    /// The button that started the last enable or send.
+    pressed: Option<&'static str>,
+    /// An enable or a send has just ended: its button gets the keyboard back, and its outcome is
+    /// scrolled into view. That waits until now, so the question asked first could take the keyboard.
+    ended: bool,
 }
 
 impl Page {
@@ -238,7 +243,13 @@ impl Page {
 
     /// Something is running: the buttons are off until it ends.
     pub fn busy(&self) -> bool {
-        self.loading.is_some() || self.enabling.is_some() || self.sending.is_some()
+        self.loading.is_some() || self.writing()
+    }
+
+    /// Enabling or sending: the DMARC choice is off until it ends. Reading the plan leaves it on, so
+    /// a choice made from the keyboard keeps the focus.
+    fn writing(&self) -> bool {
+        self.enabling.is_some() || self.sending.is_some()
     }
 
     /// What the operation in progress is waiting for, such as a _dmarc record added by hand.
@@ -259,6 +270,7 @@ impl Page {
             self.plan = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
         if let Some((answer, mut lines)) = crate::ended(&mut self.enabling, dialog) {
+            self.ended = true;
             match answer {
                 Ok(Ok(plan)) => self.plan = Some(State::Loaded(plan)),
                 Ok(Err(error)) => lines.push(format!("Could not read the plan again: {}", describe(&error))),
@@ -271,6 +283,7 @@ impl Page {
             self.enabled = Some(lines);
         }
         if let Some((answer, mut lines)) = crate::ended(&mut self.sending, dialog) {
+            self.ended = true;
             let outgoing = self.outgoing.take();
             match answer {
                 Ok((sent, to)) => {
@@ -302,12 +315,12 @@ impl Page {
             Asked::Choose => self.load(workers, window, path, true),
             Asked::Enable => {
                 // The last outcome goes, so a screen reader does not read it out again with the question.
-                self.enabled = None;
+                (self.enabled, self.pressed) = (None, Some(ENABLE));
                 let dmarc = CHOICES[self.choice].dmarc;
                 self.enabling = Some(Operation::start(workers, window, move |ctx| enable(ctx, path, dmarc)));
             }
             Asked::Send => {
-                (self.sent, self.cron, self.copied) = (None, None, false);
+                (self.sent, self.cron, self.copied, self.pressed) = (None, None, false, Some(SEND));
                 let message = self.message.clone();
                 self.outgoing = Some((message.clone(), path.clone()));
                 self.sending = Some(Operation::start(workers, window, move |ctx| notify(ctx, path, message)));
@@ -329,7 +342,8 @@ impl Page {
             failed: "Could not read the Email Sending plan",
         };
         let mut asked = None;
-        let busy = self.busy();
+        let (busy, writing) = (self.busy(), self.writing());
+        let ended = self.pressed.filter(|_| self.ended);
         let Page { plan, choice, planned, enabled, message, sent, cron, copied, .. } = self;
         let reload = crate::screen(
             ui,
@@ -339,12 +353,19 @@ impl Page {
             words,
             |plan| (heading(plan), summary(plan)),
             |ui, plan| {
-                egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| {
-                    let mut form = Form { choice, planned: *planned, enabled, message, sent, cron, copied, busy };
+                egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                    let mut form =
+                        Form { choice, planned: *planned, enabled, message, sent, cron, copied, busy, writing, ended };
                     asked = form.view(ui, plan);
+                    // Page Up, Page Down, Home, End, Left and Right, unless a text field has the keyboard.
+                    crate::scroll_with_keys(ui);
                 });
             },
         );
+        self.ended = false;
+        // A choice made while the plan was being read is planned once that read has ended, so Enable
+        // sending is only ever offered with the plan of the choice on screen.
+        let asked = asked.or((self.choice != self.planned).then_some(Asked::Choose));
         if let Some(asked) = asked {
             self.start(asked, workers, ui.ctx(), path);
         }
@@ -362,6 +383,10 @@ struct Form<'a> {
     cron: &'a Option<(String, bool)>,
     copied: &'a mut bool,
     busy: bool,
+    /// Enabling or sending.
+    writing: bool,
+    /// The button whose enable or send has just ended.
+    ended: Option<&'static str>,
 }
 
 impl Form<'_> {
@@ -377,7 +402,16 @@ impl Form<'_> {
         ui.add_space(4.0);
         let refused = refused(plan);
         let ready = refused.is_none() && !self.busy && self.planned == *self.choice;
-        if ui.add_enabled(ready, egui::Button::new(ENABLE)).clicked() {
+        let enable = ui.add_enabled(ready, egui::Button::new(ENABLE));
+        // Once sending is enabled, Enable sending stays off: the keyboard goes to the next step instead.
+        let send_focus = match self.ended {
+            Some(ENABLE) if ready => {
+                enable.request_focus();
+                false
+            }
+            ended => ended.is_some(),
+        };
+        if enable.clicked() {
             asked = Some(Asked::Enable);
         }
         if let Some(refused) = refused {
@@ -385,17 +419,20 @@ impl Form<'_> {
         } else if self.busy {
             ui.label("The buttons are off until the operation in progress ends.");
         }
-        announce(ui, self.enabled);
+        let shown = announce(ui, self.enabled);
+        if self.ended == Some(ENABLE) {
+            reveal(ui, shown);
+        }
         ui.add_space(8.0);
         ui.separator();
-        asked.or(self.test(ui))
+        asked.or(self.test(ui, send_focus))
     }
 
     /// The DMARC choices; Choose when the user picked another one.
     fn dmarc(&mut self, ui: &mut egui::Ui) -> Option<Asked> {
         crate::subheading(ui, "When _dmarc has no record");
         let mut chose = None;
-        ui.add_enabled_ui(!self.busy, |ui| {
+        ui.add_enabled_ui(!self.writing, |ui| {
             for (index, option) in CHOICES.iter().enumerate() {
                 if ui.radio_value(self.choice, index, format!("{}: {}", option.name, option.does)).changed() {
                     chose = Some(Asked::Choose);
@@ -405,8 +442,9 @@ impl Form<'_> {
         chose
     }
 
-    /// The test message and, once one has been sent, the cron command that sends it again.
-    fn test(&mut self, ui: &mut egui::Ui) -> Option<Asked> {
+    /// The test message and, once one has been sent, the cron command that sends it again. `focus`
+    /// gives Send test message the keyboard.
+    fn test(&mut self, ui: &mut egui::Ui, focus: bool) -> Option<Asked> {
         crate::subheading(ui, "Test message");
         ui.label("Sent as cmail notify sends it, to your own verified inbox. It asks nothing first.");
         let fields = [
@@ -420,34 +458,55 @@ impl Form<'_> {
             let field = egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY);
             ui.add(field).labelled_by(label.id);
         }
-        let send = ui.add_enabled(!self.busy, egui::Button::new(SEND)).clicked();
-        announce(ui, self.sent);
+        let send = ui.add_enabled(!self.busy, egui::Button::new(SEND));
+        if focus {
+            send.request_focus();
+        }
+        let mut shown = announce(ui, self.sent);
         if let Some((line, full)) = self.cron {
             ui.add_space(8.0);
-            ui.label("The cron command that sends this message again. Put a schedule such as 0 8 * * * before it in crontab -e:");
-            ui.label(egui::RichText::new(line).monospace());
+            let about = ui.label(
+                "The cron command that sends this message again. Put a schedule such as 0 8 * * * before it in crontab -e:",
+            );
+            shown = shown.union(about.rect).union(ui.label(egui::RichText::new(line).monospace()).rect);
             if !*full {
-                ui.label(
-                    "cmail is not on this app's PATH, and cron runs with a short one: write cmail's full path instead.",
-                );
+                let hint =
+                    "cmail is not on this app's PATH, and cron runs with a short one: write cmail's full path instead.";
+                shown = shown.union(live(ui, hint).rect);
             }
-            if ui.button(COPY).clicked() {
+            let copy = ui.button(COPY);
+            shown = shown.union(copy.rect);
+            if copy.clicked() {
                 ui.ctx().copy_text(line.clone());
                 *self.copied = true;
             }
             if *self.copied {
-                ui.label("Copied.");
+                live(ui, "Copied.");
             }
         }
-        send.then_some(Asked::Send)
+        if self.ended == Some(SEND) {
+            reveal(ui, shown);
+        }
+        send.clicked().then_some(Asked::Send)
     }
 }
 
-/// An outcome's lines, read out when they appear.
-fn announce(ui: &mut egui::Ui, lines: &Option<Vec<String>>) {
-    for line in lines.iter().flatten() {
-        let label = ui.label(line);
-        ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
+/// An outcome's lines, read out when they appear; where they are.
+fn announce(ui: &mut egui::Ui, lines: &Option<Vec<String>>) -> egui::Rect {
+    lines.iter().flatten().map(|line| live(ui, line).rect).fold(egui::Rect::NOTHING, egui::Rect::union)
+}
+
+/// A line a screen reader reads out when it appears or changes.
+fn live(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let label = ui.label(text);
+    ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
+    label
+}
+
+/// Scroll what an operation that has just ended reported into view, if it reported anything.
+fn reveal(ui: &egui::Ui, shown: egui::Rect) {
+    if shown.is_positive() {
+        ui.scroll_to_rect(shown, None);
     }
 }
 
@@ -677,7 +736,11 @@ pub mod tests {
 
     /// The screen with `plan› read, drawn as the app draws it but starting nothing.
     fn drawn(plan: Plan) -> Harness<'static, Page> {
-        let page = Page { plan: Some(State::Loaded(plan)), ..Page::default() };
+        shown(Page { plan: Some(State::Loaded(plan)), ..Page::default() })
+    }
+
+    /// `page›, drawn as the app draws it but starting nothing.
+    fn shown(page: Page) -> Harness<'static, Page> {
         let mut harness = Harness::new_ui_state(
             |ui, page: &mut Page| {
                 let (workers, path) = (Workers::default(), PathBuf::from("/does/not/exist/cmail.env"));
@@ -758,6 +821,42 @@ pub mod tests {
         assert!(absolute.is_absolute());
         assert!(line.contains(&absolute.display().to_string()), "{line}");
         assert!(!line.contains(" relative.env "), "{line}");
+    }
+
+    #[test]
+    fn the_cron_commands_path_hint_and_copied_are_read_out() {
+        let plan = read_plan(true, Dmarc::Auto);
+        let line = "cmail --config /c.env notify 'it works'".to_string();
+        let window =
+            shown(Page { plan: Some(State::Loaded(plan)), cron: Some((line, false)), copied: true, ..Page::default() });
+        for text in [
+            "cmail is not on this app's PATH, and cron runs with a short one: write cmail's full path instead.",
+            "Copied.",
+        ] {
+            assert_eq!(window.get_by_label(text).accesskit_node().live(), Live::Polite, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_plan_scrolls_from_the_keyboard_down_and_sideways() {
+        let mut window = drawn(read_plan(true, Dmarc::Auto));
+        window.set_size(egui::vec2(360.0, 300.0));
+        window.run();
+        let top = |window: &Harness<'_, Page>| window.get_by_label(SEND).rect().top();
+        let right = |window: &Harness<'_, Page>| {
+            window.get_by_label("Pass --dmarc none or --dmarc reject to decide now.").rect().right()
+        };
+        let (start, wide) = (top(&window), right(&window));
+        assert!(wide > 352.0, "the window must be too narrow for every column: {wide}");
+        window.key_press(egui::Key::End);
+        window.run();
+        assert!(top(&window) < start, "End must scroll down from {start}");
+        window.key_press(egui::Key::Home);
+        window.run();
+        assert_eq!(top(&window), start, "Home must scroll back up");
+        window.key_press(egui::Key::ArrowRight);
+        window.run();
+        assert!(right(&window) < wide, "Right must scroll sideways");
     }
 
     /// The Sending screen as the app drives it, with its dialog, over a loopback Cloudflare.
@@ -892,7 +991,7 @@ pub mod tests {
             .iter()
             .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if *text == line));
         assert!(copied, "{:?}", window.output().platform_output.commands);
-        window.get_by_label("Copied.");
+        announced(&window, "Copied.");
     }
 
     #[test]
@@ -904,5 +1003,72 @@ pub mod tests {
         announced(&window, "Not sent: the recipient must be an email address such as you@example.net");
         assert!(window.state().page.cron.is_none());
         assert_eq!(writes(&window.state().requests), Vec::<String>::new());
+    }
+
+    #[test]
+    fn send_gets_the_keyboard_back_and_its_outcome_is_scrolled_into_view() {
+        let mut window = open(vec![missing()]);
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        window.get_by_label(SEND).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle(&mut window);
+        announced(&window, "Sent (message_id m1) to owner@example.net");
+        assert!(window.get_by_label(SEND).is_focused(), "Send test message must get the focus back");
+        let outcome = window.get_by_label("Sent (message_id m1) to owner@example.net").rect();
+        assert!(outcome.bottom() <= 420.0 && outcome.top() >= 0.0, "the outcome must be in view: {outcome:?}");
+    }
+
+    #[test]
+    fn enable_gets_the_keyboard_back_or_gives_it_to_the_next_step_once_sending_is_on() {
+        for (answer, focused) in [("No", ENABLE), ("Yes", SEND)] {
+            let mut window = open(vec![missing()]);
+            press(&mut window, &format!("reject: {}", CHOICES[2].does));
+            window.get_by_label(ENABLE).focus();
+            window.run();
+            window.key_press(egui::Key::Enter);
+            settle(&mut window);
+            press(&mut window, answer);
+            assert!(window.get_by_label(focused).is_focused(), "after {answer}, {focused} must have the focus");
+            drop(window); // it holds the environment
+        }
+    }
+
+    #[test]
+    fn a_dmarc_choice_keeps_the_focus_and_one_made_while_the_plan_is_read_is_planned() {
+        let mut window = open(vec![missing()]);
+        let reject = format!("reject: {}", CHOICES[2].does);
+        window.get_by_label(&reject).focus();
+        window.run();
+        window.key_press(egui::Key::Space);
+        settle(&mut window);
+        assert_eq!(window.state().page.planned, 2);
+        assert!(window.get_by_label(&reject).is_focused(), "the choice must keep the focus");
+
+        // A read of the auto plan that ends only when told to.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let context = window.ctx.clone();
+        let state = window.state_mut();
+        let path = state.path.clone();
+        (state.page.choice, state.page.planned) = (0, 0);
+        state.page.loading = Some(Operation::start(&state.workers, &context, move |ctx| {
+            released.recv().ok();
+            plan(ctx, path, Dmarc::Auto)
+        }));
+        window.run();
+        let none = format!("none: {}", CHOICES[1].does);
+        assert!(!window.get_by_label(&none).accesskit_node().is_disabled(), "choices stay on while the plan is read");
+        window.get_by_label(&none).click();
+        window.run();
+        assert_eq!((window.state().page.choice, window.state().page.planned), (1, 0));
+        assert!(window.get_by_label(ENABLE).accesskit_node().is_disabled(), "no Enable while the plan is read");
+        release.send(()).unwrap();
+        settle(&mut window);
+        assert_eq!(window.state().page.planned, 1, "the choice made while the plan was read is planned");
+        let planned = &window.state().page.plan;
+        let Some(State::Loaded(plan)) = planned else { panic!("no plan") };
+        assert!(matches!(plan.dmarc, Some(DmarcState::Missing)));
+        assert!(!window.get_by_label(ENABLE).accesskit_node().is_disabled());
     }
 }
