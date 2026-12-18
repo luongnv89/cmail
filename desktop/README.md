@@ -82,6 +82,15 @@ as `cmail --version` and opens no window. With `cmail-app` installed next to
 Enter the domain, the inbox that receives the mail, the addresses to create
 (`hello` unless you change it) and a Cloudflare API token, typed into a masked field.
 The token stays in memory until setup has checked it with Cloudflare and saved it.
+When the domain's file holds no token and other domains' files do, the form also
+offers **Use the token saved for** those domains (#92): one choice for each
+different token, named by the domains that share it. **Enter a new token** stays
+the default, as a token for each domain is safer. The other files are read to list
+the choices; the chosen token is read again when you press Preview or Start, is
+never shown, and is saved for the new domain once Cloudflare has checked it. It
+must also reach the new domain: a token made for specific zones passes that check,
+then may fail at the zone step, where setup finds or adds the zone. Type a new
+token then and continue.
 The screen uses the file `cmail setup --domain` would use, relative to the app's
 file (that file itself, or `domains/<domain>.env` beside it), and names it above the
 form.
@@ -118,6 +127,20 @@ A domain whose file exists keeps the registrar saved there. The app looks for
 `gddy` on its `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and
 `/usr/local/bin`, so it is found when the app is opened from Finder, whose
 `PATH` has none of them. Error messages that point to setup point to this screen.
+
+## When a pending domain becomes active
+
+Nameserver changes can take 24–48 hours, longer than setup waits. While the app is
+open, whichever screen is shown, it lists the configured domains every minute and
+reads Cloudflare again for each zone that is pending, initializing or not read yet;
+a zone that is active, or that needs attention, is not read again until setup runs
+in the app. Each read is a GET. When a zone seen pending becomes active, a banner
+above every screen says so, and a screen reader reads it out. **Continue setup
+for** the domain puts it in the Setup screen's form and shows that screen, without
+starting anything; **Open Domains** shows the Domains screen, whose row already
+has the new status, and **Dismiss** clears the banner. What the app has seen is
+kept in memory only, so a domain that became active while the app was closed
+shows as active, without a banner.
 
 ## Check it offline
 

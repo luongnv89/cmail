@@ -17,6 +17,7 @@ mod inboxes;
 mod list;
 #[cfg(test)]
 mod parity;
+mod recheck;
 mod runner;
 mod send_as;
 mod sending;
@@ -169,6 +170,8 @@ struct App {
     loading_send_as: Option<Operation<cmail::send_as::Guide>>,
     /// The steps ticked on the Send as screen.
     ticks: send_as::Ticks,
+    /// Pending domains read again in the background, and the banner of those that became active.
+    recheck: recheck::Recheck,
     /// The question on screen and what has been typed into it.
     dialog: Option<(Question, String)>,
     workers: Workers,
@@ -209,6 +212,7 @@ impl App {
             send_as: None,
             loading_send_as: None,
             ticks: send_as::Ticks::default(),
+            recheck: recheck::Recheck::new(),
             dialog: None,
             workers,
             screenshot,
@@ -299,6 +303,17 @@ impl App {
             self.send_as = None; // its steps name the settings
         }
         self.sending.forget_plan();
+        self.recheck.due();
+    }
+
+    /// Read pending domains again when due, whichever screen is shown; a Domains screen that has loaded
+    /// shows what was read.
+    fn recheck_domains(&mut self, ctx: &egui::Context) {
+        let overview = match &mut self.domains {
+            Some(State::Loaded(overview)) => Some(overview),
+            _ => None,
+        };
+        self.recheck.update(&self.workers, ctx, &self.config, overview);
     }
 
     /// Whether the screen on show is loading.
@@ -361,6 +376,7 @@ impl eframe::App for App {
             self.after_setup(ctx);
         }
         self.sending.finished(&mut self.dialog);
+        self.recheck_domains(ctx);
         if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
             self.header = Header::read(&self.config);
             if let Ok(settings) = &answer {
@@ -409,6 +425,7 @@ impl eframe::App for App {
         let (reload, stop) = egui::CentralPanel::default()
             .show(ui, |ui| {
                 switcher(ui, &mut screen);
+                recheck::banner(ui, &mut self.recheck, &mut screen, &mut self.setup);
                 let (header, refocus) = (&self.header, &mut self.refocus);
                 let reload = match screen {
                     Screen::Addresses => {
@@ -520,6 +537,7 @@ impl eframe::App for App {
         self.setup = setup::Wizard::default();
         self.sending = sending::Page::default();
         self.loading_send_as = None;
+        self.recheck.stop();
     }
 }
 

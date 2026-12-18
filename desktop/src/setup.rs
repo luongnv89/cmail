@@ -17,6 +17,7 @@ use crate::godaddy::{self, CHOOSE};
 use crate::runner::{describe, Message, Operation, Question, Workers};
 use cmail::config::{self, Config, Overrides};
 use cmail::context::Context;
+use cmail::domains::{self, State};
 use cmail::error::{die, Error, Result};
 use cmail::setup::{self, Plan, Recovery, Setup, Stopped};
 use eframe::egui;
@@ -34,6 +35,12 @@ pub const GODADDY: &str = "GoDaddy: the app changes the nameservers with gddy";
 
 /// Why the form cannot be used without a token.
 const TOKEN_NEEDED: &str = "Enter a Cloudflare API token; Preview and setup use it to reach your Cloudflare account.";
+
+/// The choice of typing a token, beside the tokens saved for other domains.
+pub const NEW_TOKEN: &str = "Enter a new token";
+
+/// Why a token saved for another domain was not used.
+const TOKEN_GONE: &str = "The token saved for that domain is no longer there; choose another one or enter a new token.";
 
 /// The file setup uses, and what replaces what it holds.
 #[derive(Clone, Debug)]
@@ -90,6 +97,10 @@ pub struct Wizard {
     token: String,
     /// A new domain is at GoDaddy, not at any registrar.
     godaddy: bool,
+    /// The file of another domain whose saved token this domain uses instead of a typed one, while the
+    /// domain's own file holds none. The token is read again from it when Preview or Start is pressed,
+    /// and never shown or kept in the form.
+    reuse: Option<PathBuf>,
     /// The domain of the app's file was put in the form when the screen was first shown.
     filled: bool,
     running: Option<Operation<Outcome>>,
@@ -121,6 +132,7 @@ impl Default for Wizard {
             addresses: "hello".into(),
             token: String::new(),
             godaddy: false,
+            reuse: None,
             filled: false,
             running: None,
             log: Vec::new(),
@@ -181,6 +193,7 @@ impl Wizard {
         let ran = matches!(outcome, Outcome::Finished(_) | Outcome::Stopped { .. });
         if ran {
             self.token.clear(); // saved, or to be typed again
+            self.reuse = None; // saved too once Cloudflare accepted it, so it is not chosen again by itself
         }
         self.outcome = Some(outcome);
         ran
@@ -199,13 +212,34 @@ impl Wizard {
         self.running.iter().for_each(Operation::stop_waiting);
     }
 
+    /// Put `domain` in the form, so setup goes on with its file; with `focus`, the button that runs
+    /// setup takes the keyboard focus. Nothing changes while setup runs.
+    pub fn prefill(&mut self, domain: &str, focus: bool) {
+        if !self.busy() {
+            (self.domain, self.filled, self.problem) = (domain.to_string(), true, None);
+            if focus {
+                self.refocus = Some(false);
+            }
+        }
+    }
+
     /// What the form asks for, with the app's file at `config`; why not, when it cannot be used.
     fn request(&self, config: &Path, preview: bool) -> std::result::Result<Action, String> {
         let Some(Target { path, continuing, token_saved }) = target(config, &self.domain) else {
             return Err("Enter the domain as a name such as example.com, without https:// or a path.".into());
         };
         let typed = |value: &str| Some(value.trim().to_string()).filter(|value| !value.is_empty());
-        let token = typed(&self.token);
+        let token = match &self.reuse {
+            // Only while this domain's file holds no token, and only a file still offered for it: never
+            // the domain's own, never one that lost its token.
+            Some(source) if !token_saved => {
+                match saved_tokens(config, &path).into_iter().find(|shared| shared.path == *source) {
+                    Some(shared) => Some(shared.token()?),
+                    None => return Err(TOKEN_GONE.into()),
+                }
+            }
+            _ => typed(&self.token),
+        };
         let overrides = if continuing {
             if token.is_none() && !token_saved {
                 return Err(TOKEN_NEEDED.into());
@@ -234,6 +268,54 @@ impl Wizard {
         let request = Request { path, overrides };
         Ok(if preview { Action::Preview(request) } else { Action::Run(request) })
     }
+}
+
+/// A Cloudflare API token saved for other domains, which a new domain may use too.
+#[derive(Debug)]
+struct Shared {
+    /// Every domain whose file holds that same token, by name.
+    domains: Vec<String>,
+    /// The first of their files; the token is read again from it when it is used.
+    path: PathBuf,
+}
+
+impl Shared {
+    /// The choice that uses it.
+    fn label(&self) -> String {
+        format!("Use the token saved for {}", self.domains.join(", "))
+    }
+
+    /// The token, read from its file again: it may have changed since the form was drawn.
+    fn token(&self) -> std::result::Result<String, String> {
+        Config::saved(self.path.clone())
+            .ok()
+            .map(|saved| saved.get("CLOUDFLARE_API_TOKEN").trim().to_string())
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| TOKEN_GONE.to_string())
+    }
+}
+
+/// The Cloudflare API tokens saved in the files of other domains than the one at `target`, beside the
+/// app's file at `config`: one for each different token, with the domains that share it. Only
+/// CLOUDFLARE_API_TOKEN is offered. A file that commands would not use is left out, and so is one
+/// without a domain or a token. The tokens are compared here and kept nowhere.
+fn saved_tokens(config: &Path, target: &Path) -> Vec<Shared> {
+    let mut found: Vec<(String, Shared)> = Vec::new();
+    for entry in domains::list(config).unwrap_or_default() {
+        if entry.path == target || entry.domain.is_empty() || matches!(entry.state, State::Invalid | State::Unused) {
+            continue;
+        }
+        let Ok(saved) = Config::saved(entry.path.clone()) else { continue };
+        let token = saved.get("CLOUDFLARE_API_TOKEN").trim();
+        if token.is_empty() {
+            continue;
+        }
+        match found.iter_mut().find(|(seen, _)| seen == token) {
+            Some((_, shared)) => shared.domains.push(entry.domain),
+            None => found.push((token.to_string(), Shared { domains: vec![entry.domain], path: entry.path })),
+        }
+    }
+    found.into_iter().map(|(_, shared)| shared).collect()
 }
 
 /// The file setup uses for a domain.
@@ -347,10 +429,10 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
             field(ui, "Addresses to create, separated by commas", &mut wizard.addresses, "hello,contact", false);
         }
         if token_saved {
+            wizard.reuse = None; // the domain has its own token now
             field(ui, "Cloudflare API token (leave empty to use the saved one)", &mut wizard.token, "", true);
         } else {
-            field(ui, "Cloudflare API token", &mut wizard.token, "", true);
-            ui.label("The token is kept in memory until setup has checked it with Cloudflare and saved it.");
+            token_choice(ui, wizard, config, target);
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -403,6 +485,30 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
             wizard.problem = Some(problem);
             None
         }
+    }
+}
+
+/// The token of a domain whose file holds none: a typed one, or one saved for other domains, named by
+/// those domains only. Typing a new one is the default, as a token for each domain is safer.
+fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&Target>) {
+    let offered = target.map_or_else(Vec::new, |target| saved_tokens(config, &target.path));
+    if wizard.reuse.as_ref().is_some_and(|source| !offered.iter().any(|shared| shared.path == *source)) {
+        wizard.reuse = None; // that file is no longer offered for this domain
+    }
+    if !offered.is_empty() {
+        ui.radio_value(&mut wizard.reuse, None, NEW_TOKEN);
+        for shared in &offered {
+            ui.radio_value(&mut wizard.reuse, Some(shared.path.clone()), shared.label());
+        }
+    }
+    if wizard.reuse.is_none() {
+        field(ui, "Cloudflare API token", &mut wizard.token, "", true);
+        ui.label("The token is kept in memory until setup has checked it with Cloudflare and saved it.");
+    } else {
+        let domain = wizard.domain.trim();
+        ui.label(format!(
+            "The token is read from that domain's file, never shown, and saved for {domain} once Cloudflare has checked it. It must also reach {domain}: a token made for specific zones passes that check, then may fail at the zone step, where setup finds or adds the zone. Then type a new token here and continue."
+        ));
     }
 }
 
@@ -762,6 +868,161 @@ pub mod tests {
         let saved = Config::saved(own).unwrap();
         assert_eq!((saved.get("DOMAIN"), saved.get("CLOUDFLARE_API_TOKEN")), ("example.com", "synthetic-token"));
         assert_eq!(std::fs::read_to_string(&config).unwrap(), other, "the other domain's file is not changed");
+    }
+
+    /// A token saved for other domains, never shown.
+    const REUSED: &str = "reused-token";
+
+    /// A domain's own file beside the app's file at `config`, with `text` in it.
+    fn domain_file(config: &Path, domain: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = config.with_file_name("domains").join(format!("{domain}.env"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    /// The settings of a domain set up with `token`, or without one.
+    fn settings(domain: &str, token: &str) -> String {
+        let token = if token.is_empty() { String::new() } else { format!("CLOUDFLARE_API_TOKEN={token}\n") };
+        format!("DOMAIN={domain}\nDEST_EMAIL=owner@example.net\n{token}")
+    }
+
+    #[test]
+    fn a_new_domain_can_use_the_token_saved_for_other_domains_without_showing_it() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let third = domain_file(&config, "third.example", &settings("third.example", REUSED));
+        domain_file(&config, "fourth.example", &settings("fourth.example", "fourth-token"));
+        domain_file(&config, "fifth.example", &settings("fifth.example", ""));
+        // Only CLOUDFLARE_API_TOKEN is offered, and only from a file that commands would use.
+        domain_file(
+            &config,
+            "sixth.example",
+            &format!("{}CF_SENDING_TOKEN=sending-token\n", settings("sixth.example", "")),
+        );
+        domain_file(&config, "seventh.example", &settings("other.example", "invalid-token"));
+        let own = config.with_file_name("domains").join("example.com.env");
+        let mut window = open(&config, "active");
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+
+        // One choice for each token, named by the domains that share it. A new token is the default.
+        let shared = "Use the token saved for other.example, third.example";
+        window.get_by_label(NEW_TOKEN);
+        window.get_by_label(shared);
+        window.get_by_label("Use the token saved for fourth.example");
+        for (domain, why) in [
+            ("fifth.example", "it has no token"),
+            ("sixth.example", "a sending token is not offered"),
+            ("seventh.example", "a file for another domain than its name is not used"),
+        ] {
+            assert_eq!(window.query_all_by_label(&format!("Use the token saved for {domain}")).count(), 0, "{why}");
+        }
+        assert!(!shown(&window, "sending-token") && !shown(&window, "invalid-token"));
+        window.get_by_role_and_label(Role::PasswordInput, "Cloudflare API token");
+        press(&mut window, START);
+        window.get_by_label(TOKEN_NEEDED);
+        assert_eq!(requests(&window), Vec::new());
+
+        window.get_by_label(shared).click();
+        window.run();
+        assert!(window.query_by_role_and_label(Role::PasswordInput, "Cloudflare API token").is_none());
+        assert!(shown(&window, "a token made for specific zones passes that check, then may fail at the zone step"));
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert!(!own.exists(), "Preview saves nothing");
+        assert!(!shown(&window, REUSED), "the token is not shown in the preview");
+
+        press(&mut window, START);
+        window.get_by_label(&format!("Set up example.com with {}?", own.display()));
+        assert!(!shown(&window, REUSED), "the token is not in the question");
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        assert!(requests(&window).iter().any(|(request, _)| request == "GET /user/tokens/verify"));
+        let saved = Config::saved(own).unwrap();
+        assert_eq!((saved.get("DOMAIN"), saved.get("CLOUDFLARE_API_TOKEN")), ("example.com", REUSED));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), settings("other.example", REUSED));
+        assert_eq!(std::fs::read_to_string(&third).unwrap(), settings("third.example", REUSED));
+        assert_eq!(window.state().wizard.token, "", "the token never went into the field");
+        assert!(!shown(&window, REUSED), "the token is never shown");
+    }
+
+    #[test]
+    fn a_saved_token_that_is_gone_is_not_used() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let mut window = open(&config, "active");
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        window.get_by_label("Use the token saved for other.example").click();
+        window.run();
+        assert_eq!(window.state().wizard.reuse.as_deref(), Some(config.as_path()));
+
+        // Removed before Start is pressed: the request refuses it instead of sending an empty token.
+        std::fs::write(&config, settings("other.example", "")).unwrap();
+        let problem = window.state().wizard.request(&config, false).err();
+        assert_eq!(problem.as_deref(), Some(TOKEN_GONE));
+
+        // The next frame no longer offers it, and a token must be typed.
+        window.run();
+        assert_eq!(window.state().wizard.reuse, None);
+        assert_eq!(window.query_all_by_label(NEW_TOKEN).count(), 0, "nothing else is offered");
+        window.get_by_role_and_label(Role::PasswordInput, "Cloudflare API token");
+        press(&mut window, START);
+        window.get_by_label(TOKEN_NEEDED);
+        assert_eq!(requests(&window), Vec::new());
+    }
+
+    #[test]
+    fn a_token_typed_after_a_stop_replaces_the_one_reused() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let own = config.with_file_name("domains").join("example.com.env");
+        let mut window = open(&config, "active");
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        window.get_by_label("Use the token saved for other.example").click();
+        window.run();
+        // Setup saved the reused token, then stopped, as at a zone the token cannot reach.
+        domain_file(&config, "example.com", &format!("{}ADDRESSES=hello\n", settings("example.com", REUSED)));
+        window.run();
+        assert_eq!(window.state().wizard.reuse, None, "the domain has its own token now");
+        // Chosen before the file changed, it is ignored when the form is used, without waiting for a frame.
+        window.state_mut().wizard.reuse = Some(config.clone());
+        let Ok(Action::Run(request)) = window.state().wizard.request(&config, false) else { panic!("not a run") };
+        assert_eq!(request.overrides.token, None, "the saved one is used, not the other domain's");
+        let typed = "typed-token";
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token (leave empty to use the saved one)", typed);
+        press(&mut window, CONTINUE);
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        assert_eq!(Config::saved(own).unwrap().get("CLOUDFLARE_API_TOKEN"), typed, "the typed token is used");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), settings("other.example", REUSED));
+    }
+
+    #[test]
+    fn a_saved_domain_without_a_token_may_use_another_domains() {
+        let directory = TempDir::new();
+        let text = settings("example.com", "");
+        let config = directory.config(&text);
+        let other = domain_file(&config, "other.example", &settings("other.example", REUSED));
+        // Its own file in domains/ is unused, as the app's file is for the same domain: never offered.
+        domain_file(&config, "example.com", &settings("example.com", "unused-token"));
+        let mut window = open(&config, "active");
+        window.get_by_label(CONTINUE);
+        assert_eq!(window.query_all_by_label("Use the token saved for example.com").count(), 0);
+        window.get_by_label("Use the token saved for other.example").click();
+        window.run();
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text, "Preview saves nothing");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), settings("other.example", REUSED));
+        assert!(!shown(&window, REUSED), "the token is never shown");
     }
 
     #[test]

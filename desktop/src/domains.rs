@@ -14,7 +14,7 @@ use cmail::domains::{self, Entry, State as Setup};
 use cmail::error::{die, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What one Cloudflare read gave.
 #[derive(Clone, Debug, PartialEq)]
@@ -120,6 +120,15 @@ pub struct Overview {
 }
 
 impl Overview {
+    /// Show `fresh` rows in place of the rows of the same files, without loading the others again.
+    pub fn merge(&mut self, fresh: &[Row]) {
+        for row in &mut self.rows {
+            if let Some(new) = fresh.iter().find(|new| new.name() == row.name()) {
+                row.clone_from(new);
+            }
+        }
+    }
+
     pub fn summary(&self) -> String {
         let needing = self.rows.iter().filter(|row| !row.attention().is_empty()).count();
         let domains = if self.rows.len() == 1 { "domain" } else { "domains" };
@@ -137,6 +146,19 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Overview> {
         crate::list::required(&Config::saved(path)?)?;
     }
     Ok(Overview { rows: entries.iter().map(|entry| row(ctx, entry)).collect() })
+}
+
+/// Each file `wanted` picks among those that [`load`] would read Cloudflare for, read as it reads
+/// them, with its path. The other files are not read.
+pub fn reread(ctx: &Context<'_>, path: PathBuf, wanted: impl Fn(&Path) -> bool) -> Result<Vec<(PathBuf, Row)>> {
+    let entries = domains::list(&path)?;
+    let readable = |entry: &&Entry| matches!(entry.state, Setup::Ready | Setup::Incomplete) && !entry.domain.is_empty();
+    Ok(entries
+        .iter()
+        .filter(readable)
+        .filter(|entry| wanted(&entry.path))
+        .map(|entry| (entry.path.clone(), row(ctx, entry)))
+        .collect())
 }
 
 fn row(ctx: &Context<'_>, entry: &Entry) -> Row {

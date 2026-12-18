@@ -14,6 +14,14 @@
   when the app is opened from Finder. `cmail setup` and `cmail doctor` still
   look on `PATH` only, and print what they printed before.
 
+- The Setup screen can use a Cloudflare API token already saved for another
+  domain (#92). When the domain has no token of its own, it offers one choice for
+  each different token in the other domains' files, named by those domains, beside
+  entering a new token, which stays the default. The token is never shown; setup
+  checks it with Cloudflare before saving it for the new domain. A token made for
+  specific zones may still fail at the zone step, where setup finds or adds the
+  new zone; a token typed then replaces it.
+
 - The desktop app has a Send as screen (#95). It shows the steps of
   `cmail send-as` as a checklist to tick, for sending from your custom address
   in Gmail, with the pages to open, what to do when a step is blocked and how
@@ -35,6 +43,14 @@
   cron. A next step to enable sending
   again now names the Sending screen. Parity tests check that the app and
   `cmail` send the same requests for each DMARC choice and for the test message.
+
+- The desktop app rechecks pending domains while it is open (#93). Every minute,
+  whichever screen is shown, it reads Cloudflare again for each zone that is
+  pending, initializing or not read yet, with reads only. When a pending zone
+  becomes active, a banner says so, read out by screen readers, with Continue
+  setup for that domain, which opens the Setup screen with it filled in. The
+  Domains screen shows the new status without loading again. `cmail setup` and
+  the app now share one rule for what a zone status means.
 
 - The desktop app has a Setup screen (#91). It sets up receiving for a domain at
   any registrar in the nine steps of `cmail setup`, without a terminal. Preview
