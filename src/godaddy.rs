@@ -8,7 +8,8 @@ use crate::prompt::confirm_typed;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 /// How a gddy call's output is wired.
 #[derive(Clone, Copy)]
@@ -59,6 +60,10 @@ pub fn gddy(ctx: &Context<'_>, config: &Config, args: &[&str], io: Io) -> (bool,
 
 /// [`gddy`] for a program without a terminal: what it would show on stderr goes to `ctx.note`
 /// line by line as it comes, so a sign-in link shows while login still waits for it.
+///
+/// It ends once gddy has exited, not when its output ends: a program gddy leaves running, such as
+/// a browser it opened, can hold the output open long after. What comes within [`AFTER_EXIT`] of
+/// the exit is still taken; the readers are left to finish on their own.
 fn run_captured(ctx: &Context<'_>, command: &mut Command, io: Io) -> (bool, String) {
     let (stdout, stderr) = match io {
         Io::Capture => (Stdio::piped(), Stdio::null()),
@@ -68,43 +73,75 @@ fn run_captured(ctx: &Context<'_>, command: &mut Command, io: Io) -> (bool, Stri
     let Ok(mut child) = command.stdin(Stdio::null()).stdout(stdout).stderr(stderr).spawn() else {
         return (false, String::new());
     };
-    let (out, err) = (child.stdout.take(), child.stderr.take());
-    let captured = std::thread::scope(|scope| {
-        let (send, lines) = channel();
-        let captured = match (io, out) {
-            (Io::ToStderr, Some(out)) => {
-                let send = send.clone();
-                scope.spawn(move || send_lines(out, &send));
-                None
-            }
-            (_, Some(mut out)) => Some(scope.spawn(move || {
-                let mut bytes = Vec::new();
-                let _ = out.read_to_end(&mut bytes);
-                String::from_utf8_lossy(&bytes).into_owned()
-            })),
-            (_, None) => None,
+    let (send, received) = channel();
+    if let Some(out) = child.stdout.take() {
+        let send = send.clone();
+        match io {
+            Io::ToStderr => std::thread::spawn(move || send_lines(out, &send)),
+            _ => std::thread::spawn(move || send_bytes(out, &send)),
         };
-        if let Some(err) = err {
-            scope.spawn(move || send_lines(err, &send));
-        } else {
-            drop(send);
+    }
+    if let Some(err) = child.stderr.take() {
+        let send = send.clone();
+        std::thread::spawn(move || send_lines(err, &send));
+    }
+    drop(send);
+    let (mut captured, mut exited, mut until) = (Vec::new(), None, None);
+    loop {
+        let wait = until.map_or(POLL, |until: Instant| until.saturating_duration_since(Instant::now()).min(POLL));
+        match received.recv_timeout(wait) {
+            Ok(Output::Line(line)) => ctx.note(&line),
+            Ok(Output::Bytes(bytes)) => captured.extend(bytes),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
         }
-        for line in lines {
-            ctx.note(&line);
+        if exited.is_none() {
+            exited = match child.try_wait() {
+                Ok(Some(status)) => Some(status.success()),
+                Ok(None) => None,
+                Err(_) => Some(false),
+            };
+            if exited.is_some() {
+                until = Some(Instant::now() + AFTER_EXIT);
+            }
         }
-        captured.and_then(|reader| reader.join().ok()).unwrap_or_default()
-    });
-    (child.wait().is_ok_and(|status| status.success()), captured)
+        if until.is_some_and(|until| Instant::now() >= until) {
+            break;
+        }
+    }
+    let ok = exited.unwrap_or_else(|| child.wait().is_ok_and(|status| status.success()));
+    (ok, String::from_utf8_lossy(&captured).into_owned())
+}
+
+/// How often [`run_captured`] looks whether gddy has exited.
+const POLL: Duration = Duration::from_millis(50);
+/// How long [`run_captured`] still takes output once gddy has exited.
+const AFTER_EXIT: Duration = Duration::from_millis(500);
+
+/// What a reader of gddy's output sends.
+enum Output {
+    /// A line to show.
+    Line(String),
+    /// Part of the output to return.
+    Bytes(Vec<u8>),
+}
+
+/// Send what `stream` has, as it comes, until it ends.
+fn send_bytes(mut stream: impl Read, send: &Sender<Output>) {
+    let mut buffer = [0; 8192];
+    while let Ok(read @ 1..) = stream.read(&mut buffer) {
+        let _ = send.send(Output::Bytes(buffer[..read].to_vec()));
+    }
 }
 
 /// Send each line of `stream` that is not blank, until it ends.
-fn send_lines(stream: impl Read, send: &Sender<String>) {
+fn send_lines(stream: impl Read, send: &Sender<Output>) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
         let text = String::from_utf8_lossy(&line);
         if !text.trim().is_empty() {
-            let _ = send.send(text.trim_end().to_string());
+            let _ = send.send(Output::Line(text.trim_end().to_string()));
         }
         line.clear();
     }

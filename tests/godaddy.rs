@@ -301,6 +301,48 @@ fn a_program_without_a_terminal_gets_what_gddy_shows_as_lines_of_the_run() {
     }
 }
 
+/// Exits at once, with its output still open in a program it leaves running, as a browser gddy
+/// opens may be. Writes that program's id next to it, to be stopped once seen.
+const LEAVES_RUNNING: &str = r#"#!/bin/sh
+echo '{"data":[]}'
+echo 'Opening the browser' >&2
+/bin/sleep 30 &
+echo $! > "$0.pid"
+exit "$1"
+"#;
+
+#[test]
+fn gddy_ends_once_it_exits_even_when_a_program_it_left_running_holds_its_output() {
+    let godaddy = GoDaddy::new(CONFIG, "new.example");
+    let (_, tools) = finder_path(&godaddy);
+    let gddy = tools.join("gddy");
+    std::fs::write(&gddy, LEAVES_RUNNING).unwrap();
+    for (io, code, expected, shown) in [
+        (Io::ToStderr, "0", (true, ""), vec!["Opening the browser", r#"{"data":[]}"#]),
+        (Io::Capture, "0", (true, "{\"data\":[]}\n"), vec![]),
+        (Io::CaptureShowErrors, "3", (false, "{\"data\":[]}\n"), vec!["Opening the browser"]),
+    ] {
+        let prompts = Scripted::new([]);
+        let mut ctx = Context::new(&prompts);
+        ctx.tool_dirs = vec![tools.clone()];
+        ctx.capture_tool_output = true;
+        let started = std::time::Instant::now();
+        let result = godaddy::gddy(&ctx, &config(&godaddy), &[code], io);
+        let took = started.elapsed();
+        if let Ok(pid) = std::fs::read_to_string(gddy.with_extension("pid")) {
+            let _ = std::process::Command::new("/bin/kill").arg(pid.trim()).status();
+        }
+        assert!(took < std::time::Duration::from_secs(5), "{code}: took {took:?}");
+        assert_eq!((result.0, result.1.as_str()), expected, "{code}");
+        let said = prompts.transcript();
+        let mut notes: Vec<&str> = said.iter().filter_map(|said| said.strip_prefix("note: ")).collect();
+        notes.sort();
+        let mut shown = shown;
+        shown.sort();
+        assert_eq!(notes, shown, "{code}");
+    }
+}
+
 #[test]
 fn the_app_buys_a_new_name_only_once_it_is_typed_and_lists_owned_domains() {
     let godaddy = GoDaddy::new(CONFIG, "new.example");
