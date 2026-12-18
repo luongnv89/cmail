@@ -537,7 +537,8 @@ class TerminalProgress(Flow):
     """stdin, stdout and stderr all on one pseudo-terminal, as a person sees setup."""
 
     def run_on_terminal(self, env=None):
-        settings = dict(self.env, COLUMNS='60', **(env or {}))
+        # A dumb TERM disables the progress line this class pins, so name the terminal.
+        settings = dict(self.env, COLUMNS='60', TERM='xterm-256color', **(env or {}))
         settings.pop('NO_COLOR', None)
         master, slave = pty.openpty()
         proc = subprocess.Popen([str(BIN), 'setup', '--no-browser', '--wait-timeout', '60'],
