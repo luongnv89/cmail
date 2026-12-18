@@ -1,7 +1,8 @@
 //! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them,
 //! the inboxes of every configured domain by Cloudflare account, an overview of every configured
-//! domain, the checks of `cmail doctor`, and the settings, which it changes as `cmail config set`
-//! does.
+//! domain, the checks of `cmail doctor`, the settings, which it changes as `cmail config set`
+//! does, and Cloudflare Email Sending, which it enables and tests as `cmail sending enable` and
+//! `cmail notify` do.
 //!
 //! It links the cmail core and uses only its configuration file and the domain files beside it.
 //! Every core operation runs
@@ -15,6 +16,7 @@ mod list;
 #[cfg(test)]
 mod parity;
 mod runner;
+mod sending;
 mod settings;
 mod startup;
 
@@ -35,8 +37,9 @@ const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
 Shows the addresses of the domain in your cmail configuration file, the inboxes
 of every configured domain by Cloudflare account, every configured domain with
 its setup, zone and Email Routing, the checks of cmail doctor, and the settings,
-which you can change there. Settings exported in the environment, such as
-DOMAIN, are ignored: only the files count.
+which you can change there. The Sending screen enables Cloudflare Email Sending
+and sends a test message, as cmail sending enable and cmail notify do. Settings
+exported in the environment, such as DOMAIN, are ignored: only the files count.
 
   --config FILE      configuration file (default: ~/.config/cmail/.env)
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
@@ -110,6 +113,7 @@ enum Screen {
     Domains,
     Health,
     Settings,
+    Sending,
 }
 
 /// How a --screenshot run ended; None until it has.
@@ -141,6 +145,8 @@ struct App {
     loading_settings: Option<Operation<Settings>>,
     /// What has been typed on the Settings screen.
     form: settings::Form,
+    /// The Sending screen: its plan, what has been typed into it, and what it is doing.
+    sending: sending::Page,
     /// The question on screen and what has been typed into it.
     dialog: Option<(Question, String)>,
     workers: Workers,
@@ -176,6 +182,7 @@ impl App {
             settings: None,
             loading_settings: None,
             form: settings::Form::default(),
+            sending: sending::Page::default(),
             dialog: None,
             workers,
             screenshot,
@@ -244,6 +251,7 @@ impl App {
             Screen::Domains => self.loading_domains.is_some(),
             Screen::Health => self.loading_health.is_some(),
             Screen::Settings => self.loading_settings.is_some(),
+            Screen::Sending => self.sending.busy(),
         }
     }
 }
@@ -289,6 +297,7 @@ impl eframe::App for App {
         if let Some(answer) = finished(&mut self.loading_health, &mut self.dialog) {
             self.health = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
+        self.sending.finished(&mut self.dialog);
         if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
             self.header = Header::read(&self.config);
             if let Ok(settings) = &answer {
@@ -319,6 +328,7 @@ impl eframe::App for App {
             Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
             Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
             Screen::Settings => self.loading_settings.as_ref().and_then(Operation::waiting),
+            Screen::Sending => self.sending.waiting(),
         };
         let mut screen = self.screen;
         let mut change = None;
@@ -350,6 +360,7 @@ impl eframe::App for App {
                         change = asked;
                         reload
                     }
+                    Screen::Sending => self.sending.view(ui, header, refocus, &self.workers, &self.config),
                 };
                 let stop = waiting.is_some_and(|text| {
                     ui.label(text);
@@ -368,6 +379,7 @@ impl eframe::App for App {
                 Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
                 Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
                 Screen::Settings => self.loading_settings.iter().for_each(Operation::stop_waiting),
+                Screen::Sending => self.sending.stop_waiting(),
             }
         }
         self.screen = screen;
@@ -379,6 +391,8 @@ impl eframe::App for App {
             self.load_health(ui.ctx());
         } else if screen == Screen::Settings && self.settings.is_none() {
             self.load_settings(ui.ctx());
+        } else if screen == Screen::Sending && self.sending.unread() {
+            self.sending.load(&self.workers, ui.ctx(), self.config.clone(), false);
         } else if reload && !self.busy() {
             match screen {
                 Screen::Addresses => self.load(ui.ctx()),
@@ -386,6 +400,7 @@ impl eframe::App for App {
                 Screen::Domains => self.load_domains(ui.ctx()),
                 Screen::Health => self.load_health(ui.ctx()),
                 Screen::Settings => self.load_settings(ui.ctx()),
+                Screen::Sending => self.sending.load(&self.workers, ui.ctx(), self.config.clone(), false),
             }
         }
         // One change at a time: there is one dialog for its question.
@@ -412,6 +427,7 @@ impl eframe::App for App {
         self.loading_domains = None;
         self.loading_health = None;
         self.loading_settings = None;
+        self.sending = sending::Page::default();
     }
 }
 
@@ -542,6 +558,7 @@ fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
             (Screen::Domains, "Domains"),
             (Screen::Health, "Health"),
             (Screen::Settings, "Settings"),
+            (Screen::Sending, "Sending"),
         ];
         for (value, name) in screens {
             ui.selectable_value(screen, value, name);
@@ -911,6 +928,7 @@ mod tests {
         fn drop(&mut self) {
             drop_exported_settings();
             std::env::remove_var("CMAIL_CF_API");
+            std::env::remove_var("CMAIL_DOH_URL");
         }
     }
 
@@ -1220,7 +1238,8 @@ mod tests {
     fn the_switcher_chooses_health_and_settings() {
         let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
         window.run();
-        for (name, screen) in [("Health", Screen::Health), ("Settings", Screen::Settings)] {
+        for (name, screen) in [("Health", Screen::Health), ("Settings", Screen::Settings), ("Sending", Screen::Sending)]
+        {
             window.get_by_label(name).click();
             window.run();
             assert_eq!(window.state(), &screen, "{name}");
