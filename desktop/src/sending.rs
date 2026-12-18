@@ -857,6 +857,17 @@ pub mod tests {
         window.key_press(egui::Key::ArrowRight);
         window.run();
         assert!(right(&window) < wide, "Right must scroll sideways");
+
+        // A text field keeps its keys: End moves its cursor, not the screen.
+        let mut window = drawn(read_plan(true, Dmarc::Auto));
+        window.set_size(egui::vec2(360.0, 300.0));
+        window.run();
+        window.query_all_by_role(Role::TextInput).next().expect("the subject field").focus();
+        window.run();
+        let start = top(&window);
+        window.key_press(egui::Key::End);
+        window.run();
+        assert_eq!(top(&window), start, "End in a text field must not scroll");
     }
 
     /// The Sending screen as the app drives it, with its dialog, over a loopback Cloudflare.
@@ -935,6 +946,15 @@ pub mod tests {
         assert_eq!(window.get_by_label(text).accesskit_node().live(), Live::Polite, "{text}");
     }
 
+    /// `text› is scrolled into view, above Reload.
+    fn in_view(window: &Harness<'_, Window>, text: &str) {
+        let (shown, reload) = (window.get_by_label(text).rect(), window.get_by_label("Reload").rect());
+        assert!(
+            shown.top() >= 0.0 && shown.bottom() <= reload.top(),
+            "{text} must be in view: {shown:?}, Reload {reload:?}"
+        );
+    }
+
     #[test]
     fn enable_asks_with_the_records_and_dmarc_outcome_then_onboards_and_reads_the_plan_again() {
         let mut window = open(vec![missing()]);
@@ -1008,7 +1028,7 @@ pub mod tests {
     #[test]
     fn send_gets_the_keyboard_back_and_its_outcome_is_scrolled_into_view() {
         let mut window = open(vec![missing()]);
-        window.set_size(egui::vec2(720.0, 420.0));
+        window.set_size(egui::vec2(720.0, 360.0));
         window.run();
         window.get_by_label(SEND).focus();
         window.run();
@@ -1016,8 +1036,8 @@ pub mod tests {
         settle(&mut window);
         announced(&window, "Sent (message_id m1) to owner@example.net");
         assert!(window.get_by_label(SEND).is_focused(), "Send test message must get the focus back");
-        let outcome = window.get_by_label("Sent (message_id m1) to owner@example.net").rect();
-        assert!(outcome.bottom() <= 420.0 && outcome.top() >= 0.0, "the outcome must be in view: {outcome:?}");
+        in_view(&window, "Sent (message_id m1) to owner@example.net");
+        in_view(&window, COPY);
     }
 
     #[test]
@@ -1025,12 +1045,27 @@ pub mod tests {
         for (answer, focused) in [("No", ENABLE), ("Yes", SEND)] {
             let mut window = open(vec![missing()]);
             press(&mut window, &format!("reject: {}", CHOICES[2].does));
+            window.set_size(egui::vec2(720.0, 360.0));
             window.get_by_label(ENABLE).focus();
             window.run();
             window.key_press(egui::Key::Enter);
             settle(&mut window);
             press(&mut window, answer);
             assert!(window.get_by_label(focused).is_focused(), "after {answer}, {focused} must have the focus");
+            let outcome = match answer {
+                "No" => "Not enabled: cancelled — nothing was changed",
+                _ => "Email Sending enabled for example.com",
+            };
+            let line = window
+                .state()
+                .page
+                .enabled
+                .iter()
+                .flatten()
+                .find(|line| line.starts_with(outcome))
+                .cloned()
+                .unwrap_or_else(|| panic!("{outcome} in {:?}", window.state().page.enabled));
+            in_view(&window, &line);
             drop(window); // it holds the environment
         }
     }
@@ -1066,9 +1101,8 @@ pub mod tests {
         release.send(()).unwrap();
         settle(&mut window);
         assert_eq!(window.state().page.planned, 1, "the choice made while the plan was read is planned");
-        let planned = &window.state().page.plan;
-        let Some(State::Loaded(plan)) = planned else { panic!("no plan") };
-        assert!(matches!(plan.dmarc, Some(DmarcState::Missing)));
+        window.get_by_label("Add TXT _dmarc v=DMARC1; p=none; in Cloudflare DNS, then rerun.");
+        assert_eq!(window.query_all_by_label("Pass --dmarc none or --dmarc reject to decide now.").count(), 0);
         assert!(!window.get_by_label(ENABLE).accesskit_node().is_disabled());
     }
 }
