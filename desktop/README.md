@@ -37,6 +37,12 @@ command**. That command names `cmail` by its full path when the app finds it on 
 `PATH`, always names the configuration file, and escapes `%`, because cron runs with
 a short `PATH`, no `XDG_CONFIG_HOME`, and turns `%` into a line break. It is part of
 v0.8.0 (#73) and is not released yet.
+**Send as** shows the steps of `cmail send-as` as a checklist to tick, for sending from
+your custom address in Gmail, with the pages to open and what to do when a step is
+blocked. Above them it shows Google's notice that it will remove third-party "Send as"
+starting January 2027. The steps come from the core, so they are the ones
+`cmail send-as` prints, and the screen changes nothing. It is part of v0.8.0 (#73) and
+is not released yet.
 
 The app links the cmail core (the `cmail` library crate) and loads every screen in its
 own process. It uses only its configuration files, the one given and the domain

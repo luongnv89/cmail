@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The desktop app has a Send as screen (#95). It shows the steps of
+  `cmail send-as` as a checklist to tick, for sending from your custom address
+  in Gmail, with the pages to open, what to do when a step is blocked and how
+  to check that sending works. Above them it shows Google's notice that it will
+  remove third-party "Send as" starting January 2027. The app and `cmail
+  send-as` take the steps from the same place in the core, and `cmail send-as`
+  prints exactly what it printed before. The screen changes nothing.
+
 - The desktop app has a Sending screen (#94). It first shows the read-only plan
   of `cmail sending enable --dry-run`: the DNS records Cloudflare adds and what
   happens to DMARC, for the DMARC choice picked there (`auto`, `none` or
