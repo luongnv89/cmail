@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- The desktop app has a new look, the website's: black text on white, one gray
+  for what is secondary, and green only beside the screen shown. A sidebar groups
+  the eight screens by task and names the configuration file and which tokens it
+  sets; each screen opens with its heading, its status and Reload on the right.
+  Statuses are coloured by what they need (red failed, amber waiting, gray off),
+  the main action of a screen is the one black button, and setup's nine steps show
+  as a strip while it runs. Commands in the Sending plan's next steps are set in
+  mono, and each box on the Send as checklist sits beside the first line of its
+  step.
+  Headings use Source Serif 4 Display and the rest IBM Plex Sans and Mono, built
+  into the app under the SIL Open Font License (0.9 MB). The window opens at
+  1040×680 and still works at 720×420. `cmail-app --screenshot FILE --screen
+  NAME` saves any screen, for checks.
+
 - The desktop app's Setup screen sets up domains at GoDaddy (#96). Pick
   GoDaddy as the registrar, then **Choose GoDaddy domain**: the app signs in
   with `gddy`, shows the sign-in output on the screen, and lists the account's

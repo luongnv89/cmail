@@ -227,9 +227,10 @@ fn table(ui: &mut egui::Ui, account: &Account) {
         egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
     };
     let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
-    let emails = account.inboxes.iter().map(|inbox| width(&inbox.email)).fold(width("Inbox"), f32::max);
+    let mono = |text: &str| crate::theme::width(ui, crate::theme::mono(text));
+    let emails = account.inboxes.iter().map(|inbox| mono(&inbox.email)).fold(width("Inbox"), f32::max);
     let used_width = (ui.available_width() - emails - width("unregistered") - 2.0 * 24.0).max(120.0);
-    let grid = egui::Grid::new(("inboxes", &account.id)).num_columns(3).striped(true).spacing([24.0, 8.0]);
+    let grid = egui::Grid::new(("inboxes", &account.id)).num_columns(3).spacing([24.0, 8.0]);
     grid.show(ui, |ui| {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::Table);
@@ -237,12 +238,13 @@ fn table(ui: &mut egui::Ui, account: &Account) {
             node.set_row_count(account.inboxes.len() + 1);
             node.set_column_count(3);
         });
-        let titles = ["Inbox", "Status", "Used by"].map(|title| egui::RichText::new(title).strong().into());
+        let titles = ["Inbox", "Status", "Used by"].map(|title| crate::theme::strong(title).into());
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, inbox) in account.inboxes.iter().enumerate() {
             let used = if inbox.used_by.is_empty() { "no address".to_string() } else { inbox.used_by.join(", ") };
-            let used = wrapped(ui, &used, used_width).into();
-            crate::table_row(ui, index + 1, Role::Cell, [inbox.email.as_str().into(), inbox.state.into(), used]);
+            let used = crate::theme::wrapped(ui, crate::theme::toned(used), used_width).into();
+            let (email, state) = (crate::theme::mono(&inbox.email).into(), crate::theme::toned(inbox.state).into());
+            crate::table_row(ui, index + 1, Role::Cell, [email, state, used]);
         }
     });
 }

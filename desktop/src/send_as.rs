@@ -45,7 +45,7 @@ pub fn reflow(lines: &[String]) -> String {
 /// Draw the notice, then the guide in the order `cmail send-as` prints it, with a box to tick for
 /// each step in Gmail and each check.
 pub fn view(ui: &mut egui::Ui, guide: &Guide, ticks: &mut Ticks) {
-    ui.label(egui::RichText::new(NOTICE).strong());
+    ui.label(crate::theme::strong(NOTICE));
     ui.add_space(8.0);
     for paragraph in &guide.before {
         ui.label(reflow(paragraph));
@@ -54,7 +54,7 @@ pub fn view(ui: &mut egui::Ui, guide: &Guide, ticks: &mut Ticks) {
     let (steps, checks) = ticks.0.split_at_mut(guide.steps.len());
     crate::subheading(ui, "Steps in Gmail");
     for (index, (step, ticked)) in guide.steps.iter().zip(steps).enumerate() {
-        ui.checkbox(ticked, format!("{}. {}", index + 1, reflow(step)));
+        tick(ui, ticked, format!("{}. {}", index + 1, reflow(step)));
     }
     ui.label(&guide.repeat);
     ui.label("Open these pages in your browser:");
@@ -67,8 +67,59 @@ pub fn view(ui: &mut egui::Ui, guide: &Guide, ticks: &mut Ticks) {
     }
     crate::subheading(ui, &guide.verify.heading);
     for (item, ticked) in guide.verify.items.iter().zip(checks) {
-        ui.checkbox(ticked, reflow(item));
+        tick(ui, ticked, reflow(item));
     }
+}
+
+/// A box to tick, drawn as `ui.checkbox` draws one but beside the first line of its text, so a
+/// step of several lines reads as a list item rather than a box floating beside the middle. The
+/// whole text is the box's name and, as with `ui.checkbox`, a click on it ticks the box.
+fn tick(ui: &mut egui::Ui, ticked: &mut bool, text: String) -> egui::Response {
+    let spacing = ui.spacing();
+    let (icon, inner, gap, height) =
+        (spacing.icon_width, spacing.icon_width_inner, spacing.icon_spacing, spacing.interact_size.y);
+    let width = (ui.available_width() - icon - gap).max(0.0);
+    let galley = egui::WidgetText::from(text.as_str()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        width,
+        egui::TextStyle::Button,
+    );
+    let line = galley.rows.first().map_or(galley.size().y, |row| row.height());
+    // A one-line step is as tall as `ui.checkbox`; a longer one keeps that space above its first line.
+    let pad = ((height - line) / 2.0).max(0.0);
+    let size = egui::vec2(icon + gap + galley.size().x, galley.size().y + 2.0 * pad);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if response.clicked() {
+        *ticked = !*ticked;
+        response.mark_changed();
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, ui.is_enabled(), *ticked, &text));
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        let center = egui::pos2(rect.left() + icon / 2.0, rect.top() + pad + line / 2.0);
+        let frame = egui::Rect::from_center_size(center, egui::Vec2::splat(icon));
+        let mark = egui::Rect::from_center_size(center, egui::Vec2::splat(inner));
+        let painter = ui.painter();
+        painter.rect(
+            frame.expand(visuals.expansion),
+            visuals.corner_radius,
+            visuals.bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        if *ticked {
+            let points = vec![
+                egui::pos2(mark.left(), mark.center().y),
+                egui::pos2(mark.center().x, mark.bottom()),
+                egui::pos2(mark.right(), mark.top()),
+            ];
+            painter.add(egui::Shape::line(points, visuals.fg_stroke));
+        }
+        painter.galley(egui::pos2(rect.left() + icon + gap, rect.top() + pad), galley, visuals.text_color());
+    }
+    response
 }
 
 #[cfg(test)]
@@ -89,10 +140,9 @@ mod tests {
     }
 
     fn window(state: State<Guide>) -> Harness<'static, Ticks> {
-        let header = crate::tests::header();
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             move |ui, ticks: &mut Ticks| {
-                send_as_view(ui, &state, &header, &mut false, ticks);
+                send_as_view(ui, &state, &mut false, ticks);
             },
             Ticks::default(),
         );
@@ -166,6 +216,33 @@ Password : Google App Password (NOT your Gmail password)
         let notice = window.get_by_label(NOTICE).rect();
         let first_step = window.query_all_by_role(Role::CheckBox).next().unwrap().rect();
         assert!(notice.bottom() <= first_step.top(), "the notice comes before the steps");
+    }
+
+    #[test]
+    fn a_box_sits_beside_the_first_line_of_its_step() {
+        let guide = guide();
+        let window = window(State::Loaded(guide.clone()));
+        let label = format!("4. {}", reflow(&guide.steps[3]));
+        let step = window.get_by_label(&label).rect();
+        assert!(step.height() > 3.0 * 22.0, "step 4 runs over several lines: {step:?}");
+        // The box is the 16 pt square painted inside the step's rect.
+        let boxes: Vec<egui::Rect> = window
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - 16.0).abs() < 3.0 && (rect.rect.height() - 16.0).abs() < 3.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .filter(|rect| step.contains_rect(rect.shrink(2.0)))
+            .collect();
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        let top = boxes[0].top() - step.top();
+        assert!((0.0..=6.0).contains(&top), "the box is {top} pt below the step's top, beside its first line");
     }
 
     #[test]

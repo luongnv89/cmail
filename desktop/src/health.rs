@@ -97,18 +97,19 @@ pub fn view(ui: &mut egui::Ui, health: &Health, offline: &mut Offline) -> bool {
     let result = |check: &Check| format!("{}: {}", check.state, check.message);
     let results = health.checks.iter().map(|check| width(&result(check))).fold(width("Result"), f32::max);
     let next_width = (ui.available_width() - names - results - 2.0 * 24.0).max(160.0);
-    egui::Grid::new("health").num_columns(3).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
+    egui::Grid::new("health").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::Table);
             node.set_label("Checks");
             node.set_row_count(health.checks.len() + 1);
             node.set_column_count(3);
         });
-        let titles = ["Check", "Result", "Next step"].map(|title| egui::RichText::new(title).strong().into());
+        let titles = ["Check", "Result", "Next step"].map(|title| crate::theme::strong(title).into());
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, check) in health.checks.iter().enumerate() {
             let next = wrapped(ui, &check.next, next_width).into();
-            crate::table_row(ui, index + 1, Role::Cell, [check.name.into(), result(check).into(), next]);
+            let result = crate::theme::toned(result(check)).into();
+            crate::table_row(ui, index + 1, Role::Cell, [check.name.into(), result, next]);
         }
     });
     turned
@@ -187,10 +188,9 @@ mod tests {
     }
 
     fn window(health: Health) -> Harness<'static, Offline> {
-        let header = crate::tests::header();
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             move |ui, offline: &mut Offline| {
-                health_view(ui, &State::Loaded(health.clone()), &header, &mut false, offline);
+                health_view(ui, &State::Loaded(health.clone()), &mut false, offline);
             },
             Offline::default(),
         );
@@ -238,10 +238,9 @@ mod tests {
     #[test]
     fn turning_offline_mode_runs_the_checks_again() {
         let (health, _) = checks(Some(READY), true, false);
-        let header = crate::tests::header();
-        let mut window = Harness::new_ui_state(
+        let mut window = crate::theme::harness().build_ui_state(
             move |ui, (offline, runs): &mut (Offline, u32)| {
-                *runs += health_view(ui, &State::Loaded(health.clone()), &header, &mut false, offline) as u32;
+                *runs += health_view(ui, &State::Loaded(health.clone()), &mut false, offline) as u32;
             },
             (Offline::default(), 0),
         );
@@ -254,10 +253,9 @@ mod tests {
     #[test]
     fn the_offline_switch_keeps_the_keyboard_focus_while_the_checks_run_again() {
         let (health, _) = checks(Some(READY), true, false);
-        let header = crate::tests::header();
-        let mut window = Harness::new_ui_state(
+        let mut window = crate::theme::harness().build_ui_state(
             move |ui, (state, offline): &mut (State<Health>, Offline)| {
-                if health_view(ui, state, &header, &mut false, offline) {
+                if health_view(ui, state, &mut false, offline) {
                     *state = State::Loading;
                 }
             },

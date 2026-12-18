@@ -219,14 +219,14 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
         let keys = settings.rows.iter().map(|row| width(row.key)).fold(width("Setting"), f32::max);
         let button = width("Replace").max(width("Change")) + 2.0 * ui.spacing().button_padding.x;
         let value_width = (ui.available_width() - keys - button - 2.0 * 24.0).max(160.0);
-        egui::Grid::new("settings").num_columns(3).striped(true).spacing([24.0, 6.0]).show(ui, |ui| {
+        egui::Grid::new("settings").num_columns(3).spacing([24.0, 6.0]).show(ui, |ui| {
             ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                 node.set_role(Role::Table);
                 node.set_label("Every setting");
                 node.set_row_count(settings.rows.len() + 1);
                 node.set_column_count(3);
             });
-            let title = |text: &str| egui::RichText::new(text).strong();
+            let title = |text: &str| crate::theme::strong(text);
             let titles = [title("Setting"), title("Value"), title("Change")];
             row(ui, 0, Role::ColumnHeader, titles.map(|text| move |ui: &mut egui::Ui| ui.label(text)));
             for (index, setting) in settings.rows.iter().enumerate() {
@@ -235,14 +235,18 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
                 let refocus = form.refocus && form.opened == Some(setting.key);
                 // After Cancel the button is scrolled to; when a change ends, its outcome is instead.
                 let scroll = refocus && !form.reveal;
-                let value: egui::WidgetText = wrapped(ui, &setting.shown, value_width).into();
+                // A value is no status: only "not set" reads differently, in gray.
+                let tone =
+                    if setting.shown == "not set" { crate::theme::Tone::Quiet } else { crate::theme::Tone::Plain };
+                let value = egui::RichText::new(setting.shown.as_str()).color(tone.color());
+                let value: egui::WidgetText = crate::theme::wrapped(ui, value, value_width).into();
                 let mut clicked = false;
                 row(
                     ui,
                     index + 1,
                     Role::Cell,
                     [
-                        Box::new(|ui: &mut egui::Ui| ui.label(setting.key))
+                        Box::new(|ui: &mut egui::Ui| ui.label(crate::theme::mono(setting.key)))
                             as Box<dyn FnOnce(&mut egui::Ui) -> egui::Response>,
                         Box::new(|ui: &mut egui::Ui| ui.label(value)),
                         Box::new(|ui: &mut egui::Ui| {
@@ -353,7 +357,8 @@ fn change(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<Act
         ui.ctx().accesskit_node_builder(field.id, |node| node.set_description(refusal.as_str()));
     }
     let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    let (save, cancel) = ui.horizontal(|ui| (ui.button("Save").clicked(), ui.button("Cancel").clicked())).inner;
+    let (save, cancel) =
+        ui.horizontal(|ui| (crate::theme::primary(ui, "Save").clicked(), ui.button("Cancel").clicked())).inner;
     if cancel {
         form.editing = None;
         form.refocus = true;
@@ -388,6 +393,8 @@ fn row<F: FnOnce(&mut egui::Ui) -> egui::Response>(ui: &mut egui::Ui, index: usi
         });
         bounds = bounds.union(cell.rect);
     }
+    let line = if role == Role::ColumnHeader { crate::theme::TEXT } else { crate::theme::LINE };
+    crate::theme::row_line(ui, bounds.max.y, line);
     ui.ctx().accesskit_node_builder(row, |node| {
         node.set_row_index(index);
         node.set_bounds(egui::accesskit::Rect::new(
@@ -405,7 +412,7 @@ mod tests {
     use super::*;
     use crate::runner::tests::{done, question};
     use crate::runner::{Answer, Kind, Operation, Workers};
-    use crate::tests::{header, tree_text, TempDir};
+    use crate::tests::{tree_text, TempDir};
     use crate::{settings_view, State};
     use egui_kittest::kittest::{NodeT, Queryable};
     use egui_kittest::Harness;
@@ -457,10 +464,9 @@ mod tests {
 
     /// The Settings screen in a window of `size`.
     fn window_at(settings: Settings, size: egui::Vec2) -> Harness<'static, (Form, Option<Action>)> {
-        let header = header();
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             move |ui, (form, change): &mut (Form, Option<Action>)| {
-                let (_, asked) = settings_view(ui, &State::Loaded(settings.clone()), &header, &mut false, form);
+                let (_, asked) = settings_view(ui, &State::Loaded(settings.clone()), &mut false, form);
                 if asked.is_some() {
                     *change = asked;
                 }
@@ -650,11 +656,10 @@ mod tests {
     type App = Harness<'static, (Settings, Form, Option<Action>)>;
 
     fn app(path: &Path, size: egui::Vec2) -> App {
-        let header = header();
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             move |ui, (settings, form, change): &mut (Settings, Form, Option<Action>)| {
                 let loaded = State::Loaded(settings.clone());
-                let (_, asked) = settings_view(ui, &loaded, &header, &mut false, form);
+                let (_, asked) = settings_view(ui, &loaded, &mut false, form);
                 if asked.is_some() {
                     *change = asked;
                 }
@@ -712,6 +717,8 @@ mod tests {
         window.get_by_role(Role::MultilineTextInput).focus();
         window.run();
         window.get_by_role(Role::MultilineTextInput).type_text(&org.display().to_string());
+        window.run();
+        window.get_by_label("Import").scroll_to_me(); // it ends just below a 720×420 window
         window.run();
         window.get_by_label("Import").click();
         window.run();

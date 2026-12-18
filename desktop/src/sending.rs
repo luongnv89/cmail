@@ -13,7 +13,7 @@
 
 use crate::addresses::program;
 use crate::runner::{describe, AppWords, Operation, Question, Workers};
-use crate::{Header, State};
+use crate::State;
 use cmail::context::Context;
 use cmail::error::{Error, Result, Step, Words};
 use cmail::forward::quoted;
@@ -329,14 +329,7 @@ impl Page {
     }
 
     /// Draw the Sending screen and start what the user asks for; true when the user asked to reload.
-    pub fn view(
-        &mut self,
-        ui: &mut egui::Ui,
-        header: &Header,
-        refocus: &mut bool,
-        workers: &Workers,
-        path: &Path,
-    ) -> bool {
+    pub fn view(&mut self, ui: &mut egui::Ui, refocus: &mut bool, workers: &Workers, path: &Path) -> bool {
         let words = crate::Words {
             loading: ("Sending", "Reading the Email Sending plan…"),
             failed: "Could not read the Email Sending plan",
@@ -348,12 +341,11 @@ impl Page {
         let reload = crate::screen(
             ui,
             plan.as_ref().unwrap_or(&State::Loading),
-            header,
             refocus,
             words,
             |plan| (heading(plan), summary(plan)),
             |ui, plan| {
-                egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                egui::ScrollArea::both().show(ui, |ui| {
                     let mut form =
                         Form { choice, planned: *planned, enabled, message, sent, cron, copied, busy, writing, ended };
                     asked = form.view(ui, plan);
@@ -402,7 +394,7 @@ impl Form<'_> {
         ui.add_space(4.0);
         let refused = refused(plan);
         let ready = refused.is_none() && !self.busy && self.planned == *self.choice;
-        let enable = ui.add_enabled(ready, egui::Button::new(ENABLE));
+        let enable = crate::theme::primary_enabled(ui, ready, ENABLE);
         // Once sending is enabled, Enable sending stays off: the keyboard goes to the next step instead.
         let send_focus = match self.ended {
             Some(ENABLE) if ready => {
@@ -458,7 +450,7 @@ impl Form<'_> {
             let field = egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY);
             ui.add(field).labelled_by(label.id);
         }
-        let send = ui.add_enabled(!self.busy, egui::Button::new(SEND));
+        let send = crate::theme::primary_enabled(ui, !self.busy, SEND);
         if focus {
             send.request_focus();
         }
@@ -519,22 +511,90 @@ fn table(ui: &mut egui::Ui, checks: &[Check]) {
     let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
     let names = checks.iter().map(|check| width(&check.name)).fold(width("Check"), f32::max);
     let rest = ((ui.available_width() - names - 2.0 * 24.0) / 2.0).max(160.0);
-    egui::Grid::new("sending plan").num_columns(3).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
+    egui::Grid::new("sending plan").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::Table);
             node.set_label("Email Sending plan");
             node.set_row_count(checks.len() + 1);
             node.set_column_count(3);
         });
-        let titles = ["Check", "Result", "Next step"].map(|title| egui::RichText::new(title).strong().into());
+        let titles = ["Check", "Result", "Next step"].map(|title| crate::theme::strong(title).into());
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, check) in checks.iter().enumerate() {
             let result = format!("{}: {}", check.state, check.message);
-            let cells =
-                [check.name.as_str().into(), wrapped(ui, &result, rest).into(), wrapped(ui, &check.next, rest).into()];
+            let result = crate::theme::wrapped(ui, crate::theme::toned(result), rest).into();
+            let next = crate::theme::wrapped(ui, next_step(ui, &check.next), rest).into();
+            let cells = [check.name.as_str().into(), result, next];
             crate::table_row(ui, index + 1, Role::Cell, cells);
         }
     });
+}
+
+/// What the plan's next steps run after `cmail` or `cmail --config FILE`. A command ends where
+/// one of these does; the words around it ("Run", "first.", "in a terminal") are not part of it.
+const COMMANDS: [&str; 3] = ["config set CF_SENDING_TOKEN --stdin", "sending enable", "setup"];
+
+/// Where `text` names a cmail command, as byte ranges from "cmail" to the end of the command.
+fn commands(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find("cmail ") {
+        let start = from + offset;
+        from = start + "cmail".len();
+        if text[..start].ends_with(|c: char| !c.is_whitespace()) {
+            continue;
+        }
+        let mut end = from;
+        if let Some(rest) = text[end..].strip_prefix(" --config ") {
+            end += " --config ".len() + word(rest);
+        }
+        let tail = text[end..].strip_prefix(' ').and_then(|rest| {
+            COMMANDS.into_iter().find(|command| {
+                rest.strip_prefix(command)
+                    .is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '-'))
+            })
+        });
+        if let Some(command) = tail {
+            end += 1 + command.len();
+            found.push(start..end);
+            from = end;
+        }
+    }
+    found
+}
+
+/// The length of the shell word `text` starts with, such as a path `quoted` wrote: 'a b'\''s.env'.
+fn word(text: &str) -> usize {
+    let mut quoted = false;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted => {
+                chars.next();
+            }
+            ' ' if !quoted => return at,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// A next step with the commands it names in Plex Mono, as the cron command is, and the rest as
+/// body text. The text itself is the step's, unchanged.
+fn next_step(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut append = |part: egui::RichText| {
+        part.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+    };
+    let mut at = 0;
+    for command in commands(text) {
+        append(egui::RichText::new(&text[at..command.start]));
+        append(crate::theme::mono(&text[command.clone()]));
+        at = command.end;
+    }
+    append(egui::RichText::new(&text[at..]));
+    job
 }
 
 #[cfg(test)]
@@ -725,6 +785,32 @@ pub mod tests {
         assert_eq!(message.args(), ["notify", "--to", "me@example.net", "done"]);
     }
 
+    #[test]
+    fn the_commands_in_a_next_step_are_set_in_mono_and_the_text_is_unchanged() {
+        let path = "cmail --config '/home/me/it'\\''s mail.env'";
+        let text = format!(
+            "Run {path} sending enable in a terminal to create one, or cmail config set CF_SENDING_TOKEN --stdin."
+        );
+        let shown = text.clone();
+        let mut window = crate::theme::harness().build_ui_state(
+            move |ui, job: &mut Option<egui::text::LayoutJob>| *job = Some(next_step(ui, &shown)),
+            None,
+        );
+        window.run();
+        let job = window.state().clone().unwrap();
+        assert_eq!(job.text, text);
+        let mono: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|section| section.format.font_id.family == egui::FontFamily::Monospace)
+            .map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0])
+            .collect();
+        assert_eq!(mono, [format!("{path} sending enable").as_str(), "cmail config set CF_SENDING_TOKEN --stdin"]);
+        assert_eq!(commands("Run cmail setup first.").first(), Some(&(4..15)));
+        assert!(commands("Add TXT _dmarc v=DMARC1; p=none; in Cloudflare DNS, then rerun.").is_empty());
+        assert!(commands("Run mycmail setup, or cmail setupx.").is_empty(), "only cmail's own commands");
+    }
+
     /// A plan for example.com, read as the screen reads it, with or without a sending token.
     fn read_plan(token: bool, dmarc: Dmarc) -> Plan {
         let _environment = environment();
@@ -741,10 +827,10 @@ pub mod tests {
 
     /// `page›, drawn as the app draws it but starting nothing.
     fn shown(page: Page) -> Harness<'static, Page> {
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             |ui, page: &mut Page| {
                 let (workers, path) = (Workers::default(), PathBuf::from("/does/not/exist/cmail.env"));
-                page.view(ui, &crate::tests::header(), &mut false, &workers, &path);
+                page.view(ui, &mut false, &workers, &path);
             },
             page,
         );
@@ -898,14 +984,13 @@ pub mod tests {
             _directory: directory,
             _environment: environment,
         };
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
                 window.page.finished(&mut window.dialog);
                 if window.page.unread() {
                     window.page.load(&window.workers, ui.ctx(), window.path.clone(), false);
                 }
-                let header = crate::tests::header();
-                window.page.view(ui, &header, &mut false, &window.workers, &window.path);
+                window.page.view(ui, &mut false, &window.workers, &window.path);
                 let answer = match &mut window.dialog {
                     Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
                     None => None,
@@ -949,9 +1034,10 @@ pub mod tests {
     /// `text› is scrolled into view, above Reload.
     fn in_view(window: &Harness<'_, Window>, text: &str) {
         let (shown, reload) = (window.get_by_label(text).rect(), window.get_by_label("Reload").rect());
+        let bottom = window.ctx.content_rect().bottom();
         assert!(
-            shown.top() >= 0.0 && shown.bottom() <= reload.top(),
-            "{text} must be in view: {shown:?}, Reload {reload:?}"
+            shown.top() >= reload.bottom() && shown.bottom() <= bottom,
+            "{text} must be in view: {shown:?}, below Reload {reload:?} and above {bottom}"
         );
     }
 

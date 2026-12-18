@@ -382,8 +382,16 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
     };
     crate::headline(ui, "Setup", &status);
     let file = target.as_ref().map_or(config, |target| target.path.as_path());
-    ui.label(format!("Configuration file: {}", file.display()));
-    ui.separator();
+    ui.label(egui::RichText::new(format!("Configuration file: {}", file.display())).color(crate::theme::MUTED));
+    // While a run is under way, "Step 6 of 9: …" is also drawn as nine segments.
+    let place = status.strip_prefix("Step ").and_then(|rest| rest.split_once(':')).and_then(|(place, _)| {
+        let (current, total) = place.split_once(" of ")?;
+        Some((current.parse::<usize>().ok()?, total.parse::<usize>().ok()?))
+    });
+    if let (Some(_), Some((current, total))) = (&wizard.running, place) {
+        crate::theme::steps(ui, current, total);
+    }
+    crate::rule(ui);
     let mut asked = None;
     egui::ScrollArea::vertical().id_salt("setup").show(ui, |ui| {
         asked = form(ui, wizard, config, target.as_ref());
@@ -437,7 +445,7 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let preview = ui.button(PREVIEW);
-            let run = ui.button(if continuing { CONTINUE } else { START });
+            let run = crate::theme::primary(ui, if continuing { CONTINUE } else { START });
             match back {
                 Some(Pressed::Preview) => preview.request_focus(),
                 Some(Pressed::Run) => run.request_focus(),
@@ -644,7 +652,7 @@ pub mod tests {
             requests,
             _environment: environment,
         };
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
                 window.wizard.finished(&mut window.dialog);
                 if let Some(action) = view(ui, &mut window.wizard, &window.config) {
@@ -683,6 +691,9 @@ pub mod tests {
 
     /// Press a button of the screen or the dialog, then wait until setup asks or ends.
     pub fn press(window: &mut Harness<'_, Window>, button: &str) {
+        // As a user would: at 720×420 a long form, such as GoDaddy's, ends below the window.
+        window.get_by_label(button).scroll_to_me();
+        window.run();
         window.get_by_label(button).click();
         settle_until(window, |window| window.dialog.is_some() || !window.wizard.busy());
     }
@@ -821,7 +832,7 @@ pub mod tests {
         let mut app = crate::App::new(&ctx, config.clone(), Workers::default(), None, crate::Outcome::default());
         app.screen = crate::Screen::Setup;
         std::mem::swap(&mut app.setup, &mut window.state_mut().wizard);
-        let mut shown_app = Harness::new_ui_state(
+        let mut shown_app = crate::theme::harness().build_ui_state(
             |ui, app: &mut crate::App| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()),
             app,
         );

@@ -24,6 +24,7 @@ mod sending;
 mod settings;
 mod setup;
 mod startup;
+mod theme;
 
 use cmail::config::{self, Config};
 use domains::Overview;
@@ -37,7 +38,7 @@ use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
+const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE [--screen NAME]]
 
 Shows the addresses of the domain in your cmail configuration file, the inboxes
 of every configured domain by Cloudflare account, every configured domain with
@@ -52,6 +53,8 @@ exported in the environment, such as DOMAIN, are ignored: only the files count.
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
                      needs --config and CMAIL_CF_API=http://127.0.0.1:PORT,
                      so a check never reaches your real config or Cloudflare
+  --screen NAME      with --screenshot: the screen to save, one of addresses,
+                     inboxes, domains, health, settings, setup, sending, send-as
   -V, --version      print the version and exit
   -h, --help         print this help and exit";
 
@@ -59,6 +62,8 @@ exported in the environment, such as DOMAIN, are ignored: only the files count.
 struct Args {
     config: Option<PathBuf>,
     screenshot: Option<PathBuf>,
+    /// With --screenshot: the screen shown and saved instead of Addresses.
+    screen: Option<Screen>,
     help: bool,
     version: bool,
 }
@@ -70,6 +75,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         let slot = match arg.as_str() {
             "--config" => &mut parsed.config,
             "--screenshot" => &mut parsed.screenshot,
+            "--screen" => {
+                let name = args.next().unwrap_or_default();
+                let screen =
+                    Screen::named(&name).ok_or(format!("--screen needs one of {}", Screen::NAMES.join(", ")))?;
+                parsed.screen = Some(screen);
+                continue;
+            }
             "-h" | "--help" => {
                 parsed.help = true;
                 continue;
@@ -84,6 +96,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     }
     if parsed.screenshot.is_some() && parsed.config.is_none() {
         return Err("--screenshot needs --config".into());
+    }
+    if parsed.screen.is_some() && parsed.screenshot.is_none() {
+        return Err("--screen needs --screenshot".into());
     }
     Ok(parsed)
 }
@@ -119,7 +134,7 @@ enum State<T = Listing> {
     Failed(String),
 }
 
-/// The screens, which the switcher at the top of the window chooses between.
+/// The screens, which the sidebar on the left of the window chooses between.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Screen {
     Addresses,
@@ -130,6 +145,26 @@ enum Screen {
     Setup,
     Sending,
     SendAs,
+}
+
+impl Screen {
+    /// The names --screen takes, in the order of [`Screen::named`].
+    const NAMES: [&'static str; 8] =
+        ["addresses", "inboxes", "domains", "health", "settings", "setup", "sending", "send-as"];
+
+    fn named(name: &str) -> Option<Screen> {
+        let screens = [
+            Screen::Addresses,
+            Screen::Inboxes,
+            Screen::Domains,
+            Screen::Health,
+            Screen::Settings,
+            Screen::Setup,
+            Screen::Sending,
+            Screen::SendAs,
+        ];
+        Screen::NAMES.iter().position(|known| *known == name).map(|index| screens[index])
+    }
 }
 
 /// How a --screenshot run ended; None until it has.
@@ -190,6 +225,7 @@ impl App {
         screenshot: Option<PathBuf>,
         outcome: Outcome,
     ) -> App {
+        theme::install(ctx);
         let mut app = App {
             header: Header::read(&config),
             config,
@@ -358,6 +394,41 @@ fn ended<T>(
     Some(ended)
 }
 
+impl App {
+    /// For --screenshot: once the addresses and the screen shown have loaded, save the window and
+    /// close it. The summary printed is always the addresses', which the checks compare.
+    fn take_screenshot(&mut self, ctx: &egui::Context) {
+        if self.screenshot.is_none() {
+            return;
+        }
+        let summary = match &self.state {
+            State::Loading => return,
+            State::Loaded(listing) => Ok(summary(listing)),
+            State::Failed(error) => Err(error.clone()),
+        };
+        let shown = match self.screen {
+            Screen::Addresses | Screen::Setup => true,
+            Screen::Inboxes => self.inboxes.is_some(),
+            Screen::Domains => self.domains.is_some(),
+            Screen::Health => self.health.is_some(),
+            Screen::Settings => self.settings.is_some(),
+            Screen::Sending => !self.sending.unread(),
+            Screen::SendAs => self.send_as.is_some(),
+        };
+        if !shown || self.busy() {
+            return;
+        }
+        let Some(path) = self.screenshot.take() else { return };
+        let (outcome, window) = (self.outcome.clone(), ctx.clone());
+        ctx.request_screenshot(move |image| {
+            let saved = save_png(&path, &image).map_err(|error| format!("could not save {}: {error}", path.display()));
+            *outcome.lock().unwrap() = Some(saved.and(summary));
+            window.send_viewport_cmd(egui::ViewportCommand::Close);
+            window.request_repaint();
+        });
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(answer) = finished(&mut self.loading_inboxes, &mut self.dialog) {
@@ -396,17 +467,10 @@ impl eframe::App for App {
         if let Some(answer) = finished(&mut self.loading_send_as, &mut self.dialog) {
             self.send_as = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
-        let Some(answer) = finished(&mut self.loading, &mut self.dialog) else { return };
-        let summary = answer.as_ref().map(summary).map_err(String::clone);
-        self.state = answer.map_or_else(State::Failed, State::Loaded);
-        let Some(path) = self.screenshot.take() else { return };
-        let (outcome, window) = (self.outcome.clone(), ctx.clone());
-        ctx.request_screenshot(move |image| {
-            let saved = save_png(&path, &image).map_err(|error| format!("could not save {}: {error}", path.display()));
-            *outcome.lock().unwrap() = Some(saved.and(summary));
-            window.send_viewport_cmd(egui::ViewportCommand::Close);
-            window.request_repaint();
-        });
+        if let Some(answer) = finished(&mut self.loading, &mut self.dialog) {
+            self.state = answer.map_or_else(State::Failed, State::Loaded);
+        }
+        self.take_screenshot(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -422,32 +486,49 @@ impl eframe::App for App {
         };
         let mut screen = self.screen;
         let mut change = None;
-        let (reload, stop) = egui::CentralPanel::default()
+        let navigation = egui::Frame::NONE.fill(theme::SURFACE).inner_margin(egui::Margin {
+            left: 20,
+            right: 16,
+            top: 24,
+            bottom: 20,
+        });
+        // A window under 900 points wide keeps more of its width for the screen itself.
+        let narrow = ui.available_width() < 900.0;
+        egui::Panel::left("navigation")
+            .resizable(false)
+            .exact_size(if narrow { 172.0 } else { 208.0 })
+            .frame(navigation)
             .show(ui, |ui| {
-                switcher(ui, &mut screen);
+                // A short window scrolls the sidebar rather than cutting off its last screens.
+                egui::ScrollArea::vertical()
+                    .id_salt("navigation")
+                    .show(ui, |ui| sidebar(ui, &mut screen, &self.header));
+            });
+        let page = egui::Frame::NONE
+            .fill(theme::SURFACE)
+            .inner_margin(egui::Margin::symmetric(if narrow { 20 } else { 32 }, 24));
+        let (reload, stop) = egui::CentralPanel::default()
+            .frame(page)
+            .show(ui, |ui| {
                 recheck::banner(ui, &mut self.recheck, &mut screen, &mut self.setup);
-                let (header, refocus) = (&self.header, &mut self.refocus);
+                let refocus = &mut self.refocus;
                 let reload = match screen {
                     Screen::Addresses => {
-                        let (reload, change) = addresses::screen(ui, &self.state, header, refocus, &mut self.panel);
+                        let (reload, change) = addresses::screen(ui, &self.state, refocus, &mut self.panel);
                         if let Some(change) = change {
                             self.panel.start(&self.workers, ui.ctx(), self.config.clone(), change);
                         }
                         reload
                     }
-                    Screen::Inboxes => {
-                        inboxes_view(ui, self.inboxes.as_ref().unwrap_or(&State::Loading), header, refocus)
-                    }
-                    Screen::Domains => {
-                        domains_view(ui, self.domains.as_ref().unwrap_or(&State::Loading), header, refocus)
-                    }
+                    Screen::Inboxes => inboxes_view(ui, self.inboxes.as_ref().unwrap_or(&State::Loading), refocus),
+                    Screen::Domains => domains_view(ui, self.domains.as_ref().unwrap_or(&State::Loading), refocus),
                     Screen::Health => {
                         let state = self.health.as_ref().unwrap_or(&State::Loading);
-                        health_view(ui, state, header, refocus, &mut self.offline)
+                        health_view(ui, state, refocus, &mut self.offline)
                     }
                     Screen::Settings => {
                         let state = self.settings.as_ref().unwrap_or(&State::Loading);
-                        let (reload, asked) = settings_view(ui, state, header, refocus, &mut self.form);
+                        let (reload, asked) = settings_view(ui, state, refocus, &mut self.form);
                         change = asked;
                         reload
                     }
@@ -457,10 +538,10 @@ impl eframe::App for App {
                         }
                         false // nothing to reload
                     }
-                    Screen::Sending => self.sending.view(ui, header, refocus, &self.workers, &self.config),
+                    Screen::Sending => self.sending.view(ui, refocus, &self.workers, &self.config),
                     Screen::SendAs => {
                         let state = self.send_as.as_ref().unwrap_or(&State::Loading);
-                        send_as_view(ui, state, header, refocus, &mut self.ticks)
+                        send_as_view(ui, state, refocus, &mut self.ticks)
                     }
                 };
                 let stop = waiting.is_some_and(|text| {
@@ -594,7 +675,7 @@ fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String
             Kind::Pause => ("Continue when you are ready.", None),
         };
         ui.add_space(4.0);
-        let question = ui.strong(question).id;
+        let question = ui.label(theme::strong(question)).id;
         if let Some((hint, secret)) = field {
             if !hint.is_empty() {
                 ui.label(hint);
@@ -618,7 +699,7 @@ fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String
                 if no.clicked() {
                     answer = Some(Answer::No);
                 }
-                if ui.button(yes).clicked() {
+                if theme::primary(ui, yes).clicked() {
                     answer = Some(Answer::Yes);
                 }
             }
@@ -649,7 +730,7 @@ fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String
                 });
             }
             Kind::TypePhrase { .. } | Kind::Ask { .. } => {
-                if ui.button("OK").clicked() {
+                if theme::primary(ui, "OK").clicked() {
                     answer = Some(Answer::Text(typed.clone()));
                 }
                 if ui.button("Cancel").clicked() {
@@ -671,29 +752,83 @@ fn summary(listing: &Listing) -> String {
 /// The window's name. The OS title alone leaves the window unnamed for AT-SPI on Linux.
 const TITLE: &str = "cmail";
 
-/// Choose a screen. Addresses comes first and is shown at start.
+/// The column on the left of every screen: the app's name, the screens, then the file the app
+/// reads and which tokens it sets, never their values.
+fn sidebar(ui: &mut egui::Ui, screen: &mut Screen, header: &Header) {
+    ui.label(egui::RichText::new(TITLE).font(theme::display(28.0)));
+    ui.add_space(theme::GAP);
+    switcher(ui, screen);
+    ui.add_space(theme::GAP * 2.0);
+    let line = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), line, egui::Stroke::new(1.0, theme::LINE));
+    ui.add_space(theme::GAP * 2.0);
+    let small = |text: String| egui::Label::new(egui::RichText::new(text).small().color(theme::MUTED)).wrap();
+    ui.add(small(format!("Configuration file: {}", header.config.display())));
+    ui.add_space(theme::GAP / 2.0);
+    for (name, set) in &header.tokens {
+        ui.add(small(format!("{name}: {}", if *set { "set" } else { "not set" })));
+    }
+}
+
+/// Choose a screen, from four groups by task. Addresses comes first and is shown at start.
 fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
-    ui.horizontal(|ui| {
-        let screens = [
-            (Screen::Addresses, "Addresses"),
-            (Screen::Inboxes, "Inboxes"),
-            (Screen::Domains, "Domains"),
-            (Screen::Health, "Health"),
-            (Screen::Settings, "Settings"),
-            (Screen::Setup, "Setup"),
-            (Screen::Sending, "Sending"),
-            (Screen::SendAs, "Send as"),
-        ];
-        for (value, name) in screens {
-            ui.selectable_value(screen, value, name);
+    // The group names differ from every screen's, so each screen's name finds one button.
+    let groups: [(&str, [(Screen, &str); 2]); 4] = [
+        ("Receive mail", [(Screen::Addresses, "Addresses"), (Screen::Inboxes, "Inboxes")]),
+        ("Your domains", [(Screen::Domains, "Domains"), (Screen::Setup, "Setup")]),
+        ("Send mail", [(Screen::Sending, "Sending"), (Screen::SendAs, "Send as")]),
+        ("This app", [(Screen::Health, "Health"), (Screen::Settings, "Settings")]),
+    ];
+    for (index, (group, screens)) in groups.into_iter().enumerate() {
+        if index > 0 {
+            ui.add_space(theme::GAP);
         }
-    });
-    ui.separator();
+        ui.label(egui::RichText::new(group).small().color(theme::MUTED));
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (value, name) in screens {
+            if nav_item(ui, *screen == value, name).clicked() {
+                *screen = value;
+            }
+        }
+        ui.spacing_mut().item_spacing.y = theme::GAP;
+    }
+}
+
+/// One screen in the sidebar. The screen shown is in 600 weight with a green bar beside it: the
+/// weight carries the state, the bar repeats it. Hover underlines the name; keyboard focus
+/// draws the 2 px ring every control has.
+fn nav_item(ui: &mut egui::Ui, selected: bool, name: &str) -> egui::Response {
+    let font = if selected { theme::semibold(13.0) } else { egui::FontId::proportional(13.0) };
+    let galley = ui.painter().layout_no_wrap(name.to_owned(), font, theme::TEXT);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::selected(Role::Button, enabled, selected, name));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let text = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+        if selected {
+            let bar = egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(0.0, 6.0),
+                egui::vec2(3.0, rect.height() - 12.0),
+            );
+            painter.rect_filled(bar, 0.0, theme::ACCENT);
+        } else if response.hovered() {
+            let under = text.y + galley.size().y;
+            painter.hline(text.x..=text.x + galley.size().x, under, egui::Stroke::new(1.0, theme::TEXT));
+        }
+        if response.has_focus() {
+            let ring = egui::Stroke::new(2.0, theme::TEXT);
+            painter.rect_stroke(rect, theme::RADIUS, ring, egui::StrokeKind::Inside);
+        }
+        painter.galley(text, galley, theme::TEXT);
+    }
+    response
 }
 
 /// A heading below the window's own, such as an account on the Inboxes screen.
 fn subheading(ui: &mut egui::Ui, text: &str) {
-    let id = ui.label(egui::RichText::new(text).strong().size(16.0)).id;
+    ui.add_space(theme::GAP / 2.0);
+    let id = ui.label(egui::RichText::new(text).font(theme::semibold(15.0)).color(theme::TEXT)).id;
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(Role::Heading);
         node.clear_value();
@@ -703,17 +838,16 @@ fn subheading(ui: &mut egui::Ui, text: &str) {
 }
 
 /// Draw the Addresses screen; true when the user asked to reload.
-fn view(ui: &mut egui::Ui, state: &State<Listing>, header: &Header, refocus: &mut bool) -> bool {
+fn view(ui: &mut egui::Ui, state: &State<Listing>, refocus: &mut bool) -> bool {
     let words = Words { loading: (TITLE, "Loading addresses…"), failed: "Could not load addresses" };
     screen(
         ui,
         state,
-        header,
         refocus,
         words,
         |listing| (listing.domain.clone(), summary(listing)),
         |ui, listing| {
-            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
                 table(ui, listing);
                 scroll_with_keys(ui);
             });
@@ -722,17 +856,16 @@ fn view(ui: &mut egui::Ui, state: &State<Listing>, header: &Header, refocus: &mu
 }
 
 /// Draw the Inboxes screen; true when the user asked to reload.
-fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, header: &Header, refocus: &mut bool) -> bool {
+fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, refocus: &mut bool) -> bool {
     let words = Words { loading: ("Inboxes", "Loading inboxes…"), failed: "Could not load inboxes" };
     screen(
         ui,
         state,
-        header,
         refocus,
         words,
         |loaded| ("Inboxes".into(), loaded.summary()),
         |ui, loaded| {
-            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
                 inboxes::view(ui, loaded);
                 scroll_with_keys(ui);
             });
@@ -742,24 +875,17 @@ fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, header: &Header, refo
 
 /// Draw the Health screen; true when the user asked to run the checks again, also by turning
 /// offline mode on or off.
-fn health_view(
-    ui: &mut egui::Ui,
-    state: &State<Health>,
-    header: &Header,
-    refocus: &mut bool,
-    offline: &mut health::Offline,
-) -> bool {
+fn health_view(ui: &mut egui::Ui, state: &State<Health>, refocus: &mut bool, offline: &mut health::Offline) -> bool {
     let words = Words { loading: ("Health", "Running the checks…"), failed: "Could not run the checks" };
     let mut turned = false;
     let reload = screen(
         ui,
         state,
-        header,
         refocus,
         words,
         |loaded| ("Health".into(), loaded.summary()),
         |ui, loaded| {
-            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
                 turned = health::view(ui, loaded, offline);
                 scroll_with_keys(ui);
             });
@@ -772,7 +898,6 @@ fn health_view(
 fn settings_view(
     ui: &mut egui::Ui,
     state: &State<Settings>,
-    header: &Header,
     refocus: &mut bool,
     form: &mut settings::Form,
 ) -> (bool, Option<settings::Action>) {
@@ -781,12 +906,11 @@ fn settings_view(
     let reload = screen(
         ui,
         state,
-        header,
         refocus,
         words,
         |loaded| ("Settings".into(), loaded.summary()),
         |ui, loaded| {
-            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
                 change = settings::view(ui, loaded, form);
                 // The keys move the text cursor while a field is being typed in.
                 if !ui.ctx().egui_wants_keyboard_input() {
@@ -802,7 +926,6 @@ fn settings_view(
 fn send_as_view(
     ui: &mut egui::Ui,
     state: &State<cmail::send_as::Guide>,
-    header: &Header,
     refocus: &mut bool,
     ticks: &mut send_as::Ticks,
 ) -> bool {
@@ -810,12 +933,11 @@ fn send_as_view(
     screen(
         ui,
         state,
-        header,
         refocus,
         words,
         |loaded| ("Send as".into(), send_as::summary(loaded)),
         |ui, loaded| {
-            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
                 send_as::view(ui, loaded, ticks);
                 scroll_with_keys(ui);
             });
@@ -824,17 +946,16 @@ fn send_as_view(
 }
 
 /// Draw the Domains screen; true when the user asked to reload.
-fn domains_view(ui: &mut egui::Ui, state: &State<Overview>, header: &Header, refocus: &mut bool) -> bool {
+fn domains_view(ui: &mut egui::Ui, state: &State<Overview>, refocus: &mut bool) -> bool {
     let words = Words { loading: ("Domains", "Loading domains…"), failed: "Could not load domains" };
     screen(
         ui,
         state,
-        header,
         refocus,
         words,
         |loaded| ("Domains".into(), loaded.summary()),
         |ui, loaded| {
-            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
                 domains::view(ui, loaded);
                 scroll_with_keys(ui);
             });
@@ -848,15 +969,14 @@ struct Words {
     failed: &'static str,
 }
 
-/// Draw a screen: its heading and status, the configuration file and tokens, what it shows once
-/// loaded, then Reload. True when the user asked to reload.
+/// Draw a screen: its heading and status, with Reload beside them once there is something to
+/// reload, then what it shows once loaded. True when the user asked to reload.
 ///
 /// There is no Reload while loading, so egui drops its focus: `refocus` remembers a
 /// reload pressed from the keyboard and gives the focus back when Reload returns.
 fn screen<T>(
     ui: &mut egui::Ui,
     state: &State<T>,
-    header: &Header,
     refocus: &mut bool,
     words: Words,
     title: impl FnOnce(&T) -> (String, String),
@@ -869,23 +989,24 @@ fn screen<T>(
     };
     // Every state draws these two first, so they keep their ids, and a screen reader
     // reads out their new text when a load starts, finishes or fails.
-    headline(ui, &heading, &status);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!("Configuration file: {}", header.config.display()));
-        for (name, set) in &header.tokens {
-            ui.label(format!("{name}: {}", if *set { "set" } else { "not set" }));
+    // The heading and status on the left, Reload on the right once there is something to reload.
+    let mut reload = None;
+    ui.horizontal_top(|ui| {
+        let room = (ui.available_width() - 104.0).max(160.0);
+        ui.allocate_ui_with_layout(egui::vec2(room, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            // A failed load says why in the error colour; any other status is secondary.
+            let tone = if matches!(state, State::Failed(_)) { theme::DANGER } else { theme::MUTED };
+            headline_in(ui, &heading, &status, tone);
+        });
+        if !matches!(state, State::Loading) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| reload = Some(ui.button("Reload")));
         }
     });
-    match state {
-        State::Loading => return false,
-        State::Failed(_) => {}
-        State::Loaded(loaded) => {
-            ui.separator();
-            body(ui, loaded);
-        }
+    rule(ui);
+    if let State::Loaded(loaded) = state {
+        body(ui, loaded);
     }
-    ui.add_space(8.0);
-    let reload = ui.button("Reload");
+    let Some(reload) = reload else { return false };
     if std::mem::take(refocus) {
         reload.request_focus();
     }
@@ -894,11 +1015,25 @@ fn screen<T>(
     clicked
 }
 
+/// The 1 px black line under a screen's heading: the one firm line on a page, as on the website.
+fn rule(ui: &mut egui::Ui) {
+    ui.add_space(theme::GAP / 2.0);
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::TEXT));
+    ui.add_space(theme::GAP * 1.5);
+}
+
 /// A screen's heading and the status under it, both read out when their text changes. It also
 /// names the window.
 fn headline(ui: &mut egui::Ui, heading: &str, status: &str) {
+    headline_in(ui, heading, status, theme::MUTED);
+}
+
+/// [`headline`], with the status in `tone`.
+fn headline_in(ui: &mut egui::Ui, heading: &str, status: &str, tone: egui::Color32) {
     ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |window| window.set_label(TITLE));
-    let (heading_id, status) = (ui.heading(heading).id, ui.label(status).id);
+    let heading_id = ui.heading(heading).id;
+    let status = ui.label(egui::RichText::new(status).color(tone)).id;
     ui.ctx().accesskit_node_builder(heading_id, |node| {
         // A label's text is its value; a heading is named by its label.
         node.set_role(Role::Heading);
@@ -940,9 +1075,11 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
         egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
     };
     let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
-    let addresses = listing.rows.iter().map(|row| width(&row.address)).fold(width("catch-all"), f32::max);
+    // Addresses are set in Plex Mono, so they are measured in it too.
+    let mono = |text: &str| theme::width(ui, theme::mono(text));
+    let addresses = listing.rows.iter().map(|row| mono(&row.address)).fold(mono("catch-all"), f32::max);
     let target_width = (ui.available_width() - addresses - width("not configured") - 2.0 * 24.0).max(120.0);
-    egui::Grid::new("addresses").num_columns(3).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
+    egui::Grid::new("addresses").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
         // A title row, each address, then the catch-all, configured or not.
         let rows = listing.rows.len() + 2;
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
@@ -951,15 +1088,17 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
             node.set_row_count(rows);
             node.set_column_count(3);
         });
-        let titles = ["Address", "Forwards to", "Status"].map(|title| egui::RichText::new(title).strong().into());
+        let titles = ["Address", "Forwards to", "Status"].map(|title| crate::theme::strong(title).into());
         table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, row) in listing.rows.iter().chain(&listing.catch_all).enumerate() {
             let status = if row.enabled { "enabled" } else { "disabled" };
             let target = wrapped(ui, &row.target, target_width).into();
-            table_row(ui, index + 1, Role::Cell, [row.address.as_str().into(), target, status.into()]);
+            let cells = [theme::mono(&row.address).into(), target, theme::toned(status).into()];
+            table_row(ui, index + 1, Role::Cell, cells);
         }
         if listing.catch_all.is_none() {
-            table_row(ui, rows - 1, Role::Cell, ["catch-all".into(), "".into(), "not configured".into()]);
+            let cells = [theme::mono("catch-all").into(), "".into(), theme::toned("not configured").into()];
+            table_row(ui, rows - 1, Role::Cell, cells);
         }
     });
 }
@@ -979,6 +1118,9 @@ fn table_row<const N: usize>(ui: &mut egui::Ui, index: usize, role: Role, cells:
         });
         bounds = bounds.union(cell.rect);
     }
+    // Rows are told apart by a line under each, not by stripes; the titles' line is black.
+    let line = if role == Role::ColumnHeader { theme::TEXT } else { theme::LINE };
+    theme::row_line(ui, bounds.max.y, line);
     ui.ctx().accesskit_node_builder(row, |node| {
         node.set_row_index(index);
         node.set_bounds(egui::accesskit::Rect::new(
@@ -1028,12 +1170,18 @@ fn main() {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let (outcome, workers) = (Outcome::default(), Workers::with_tool_dirs(tool_dirs(home.as_deref())));
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("cmail").with_inner_size([720.0, 420.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("cmail")
+            // Room for the sidebar beside a screen and its panel; 720×420 is the least that still fits.
+            .with_inner_size([1040.0, 680.0])
+            .with_min_inner_size([720.0, 420.0]),
         ..Default::default()
     };
     let (for_app, workers_for_app) = (outcome.clone(), workers.clone());
     let app = move |cc: &eframe::CreationContext<'_>| {
-        App::new(&cc.egui_ctx, config, workers_for_app, args.screenshot, for_app)
+        let mut app = App::new(&cc.egui_ctx, config, workers_for_app, args.screenshot, for_app);
+        app.screen = args.screen.unwrap_or(Screen::Addresses);
+        app
     };
     let ran = startup::catch_startup(|started| {
         let app = move |cc: &eframe::CreationContext<'_>| {
@@ -1152,11 +1300,6 @@ mod tests {
         fn progress(&self, _event: cmail::prompt::Progress<'_>) {}
     }
 
-    pub fn header() -> Header {
-        let tokens = vec![("Cloudflare token", true), ("Sending token", false), ("GoDaddy token", false)];
-        Header { config: "/home/me/.config/cmail/.env".into(), tokens }
-    }
-
     /// Every name and value in the accessibility tree.
     pub fn tree_text<State>(window: &Harness<'_, State>) -> Vec<String> {
         let nodes = window.root().children_recursive().map(|node| node.accesskit_node());
@@ -1165,8 +1308,8 @@ mod tests {
 
     /// The window's widgets are found by the names a screen reader gets from AccessKit.
     fn window(state: State) -> Harness<'static> {
-        let mut harness = Harness::new_ui(move |ui| {
-            view(ui, &state, &header(), &mut false);
+        let mut harness = crate::theme::harness().build_ui(move |ui| {
+            view(ui, &state, &mut false);
         });
         harness.run();
         harness
@@ -1230,8 +1373,8 @@ mod tests {
 
     #[test]
     fn the_inboxes_screen_groups_inboxes_by_account_with_their_state_and_users() {
-        let mut window = Harness::new_ui(move |ui| {
-            inboxes_view(ui, &State::Loaded(sample_inboxes()), &header(), &mut false);
+        let mut window = crate::theme::harness().build_ui(move |ui| {
+            inboxes_view(ui, &State::Loaded(sample_inboxes()), &mut false);
         });
         window.run();
         for text in [
@@ -1274,8 +1417,8 @@ mod tests {
             (State::Loading, "Inboxes", "Loading inboxes…"),
             (State::Failed("no network".into()), "Could not load inboxes", "no network"),
         ] {
-            let mut window = Harness::new_ui(move |ui| {
-                inboxes_view(ui, &state, &header(), &mut false);
+            let mut window = crate::theme::harness().build_ui(move |ui| {
+                inboxes_view(ui, &state, &mut false);
             });
             window.run();
             assert_eq!(window.get_by_label(heading).accesskit_node().role(), Role::Heading);
@@ -1331,8 +1474,8 @@ mod tests {
 
     #[test]
     fn the_domains_screen_lists_every_domain_with_its_setup_zone_and_routing() {
-        let mut window = Harness::new_ui(move |ui| {
-            domains_view(ui, &State::Loaded(sample_overview()), &header(), &mut false);
+        let mut window = crate::theme::harness().build_ui(move |ui| {
+            domains_view(ui, &State::Loaded(sample_overview()), &mut false);
         });
         window.run();
         for text in ["Domains", "4 domains, 3 need attention", "Reload"] {
@@ -1372,8 +1515,8 @@ mod tests {
             (State::Loading, "Domains", "Loading domains…"),
             (State::Failed("no network".into()), "Could not load domains", "no network"),
         ] {
-            let mut window = Harness::new_ui(move |ui| {
-                domains_view(ui, &state, &header(), &mut false);
+            let mut window = crate::theme::harness().build_ui(move |ui| {
+                domains_view(ui, &state, &mut false);
             });
             window.run();
             assert_eq!(window.get_by_label(heading).accesskit_node().role(), Role::Heading);
@@ -1383,7 +1526,8 @@ mod tests {
 
     #[test]
     fn the_switcher_starts_on_addresses_and_chooses_inboxes() {
-        let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
+        let mut window =
+            crate::theme::harness().build_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
         window.run();
         window.get_by_label("Addresses");
         window.get_by_label("Inboxes").click();
@@ -1399,7 +1543,8 @@ mod tests {
 
     #[test]
     fn the_switcher_chooses_health_settings_setup_sending_and_send_as() {
-        let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
+        let mut window =
+            crate::theme::harness().build_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
         window.run();
         for (name, screen) in [
             ("Health", Screen::Health),
@@ -1421,18 +1566,20 @@ mod tests {
         listing.rows = (0..60).map(row).collect();
         let mut window = window(State::Loaded(listing));
         window.set_size(egui::vec2(720.0, 420.0)).run();
+        // Reload is above the list: the window's bottom edge is where the list stops showing.
+        let bottom = window.ctx.content_rect().bottom();
         let mut press = |key| {
             window.key_press(key);
             window.run();
             let top = |label| window.get_by_label(label).rect().top();
-            (top("a0@example.com"), top("catch-all"), top("Reload"))
+            (top("a0@example.com"), top("catch-all"))
         };
-        let (start, last, reload) = press(egui::Key::Home);
-        assert!(last > reload, "the list must not fit");
-        let (paged, ..) = press(egui::Key::PageDown);
-        assert!(paged < start - 100.0 && paged > start - reload, "Page Down moved {start} to {paged}");
+        let (start, last) = press(egui::Key::Home);
+        assert!(last > bottom, "the list must not fit");
+        let (paged, _) = press(egui::Key::PageDown);
+        assert!(paged < start - 100.0 && paged > start - bottom, "Page Down moved {start} to {paged}");
         assert_eq!(press(egui::Key::PageUp).0, start);
-        assert!(press(egui::Key::End).1 < reload, "End must show the last row");
+        assert!(press(egui::Key::End).1 < bottom, "End must show the last row");
         assert_eq!(press(egui::Key::Home).0, start);
     }
 
@@ -1503,8 +1650,8 @@ mod tests {
 
     #[test]
     fn reload_is_reported_once_per_click() {
-        let mut window = Harness::new_ui_state(
-            |ui, clicks: &mut u32| *clicks += view(ui, &State::Failed("offline".into()), &header(), &mut false) as u32,
+        let mut window = crate::theme::harness().build_ui_state(
+            |ui, clicks: &mut u32| *clicks += view(ui, &State::Failed("offline".into()), &mut false) as u32,
             0,
         );
         window.get_by_label("Reload").click();
@@ -1514,9 +1661,9 @@ mod tests {
 
     /// The window as the app drives it: Reload starts loading, a test ends it.
     fn app(state: State) -> Harness<'static, (State, bool)> {
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             |ui, (state, refocus): &mut (State, bool)| {
-                if view(ui, state, &header(), refocus) {
+                if view(ui, state, refocus) {
                     *state = State::Loading;
                 }
             },
@@ -1678,6 +1825,10 @@ mod tests {
     fn a_check_never_falls_back_to_the_real_config_or_cloudflare() {
         assert!(args(&["--screenshot", "x.png"]).is_err());
         assert!(args(&["--screenshot", "x.png", "--config", "f"]).is_ok());
+        let screen = args(&["--screenshot", "x.png", "--config", "f", "--screen", "send-as"]);
+        assert_eq!(screen.map(|parsed| parsed.screen), Ok(Some(Screen::SendAs)));
+        assert!(args(&["--screen", "inboxes"]).is_err(), "--screen needs --screenshot");
+        assert!(args(&["--screenshot", "x.png", "--config", "f", "--screen", "wat"]).is_err());
         for api in ["", "https://api.cloudflare.com/client/v4", "http://127.0.0.1:9@example.com/", "http://10.0.0.1:9"]
         {
             assert!(loopback(Some(api.into())).is_err(), "{api}");
@@ -1717,9 +1868,7 @@ mod tests {
         let token = "synthetic-token-7f3a";
         let path = directory.config(&format!("DOMAIN=example.com\nCLOUDFLARE_API_TOKEN={token}\nGDDY_PAT=\n"));
         let header = Header::read(&path);
-        let mut window = Harness::new_ui(move |ui| {
-            view(ui, &State::Loaded(list::tests::parse(list::tests::SAMPLE)), &header, &mut false);
-        });
+        let mut window = crate::theme::harness().build_ui(move |ui| sidebar(ui, &mut Screen::Addresses, &header));
         window.run();
         window.get_by_label(&format!("Configuration file: {}", path.display()));
         for text in ["Cloudflare token: set", "Sending token: not set", "GoDaddy token: not set"] {
@@ -1739,7 +1888,7 @@ mod tests {
     fn question(shown: &[&str], kind: Kind) -> Harness<'static, Option<Answer>> {
         let shown: Vec<String> = shown.iter().map(|line| line.to_string()).collect();
         let mut typed = String::new();
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             move |ui, answer: &mut Option<Answer>| {
                 if let Some(given) = dialog(ui.ctx(), &shown, &kind, &mut typed) {
                     *answer = Some(given);
