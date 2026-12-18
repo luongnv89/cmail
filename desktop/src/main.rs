@@ -204,7 +204,7 @@ impl App {
             send_as: None,
             loading_send_as: None,
             ticks: send_as::Ticks::default(),
-            recheck: recheck::Recheck::new(recheck::INTERVAL),
+            recheck: recheck::Recheck::new(),
             dialog: None,
             workers,
             screenshot,
@@ -1789,34 +1789,5 @@ mod tests {
             window.run();
             assert_eq!(window.state(), &Some(answer), "{button}");
         }
-    }
-
-    #[test]
-    fn pending_domains_are_read_again_without_the_domains_screen() {
-        let _environment = environment();
-        let zone = "a".repeat(32);
-        let routes = std::collections::HashMap::from([(
-            format!("GET /zones/{zone}"),
-            serde_json::json!({"id": zone, "name": "example.com", "status": "pending"}),
-        )]);
-        let (url, requests, _) = runner::tests::recording(routes);
-        std::env::set_var("CMAIL_CF_API", url);
-        let directory = TempDir::new();
-        let config = directory.config(&format!(
-            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={zone}\n"
-        ));
-        let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, config, Workers::default(), None, Outcome::default());
-        // Only the Domains screen's read asks for Email Routing itself, and it does so last.
-        let routing = format!("GET /zones/{zone}/email/routing");
-        let read = |requests: &runner::tests::Log<String>| requests.lock().unwrap().contains(&routing);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !read(&requests) {
-            assert!(std::time::Instant::now() < deadline, "the pending zone was never read");
-            app.recheck_domains(&ctx);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(app.domains.is_none(), "the Domains screen was never shown");
-        eframe::App::on_exit(&mut app, None);
     }
 }

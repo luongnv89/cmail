@@ -110,14 +110,14 @@ this screen.
 Nameserver changes can take 24–48 hours, longer than setup waits. While the app is
 open, whichever screen is shown, it lists the configured domains every minute and
 reads Cloudflare again for each zone that is pending, initializing or not read yet;
-a zone that is active, or that needs attention, is not read again. Each read is a
-GET. When a zone seen pending becomes active, a banner above every screen says so,
-and a screen reader reads it out. **Continue setup for** the domain puts it in the
-Setup screen's form and shows that screen, without starting anything; **Open
-Domains** shows the Domains screen, whose row already has the new status, and
-**Dismiss** clears the banner. What the app has seen is kept in memory only, so a
-domain that became active while the app was closed shows as active, without a
-banner.
+a zone that is active, or that needs attention, is not read again until setup runs
+in the app. Each read is a GET. When a zone seen pending becomes active, a banner
+above every screen says so, and a screen reader reads it out. **Continue setup
+for** the domain puts it in the Setup screen's form and shows that screen, without
+starting anything; **Open Domains** shows the Domains screen, whose row already
+has the new status, and **Dismiss** clears the banner. What the app has seen is
+kept in memory only, so a domain that became active while the app was closed
+shows as active, without a banner.
 
 ## Check it offline
 
