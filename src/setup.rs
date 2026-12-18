@@ -6,7 +6,7 @@
 
 use crate::cloudflare::{account_recovery, nonempty_str, Cf};
 use crate::config::{self, Config, Overrides};
-use crate::context::{Context, Nameservers, SETUP_STEPS};
+use crate::context::{Context, Nameservers, Trail, SETUP_STEPS};
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::find_in_path;
 use crate::godaddy::{self, normalize_nameservers, Io};
@@ -79,6 +79,7 @@ impl Setup {
         } else {
             ctx.done("no external tools needed in manual registrar mode");
         }
+        ctx.check()?;
         ctx.step_of(2, SETUP_STEPS, "Configuration");
         config::ensure_file(ctx, &self.config.path)?;
         let mut config = Config::load(self.config.path, &self.overrides).map_err(Stopped::Unreadable)?;
@@ -109,9 +110,14 @@ impl Setup {
             require(ctx, &mut config, "DOMAIN", "domain you already own, at any registrar (e.g. example.com)", false)?;
         }
         let mut cf = Cf::new(&config)?;
-        ensure_token(ctx, &mut config, &mut cf)?;
+        ctx.check()?;
+        // A token typed for this run is saved once Cloudflare says it is active.
+        let given = self.overrides.token.as_deref().is_some_and(|token| !token.is_empty());
+        ensure_token(ctx, &mut config, &mut cf, given)?;
+        ctx.check()?;
         let (zone, nameservers) = zone_ensure(ctx, &config, &cf)?;
         config.set("CF_ZONE_ID", &zone)?;
+        ctx.check()?;
         if godaddy {
             ctx.reached_nameservers(Nameservers::Update);
             godaddy::set_nameservers(ctx, &config, &nameservers)?;
@@ -119,9 +125,13 @@ impl Setup {
             ctx.reached_nameservers(Nameservers::Manual); // instructions only: cmail never changes delegation here
             manual_delegation(ctx, &config, &cf, &zone)?;
         }
+        ctx.check()?;
         wait_active(ctx, &cf, &zone, &nameservers)?;
+        ctx.check()?;
         email_enable(ctx, &cf, &zone)?;
+        ctx.check()?;
         destination_ensure(ctx, &config, &cf, &zone)?;
+        ctx.check()?;
         rules_ensure(ctx, &config, &cf, &zone)?;
         Ok(config)
     }
@@ -335,6 +345,58 @@ impl Setup {
     }
 }
 
+/// Where a stopped run got to and what to do about it, for recovery guidance. Never holds failed
+/// commands or values: they may contain credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    /// The step the run stopped at, or `startup`.
+    pub step: String,
+    /// What to do about it, starting `Next:`.
+    pub next: String,
+    /// What the run may have done to the domain's nameservers.
+    pub dns: &'static str,
+}
+
+/// How to recover from a run that stopped where `trail` says. It can be read on another thread
+/// while the run is interrupted.
+pub fn recovery(trail: &Trail) -> Recovery {
+    let step = trail.step();
+    let next = if step.starts_with("Dependencies") {
+        "Next: install the missing tool using your OS package manager; check network/sudo access and PATH.".to_string()
+    } else if step.starts_with("Configuration") {
+        "Next: set DOMAIN, DEST_EMAIL and ADDRESSES with cmail config set (a bare domain such as example.com; local parts only, e.g. hello,contact). Keep the config private.".into()
+    } else if step.starts_with("GoDaddy authentication") {
+        let env = std::env::var("GDDY_ENV").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "prod".into());
+        format!("Next: run gddy auth login --env {env} and complete browser consent; replace an expired GDDY_PAT in your config if using a PAT.")
+    } else if step.starts_with("Choose domain") {
+        "Next: check the domain is in the correct GoDaddy account/environment. Check orders before retrying a purchase; set DOMAIN in your config once owned.".into()
+    } else if step.starts_with("Cloudflare API token") {
+        "Next: open https://dash.cloudflare.com/profile/api-tokens. Replace an invalid/expired CLOUDFLARE_API_TOKEN in your config; for network/service errors, fix connectivity before changing the token.".into()
+    } else if step.starts_with("Cloudflare zone:") {
+        "Next: check token Account Resources and Zone Resources at https://dash.cloudflare.com/profile/api-tokens. For account discovery problems, set CF_ACCOUNT_ID from the dashboard in your config; this does not grant permissions.".into()
+    } else if step.starts_with("Registrar nameservers") {
+        "Next: at your domain registrar, replace ALL nameservers with the Cloudflare-assigned ones (Cloudflare > domain > Overview). Copy needed DNS records into Cloudflare and turn off DNSSEC first.".into()
+    } else if step.starts_with("GoDaddy: point") {
+        "Next: open GoDaddy > domain > DNS > Nameservers and compare with Cloudflare > domain > Overview. If an update failed, verify its outcome before retrying.".into()
+    } else if step.starts_with("Waiting for zone activation") {
+        "Next: compare the nameservers at your domain registrar with those on Cloudflare Overview. Wait for propagation (up to 24–48 hours); an API/auth failure is not propagation.".into()
+    } else if step.starts_with("Enable Cloudflare Email Routing") {
+        "Next: open Cloudflare > domain > Email > Email Routing. Check token Zone Settings:Edit and DNS conflicts; do not remove existing mail-provider records blindly.".into()
+    } else if step.starts_with("Destination address:") {
+        "Next: check the destination Inbox/Spam and click Cloudflare's verification link. Resend missing/expired links from Email Routing > Destination addresses; token needs Account > Email Routing Addresses > Edit.".into()
+    } else if step.starts_with("Forwarding addresses") {
+        "Next: open Cloudflare > domain > Email > Email Routing > Routing rules. Check enabled rules point to DEST_EMAIL and token has Zone > Email Routing Rules > Edit. Earlier rules may already exist.".into()
+    } else {
+        "Next: check the error above, configuration file permissions and required tools.".into()
+    };
+    let dns = match trail.nameservers() {
+        Nameservers::Update => "Nameserver step was reached; delegation may already have changed. No rollback was attempted.",
+        Nameservers::Manual => "cmail never changes nameservers in manual registrar mode; only changes you made at your registrar apply. No rollback was attempted.",
+        Nameservers::NotReached => "This run has not attempted a nameserver update. Earlier resources/configuration may have been saved.",
+    };
+    Recovery { step, next, dns }
+}
+
 fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secret: bool) -> Result<()> {
     if !config.get(key).is_empty() {
         return Ok(());
@@ -362,11 +424,12 @@ fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secr
     config.set(key, &value)
 }
 
-fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf) -> Result<()> {
+/// `given`: the token was typed for this run, so it is not in the file yet.
+fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, given: bool) -> Result<()> {
     ctx.step_of(3, SETUP_STEPS, "Cloudflare API token");
     let mut token = config.get("CLOUDFLARE_API_TOKEN").to_string();
     // A token from the file is there already. Writing it back could undo one saved in the meantime.
-    let mut unsaved = std::env::var_os("CLOUDFLARE_API_TOKEN").is_some();
+    let mut unsaved = given || std::env::var_os("CLOUDFLARE_API_TOKEN").is_some();
     loop {
         if !token.is_empty() {
             let response = cf.get(ctx, "/user/tokens/verify")?;
@@ -726,6 +789,7 @@ fn rules_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str) -> R
             ctx.done(&format!("{address} already exists"));
             continue;
         }
+        ctx.check()?;
         let payload = json!({
             "name": format!("fwd {address}"), "enabled": true, "priority": priority,
             "matchers": [{"type": "literal", "field": "to", "value": address}],

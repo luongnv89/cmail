@@ -12,6 +12,10 @@
 //! asking in the core: a screen that offers them asks a Confirm question in its operation before it
 //! starts them, as the Addresses screen does for saving an inbox and the Settings screen does for a
 //! setting. A Confirm answered yes also makes the app wait for the write when it closes.
+//!
+//! While it runs, an operation also shows the step it is at and every line it reported so far, for a
+//! screen that follows a long run such as setup. Stopping it ends a wait at once, and a run that
+//! checks between its steps at the next check.
 
 use crate::addresses::{CHANGE, SAVE, SWITCH};
 use crate::sending::ENABLE;
@@ -94,10 +98,14 @@ pub enum Message<T> {
 struct Shared {
     /// The user approved a question of this operation, so it may be writing.
     approved: AtomicBool,
-    /// Stop waiting: the user asked to, or the window is gone.
+    /// Stop: the user asked to, or the window is gone.
     cancel: AtomicBool,
     /// What a running wait is waiting for.
     waiting: Mutex<Option<String>>,
+    /// The step the operation is at, such as `Step 5 of 9: Registrar nameservers`.
+    step: Mutex<Option<String>>,
+    /// Every line the operation reported so far, questions or not.
+    log: Mutex<Vec<String>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -174,6 +182,17 @@ impl<T> Operation<T> {
         locked(&self.shared.waiting).clone()
     }
 
+    /// The step the operation is at, once it has started one.
+    pub fn step(&self) -> Option<String> {
+        locked(&self.shared.step).clone()
+    }
+
+    /// Every line the operation reported so far, in order.
+    pub fn log(&self) -> Vec<String> {
+        locked(&self.shared.log).clone()
+    }
+
+    /// Stop: a wait ends at once, and a run that checks between its steps stops at the next check.
     pub fn stop_waiting(&self) {
         self.shared.cancel.store(true, Ordering::SeqCst);
     }
@@ -206,7 +225,9 @@ impl<T> Dialogs<T> {
     }
 
     fn line(&self, text: String) {
+        locked(&self.shared.log).push(text.clone());
         locked(&self.lines).push(text);
+        self.window.request_repaint();
     }
 }
 
@@ -267,9 +288,19 @@ impl<T: Send> Prompts for Dialogs<T> {
         self.line(url.to_string());
     }
 
+    fn cancelled(&self) -> bool {
+        self.shared.cancel.load(Ordering::SeqCst)
+    }
+
     fn progress(&self, event: Progress<'_>) {
         match event {
-            Progress::Step { .. } => {}
+            Progress::Step { title, place } => {
+                *locked(&self.shared.step) = Some(match place {
+                    Some((n, total)) => format!("Step {n} of {total}: {title}"),
+                    None => title.to_string(),
+                });
+                self.window.request_repaint();
+            }
             Progress::Waiting(text) => {
                 *locked(&self.shared.waiting) = Some(text.to_string());
                 self.window.request_repaint();
@@ -283,16 +314,16 @@ impl<T: Send> Prompts for Dialogs<T> {
     }
 }
 
-/// How the app names what an error tells the user to do: a screen when it has one (the Addresses
-/// screen for where an address forwards, the Settings screen for a setting, the Sending screen for
-/// enabling sending again), else the command line. Creating the sending token is left to the command
-/// line: the Sending screen needs it set first.
+/// How the app names what an error tells the user to do: a screen when it has one (the Setup screen
+/// for setup, the Addresses screen for where an address forwards, the Settings screen for a
+/// setting, the Sending screen for enabling sending again), else the command line. Creating the
+/// sending token is left to the command line: the Sending screen needs it set first.
 pub struct AppWords;
 
 impl Words for AppWords {
     fn step(&self, step: &Step) -> String {
         match step {
-            Step::Setup | Step::AnswerSetup => "cmail setup in a terminal".into(),
+            Step::Setup | Step::AnswerSetup => "setup on the Setup screen".into(),
             Step::EnableSending => format!("{ENABLE} on the Sending screen"),
             Step::AnswerSending | Step::StartSending => "cmail sending enable in a terminal".into(),
             Step::Settings => "the Settings screen".into(),
@@ -583,6 +614,88 @@ pub mod tests {
         assert_eq!(operation.waiting(), None);
     }
 
+    /// Run frames of nothing until `ready` holds, as a window polls a running operation.
+    fn until(ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "never happened");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_running_operation_shows_its_step_and_every_line_at_once() {
+        let (release, released) = channel::<()>();
+        let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| {
+            ctx.step_of(5, 9, "Registrar nameservers: example.com");
+            ctx.text("Cloudflare assigned these nameservers:\n  alice.ns.cloudflare.com\n");
+            ctx.warn("zone is 'pending'");
+            released.recv().unwrap();
+            Ok(())
+        });
+        until(|| operation.log().len() == 2);
+        assert_eq!(operation.step().as_deref(), Some("Step 5 of 9: Registrar nameservers: example.com"));
+        assert_eq!(
+            operation.log(),
+            ["Cloudflare assigned these nameservers:\n  alice.ns.cloudflare.com", "Warning: zone is 'pending'"]
+        );
+        assert!(operation.poll().is_none(), "the lines are shown before the operation ends");
+        release.send(()).unwrap();
+        // The result still brings the lines reported since the last question, as before.
+        let (result, lines) = done(&operation);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(lines, operation.log());
+    }
+
+    #[test]
+    fn a_stopped_run_ends_at_its_next_check() {
+        let (started, starting) = channel::<()>();
+        let (go, going) = channel::<()>();
+        let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| {
+            ctx.step_of(4, 9, "Cloudflare zone: example.com");
+            let before = ctx.check();
+            started.send(()).unwrap();
+            going.recv().unwrap();
+            before?;
+            ctx.check()
+        });
+        starting.recv().unwrap();
+        operation.stop_waiting();
+        go.send(()).unwrap();
+        let (result, _) = done(&operation);
+        let error = result.expect_err("the run must stop");
+        assert!(matches!(error, Error::Cancelled(_)), "{error:?}");
+        assert_eq!(
+            describe(&error),
+            "stopped after step \"Cloudflare zone: example.com\"; nothing more was sent, and what earlier steps saved is kept"
+        );
+    }
+
+    #[test]
+    fn closing_waits_for_an_approved_run_to_reach_its_next_check() {
+        let workers = Workers::default();
+        let written = Arc::new(AtomicBool::new(false));
+        let writing = Arc::clone(&written);
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| {
+            assert!(ctx.prompts.confirm("Set up example.com?"));
+            while ctx.check().is_ok() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100)); // the step that was running when the window closed
+            writing.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        question(&operation).answer(Answer::Yes);
+        drop(operation); // the window closes
+        let (finished, finishing) = channel();
+        std::thread::spawn(move || {
+            workers.finish();
+            finished.send(()).unwrap();
+        });
+        finishing.recv_timeout(Duration::from_secs(5)).expect("the run never stopped");
+        assert!(written.load(Ordering::SeqCst), "finish returned before the approved run stopped");
+    }
+
     #[test]
     fn lines_without_a_question_after_them_come_with_the_result() {
         let operation = Operation::start(&Workers::default(), &egui::Context::default(), |ctx| {
@@ -598,7 +711,8 @@ pub mod tests {
     #[test]
     fn next_steps_name_what_the_app_has_or_a_terminal_command() {
         for (step, words) in [
-            (Step::Setup, "cmail setup in a terminal"),
+            (Step::Setup, "setup on the Setup screen"),
+            (Step::AnswerSetup, "setup on the Setup screen"),
             (Step::Settings, "the Settings screen"),
             (Step::Set("CF_ZONE_ID"), "CF_ZONE_ID on the Settings screen"),
             (Step::CreateSettings, "cmail config init in a terminal"),

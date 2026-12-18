@@ -3,7 +3,7 @@
 //! Every run gets its own [`Context`], so one process can run several at once. State that belongs
 //! to a run lives here or in the program's [`Prompts`], never in a `static`.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Problem, Result};
 use crate::prompt::{Progress, Prompts, Wait, Waited};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -119,6 +119,19 @@ impl<'a> Context<'a> {
 
     pub fn result(&self, text: &str) {
         self.prompts.progress(Progress::Result(text));
+    }
+
+    /// Stop here with [`Error::Cancelled`] if the user asked to stop. Call it only where stopping
+    /// leaves nothing half done: never between a change and the save that records it.
+    pub fn check(&self) -> Result<()> {
+        if !self.prompts.cancelled() {
+            return Ok(());
+        }
+        let step = self.trail.step();
+        let problem = Problem::new(format!(
+            "stopped after step \"{step}\"; nothing more was sent, and what earlier steps saved is kept"
+        ));
+        Err(Error::Cancelled(problem))
     }
 
     /// Wait `seconds` of a wait that began at `started` and may take `wait_timeout` in all.

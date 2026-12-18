@@ -12,6 +12,7 @@ use cmail::error::Error;
 use cmail::setup::{Setup, Stopped};
 use probe::Probe;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use support::{Answer, Fixture, Scripted};
 
 const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -283,4 +284,146 @@ fn the_plan_asks_nothing_and_changes_nothing() {
     let result = load().run_in(&Context::new(&Scripted::new([])));
     assert!(matches!(result, Err(Stopped::Failed(Error::Usage(_)))), "{result:?}");
     assert_eq!((fixture.requests(), fixture.writes(), fixture.config()), (read, vec![], before));
+}
+
+/// Where a domain without a file of its own gets one, beside the fixture's file.
+fn new_file(fixture: &Fixture) -> PathBuf {
+    fixture.config_path().with_file_name("domains").join("example.com.env")
+}
+
+/// Everything setup needs for a domain without a file, as the desktop app gives it: the token is
+/// only in memory.
+fn given(addresses: &str) -> Overrides {
+    Overrides {
+        domain: Some("example.com".into()),
+        destination: Some("owner@example.net".into()),
+        addresses: Some(addresses.into()),
+        registrar: Some("manual".into()),
+        token: Some("synthetic-token".into()),
+    }
+}
+
+#[test]
+fn the_plan_of_a_domain_without_a_file_uses_the_given_token_and_writes_nothing() {
+    let fixture = empty_account("");
+    let path = new_file(&fixture);
+    let prompts = Scripted::new([]);
+    let plan = Setup::load(path.clone(), given("hello")).unwrap().plan(&Context::new(&prompts)).unwrap();
+    assert_eq!(prompts.transcript(), Vec::<String>::new());
+    assert_eq!((plan.domain.as_str(), plan.destination.as_str()), ("example.com", "owner@example.net"));
+    let states: Vec<_> = plan.actions.iter().map(|action| (action.name.as_str(), action.state.as_str())).collect();
+    assert!(states.contains(&("zone", "planned")) && states.contains(&("hello@example.com", "planned")), "{states:?}");
+    assert!(fixture.requests() > 0, "the plan reads Cloudflare");
+    assert_eq!(fixture.writes(), []);
+    assert!(!path.parent().unwrap().exists(), "no file and no directory for it");
+    assert_eq!(fixture.config(), "");
+
+    // Without the token the plan cannot read Cloudflare: the given one is what it used.
+    let without = Overrides { token: None, ..given("hello") };
+    let result = Setup::load(path.clone(), without).unwrap().plan(&Context::new(&Scripted::new([])));
+    assert!(
+        matches!(&result, Err(Error::Config(problem)) if **problem == *"CLOUDFLARE_API_TOKEN is required"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_given_token_is_saved_once_cloudflare_says_it_is_active() {
+    let fixture = finished_account(json!([rule("hello", "owner@example.net"), rule("contact", "owner@example.net")]));
+    std::fs::write(fixture.config_path(), CONFIG.replace("CLOUDFLARE_API_TOKEN=synthetic-token\n", "")).unwrap();
+    let given = Overrides { token: Some("synthetic-token".into()), ..Overrides::default() };
+    let prompts = Scripted::new([]);
+    Setup::load(fixture.config_path(), given.clone()).unwrap().run_in(&Context::new(&prompts)).unwrap();
+    assert!(prompts.transcript().iter().all(|line| !line.starts_with("ask")));
+    assert!(fixture.config().contains("CLOUDFLARE_API_TOKEN='synthetic-token'\n"), "{}", fixture.config());
+
+    // A given token that is not active is replaced by a pasted one, and only that one is saved.
+    std::fs::write(fixture.config_path(), CONFIG.replace("CLOUDFLARE_API_TOKEN=synthetic-token\n", "")).unwrap();
+    fixture.route_each("GET /user/tokens/verify", [json!({"status": "disabled"}), json!({"status": "active"})]);
+    let prompts = Scripted::new([Answer::Typed("pasted-token")]);
+    Setup::load(fixture.config_path(), given).unwrap().run_in(&Context::new(&prompts)).unwrap();
+    let said = prompts.transcript();
+    assert!(said.contains(&"warn: token is 'disabled' — create an active replacement token".to_string()), "{said:?}");
+    assert!(fixture.config().contains("CLOUDFLARE_API_TOKEN='pasted-token'\n"), "{}", fixture.config());
+}
+
+#[test]
+fn a_stop_between_steps_sends_nothing_more_and_keeps_what_was_saved() {
+    // Asked to stop while the zone is created: the zone is still recorded, then setup stops.
+    let fixture = empty_account(CONFIG);
+    let prompts = Scripted::new([]).stop_after("step: Cloudflare zone: example.com");
+    let ctx = Context::new(&prompts);
+    let result = setup(&fixture, &ctx);
+    let Err(Stopped::Failed(Error::Cancelled(problem))) = result else { panic!("expected a stop, got {result:?}") };
+    assert_eq!(
+        problem.message,
+        "stopped after step \"Cloudflare zone: example.com\"; nothing more was sent, and what earlier steps saved is kept"
+    );
+    assert_eq!(ctx.trail().step(), STEPS[3]);
+    assert_eq!(requests(&fixture.writes()), ["POST /zones"]);
+    assert!(fixture.config().contains(&format!("CF_ZONE_ID='{ZONE}'\n")), "{}", fixture.config());
+    drop(fixture); // one fixture at a time
+
+    // Asked to stop once the first address forwards: the second rule is not sent.
+    let fixture = finished_account(json!([]));
+    let prompts = Scripted::new([]).stop_after("done: hello@example.com -> owner@example.net");
+    let result = setup(&fixture, &Context::new(&prompts));
+    assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
+    assert_eq!(requests(&fixture.writes()), [rules("POST")]);
+    assert_eq!(fixture.writes()[0].1, rule("hello", "owner@example.net"));
+}
+
+#[test]
+fn a_setup_stopped_before_its_token_was_saved_asks_for_it_when_run_again() {
+    let fixture = finished_account(json!([]));
+    let path = new_file(&fixture);
+    let prompts = Scripted::new([]).stop_after("step: Configuration");
+    let result = Setup::load(path.clone(), given("hello,contact")).unwrap().run_in(&Context::new(&prompts));
+    assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
+    assert_eq!(fixture.requests(), 0, "stopped before the token was checked");
+    let saved = Config::saved(path.clone()).unwrap();
+    assert_eq!((saved.get("DOMAIN"), saved.get("DEST_EMAIL")), ("example.com", "owner@example.net"));
+    assert_eq!(saved.get("CLOUDFLARE_API_TOKEN"), "", "a token is saved only once Cloudflare said it is active");
+
+    // Run again on the file alone, as after the program was closed: only the token is asked.
+    let prompts = Scripted::new([Answer::Typed("synthetic-token")]);
+    Setup::load(path.clone(), Overrides::default()).unwrap().run_in(&Context::new(&prompts)).unwrap();
+    let said = prompts.transcript();
+    let questions: Vec<&String> = said.iter().filter(|line| line.starts_with("ask")).collect();
+    assert_eq!(questions, ["ask secret: paste Cloudflare API token"]);
+    assert_eq!(requests(&fixture.writes()), [rules("POST"), rules("POST")]);
+    assert_eq!(Config::saved(path).unwrap().get("CLOUDFLARE_API_TOKEN"), "synthetic-token");
+}
+
+#[test]
+fn a_new_domain_is_set_up_from_given_values_alone() {
+    let fixture = empty_account("");
+    fixture.route_each(&format!("GET /zones/{ZONE}"), ["pending", "pending", "pending", "active"].map(zone));
+    fixture.route_each(&inboxes("GET"), [json!([]), json!([inbox(false)]), json!([inbox(true)])]);
+    let path = new_file(&fixture);
+    let prompts = Scripted::new([]);
+    let config = Setup::load(path.clone(), given("hello,contact")).unwrap().run_in(&Context::new(&prompts)).unwrap();
+
+    let said = prompts.transcript();
+    let steps: Vec<&str> = said.iter().filter_map(|line| line.strip_prefix("step: ")).collect();
+    assert_eq!(steps, STEPS);
+    assert!(said.iter().all(|line| !line.starts_with("ask")), "nothing is asked: {said:?}");
+    assert!(said.iter().all(|line| !line.contains("synthetic-token")), "{said:?}");
+    let enable = format!("POST /zones/{ZONE}/email/routing/dns");
+    assert_eq!(
+        requests(&fixture.writes()),
+        ["POST /zones", enable.as_str(), &inboxes("POST"), &rules("POST"), &rules("POST")]
+    );
+    let saved = std::fs::read_to_string(&path).unwrap();
+    for (key, value) in [
+        ("DOMAIN", "example.com"),
+        ("DEST_EMAIL", "owner@example.net"),
+        ("ADDRESSES", "hello,contact"),
+        ("CLOUDFLARE_API_TOKEN", "synthetic-token"),
+        ("CF_ZONE_ID", ZONE),
+    ] {
+        assert_eq!(config.get(key), value);
+        assert!(saved.contains(&format!("{key}='{value}'\n")), "{saved}");
+    }
+    assert_eq!(fixture.config(), "", "the other file is not changed");
 }
