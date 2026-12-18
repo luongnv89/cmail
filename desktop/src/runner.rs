@@ -14,8 +14,8 @@
 //! setting. A Confirm answered yes also makes the app wait for the write when it closes.
 //!
 //! While it runs, an operation also shows the step it is at and every line it reported so far, for a
-//! screen that follows a long run such as setup. Stopping it ends a wait at once, and a run that
-//! checks between its steps at the next check.
+//! screen that follows a long run such as setup. Stopping it ends a wait at once, a GoDaddy sign-in
+//! with it, and a run that checks between its steps at the next check.
 
 use crate::addresses::{CHANGE, SAVE, SWITCH};
 use crate::sending::ENABLE;
@@ -207,7 +207,8 @@ impl<T> Operation<T> {
         locked(&self.shared.log).clone()
     }
 
-    /// Stop: a wait ends at once, and a run that checks between its steps stops at the next check.
+    /// Stop: a wait ends at once, a GoDaddy sign-in with it, and a run that checks between its
+    /// steps stops at the next check.
     pub fn stop_waiting(&self) {
         self.shared.cancel.store(true, Ordering::SeqCst);
     }

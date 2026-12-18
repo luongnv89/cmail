@@ -5,8 +5,9 @@
 //! creates no file and sends only reads. Start asks first, then runs the nine steps through
 //! [`crate::runner`], with the step and every line on screen as they come, such as the nameservers to
 //! set while setup waits for Cloudflare. Cancel stops the run before its next step, or at once in a
-//! wait; what earlier steps saved is kept. A domain whose file exists is continued instead: setup
-//! runs again on that file, as it was saved, and skips every step that is already done.
+//! wait or a GoDaddy sign-in; what earlier steps saved is kept. A domain whose file exists is
+//! continued instead: setup runs again on that file, as it was saved, and skips every step that is
+//! already done.
 //!
 //! The file is the one `cmail setup --domain` would use, beside the app's own file. A new domain is
 //! at any registrar, whose nameservers the user changes, or at GoDaddy: [`crate::godaddy`] then

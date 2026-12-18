@@ -25,7 +25,8 @@ pub enum Io {
 }
 
 /// Run `gddy ARGS --timeout Ns` with GDDY_ENV and GDDY_PAT exported; gddy is found with
-/// [`find_tool`]. Login waits up to --wait-timeout; everything else uses --timeout.
+/// [`find_tool`]. Login waits up to --wait-timeout; everything else uses --timeout. A login wait
+/// the user stops ends gddy at once; every other call runs to its end.
 pub fn gddy(ctx: &Context<'_>, config: &Config, args: &[&str], io: Io) -> (bool, String) {
     let Some(program) = find_tool(ctx, "gddy") else { return (false, String::new()) };
     let login = args.len() >= 2 && args[0] == "auth" && args[1] == "login";
@@ -44,7 +45,7 @@ pub fn gddy(ctx: &Context<'_>, config: &Config, args: &[&str], io: Io) -> (bool,
         }
     }
     if ctx.capture_tool_output {
-        return run_captured(ctx, &mut command, io);
+        return run_captured(ctx, &mut command, io, login);
     }
     let (stdout, stderr) = match io {
         Io::Capture => (Stdio::piped(), Stdio::null()),
@@ -64,7 +65,11 @@ pub fn gddy(ctx: &Context<'_>, config: &Config, args: &[&str], io: Io) -> (bool,
 /// It ends once gddy has exited, not when its output ends: a program gddy leaves running, such as
 /// a browser it opened, can hold the output open long after. What comes within [`AFTER_EXIT`] of
 /// the exit is still taken; the readers are left to finish on their own.
-fn run_captured(ctx: &Context<'_>, command: &mut Command, io: Io) -> (bool, String) {
+///
+/// `cancellable` marks a wait that changes nothing, such as the sign-in: when the user stops the
+/// run, gddy is killed and reaped at once instead of waiting out its timeout. A call that changes
+/// something, such as a purchase, is never killed mid-flight.
+fn run_captured(ctx: &Context<'_>, command: &mut Command, io: Io, cancellable: bool) -> (bool, String) {
     let (stdout, stderr) = match io {
         Io::Capture => (Stdio::piped(), Stdio::null()),
         Io::CaptureShowErrors | Io::ToStderr => (Stdio::piped(), Stdio::piped()),
@@ -88,6 +93,12 @@ fn run_captured(ctx: &Context<'_>, command: &mut Command, io: Io) -> (bool, Stri
     drop(send);
     let (mut captured, mut exited, mut until) = (Vec::new(), None, None);
     loop {
+        if cancellable && ctx.prompts.cancelled() {
+            // The user stopped the wait: end gddy now rather than wait out its timeout.
+            let _ = child.kill();
+            let _ = child.wait();
+            return (false, String::from_utf8_lossy(&captured).into_owned());
+        }
         let wait = until.map_or(POLL, |until: Instant| until.saturating_duration_since(Instant::now()).min(POLL));
         match received.recv_timeout(wait) {
             Ok(Output::Line(line)) => ctx.note(&line),
@@ -160,13 +171,16 @@ pub fn auth_available(ctx: &Context<'_>, config: &Config) -> bool {
 pub fn ensure_auth(ctx: &Context<'_>, config: &Config) -> Result<()> {
     let env = config.get("GDDY_ENV").to_string();
     ctx.step(&format!("GoDaddy authentication ({env})"));
+    ctx.check()?;
     if !config.get("GDDY_PAT").is_empty() {
         ctx.done("GDDY_PAT set — using PAT");
         return Ok(());
     }
     if !auth_available(ctx, config) {
         ctx.info("no valid credential — starting OAuth (a browser window will open)");
+        ctx.check()?;
         let (ok, _) = gddy(ctx, config, &["auth", "login", "--env", &env], Io::ToStderr);
+        ctx.check()?;
         if !ok {
             return die(Problem::new("gddy auth login failed")
                 .next(" — ", format!("check network/browser access and the correct GoDaddy account; retry gddy auth login --env {env}, then re-run "))
@@ -390,6 +404,38 @@ pub fn set_nameservers(ctx: &Context<'_>, config: &Config, nameservers: &[String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt::{Progress, Prompts, Wait, Waited};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Prompts that answer nothing and read a cancel flag the test sets, as the app does.
+    struct Stop(Arc<AtomicBool>);
+
+    impl Prompts for Stop {
+        fn confirm(&self, _: &str) -> bool {
+            false
+        }
+        fn type_phrase(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn choose(&self, _: &str, _: &[String]) -> Option<usize> {
+            None
+        }
+        fn ask(&self, _: &str, _: bool) -> Option<String> {
+            None
+        }
+        fn pause(&self) -> bool {
+            false
+        }
+        fn wait(&self, _: &Wait<'_>) -> Waited {
+            Waited::Elapsed
+        }
+        fn open_link(&self, _: &str) {}
+        fn progress(&self, _: Progress<'_>) {}
+        fn cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
 
     #[test]
     fn nameserver_normalization() {
@@ -398,5 +444,31 @@ mod tests {
         assert_eq!(got, Some(vec!["alice.ns.cloudflare.com".into(), "bob.ns.cloudflare.com".into()]));
         assert_eq!(current_nameservers(r#"{"data":{"nameServers":[]}}"#), None);
         assert_eq!(current_nameservers("not json"), None);
+    }
+
+    #[test]
+    fn a_cancelled_sign_in_wait_ends_gddy_at_once() {
+        let stopped = Arc::new(AtomicBool::new(true));
+        let stop = Stop(Arc::clone(&stopped));
+        let ctx = Context::new(&stop);
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 30");
+        let started = Instant::now();
+        let (ok, _) = run_captured(&ctx, &mut command, Io::Capture, true);
+        assert!(!ok, "a killed sign-in did not succeed");
+        assert!(started.elapsed() < Duration::from_secs(5), "the kill took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_call_that_changes_something_runs_to_its_end_even_when_cancelled() {
+        let stopped = Arc::new(AtomicBool::new(true));
+        let stop = Stop(Arc::clone(&stopped));
+        let ctx = Context::new(&stop);
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 1");
+        let started = Instant::now();
+        let (ok, _) = run_captured(&ctx, &mut command, Io::Capture, false);
+        assert!(ok, "a call that changes something is never killed mid-flight");
+        assert!(started.elapsed() >= Duration::from_secs(1), "the call was cut short at {:?}", started.elapsed());
     }
 }
