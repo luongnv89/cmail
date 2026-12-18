@@ -218,7 +218,7 @@ impl Wizard {
         if !self.busy() {
             (self.domain, self.filled, self.problem) = (domain.to_string(), true, None);
             if focus {
-                self.refocus = Some(false);
+                self.refocus = Some(Pressed::Run);
             }
         }
     }
@@ -905,6 +905,8 @@ pub mod tests {
         domain_file(&config, "seventh.example", &settings("other.example", "invalid-token"));
         let own = config.with_file_name("domains").join("example.com.env");
         let mut window = open(&config, "active");
+        // Tall enough for the registrar choice, the token choices and the problem below the buttons.
+        window.set_size(egui::vec2(720.0, 600.0));
         window.state_mut().wizard.domain = "example.com".into();
         window.run();
         type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
