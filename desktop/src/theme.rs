@@ -27,6 +27,9 @@ pub const WARNING: Color32 = Color32::from_rgb(0xB4, 0x53, 0x09);
 pub const LINE: Color32 = Color32::from_rgb(0xCB, 0xCE, 0xD2);
 /// The highlight behind selected text: the gray at 25% on white, under black text at 14:1.
 const SELECTION: Color32 = Color32::from_rgb(0xDA, 0xDC, 0xDF);
+/// The highlight behind selected text on the black banner: under white text at 7.6:1, and
+/// 2.8:1 against the black band so the selection still shows.
+const SELECTION_ON_BLACK: Color32 = Color32::from_rgb(0x4B, 0x55, 0x63);
 
 /// One radius for buttons, fields, menus and dialogs.
 pub const RADIUS: u8 = 6;
@@ -300,6 +303,8 @@ pub fn invert(ui: &mut egui::Ui) {
         state.bg_stroke.color = SURFACE;
         state.fg_stroke.color = SURFACE;
     }
+    // Selected text is drawn in the selection stroke colour over its fill: white on a dark gray.
+    visuals.selection.bg_fill = SELECTION_ON_BLACK;
     visuals.selection.stroke.color = SURFACE;
 }
 
@@ -318,6 +323,44 @@ pub fn row_line(ui: &egui::Ui, below: f32, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WCAG 2 contrast ratio of two opaque colours.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        fn luminance(c: Color32) -> f32 {
+            let channel = |v: u8| {
+                let s = f32::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        }
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn selected_text_on_the_banner_keeps_its_contrast() {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let sink = seen.clone();
+        let mut harness = harness().build_ui(move |ui| {
+            invert(ui);
+            *sink.borrow_mut() = Some(ui.visuals().selection);
+        });
+        harness.run();
+        let selection = seen.borrow().expect("the banner was drawn");
+        let ratio = contrast(selection.stroke.color, selection.bg_fill);
+        assert!(ratio >= 4.5, "selected banner text is {ratio:.2}:1");
+        assert_ne!(selection.bg_fill, TEXT, "the selection must show on the black band");
+    }
+
+    #[test]
+    fn selected_text_on_white_keeps_its_contrast() {
+        let ratio = contrast(TEXT, SELECTION);
+        assert!(ratio >= 4.5, "selected text is {ratio:.2}:1");
+    }
 
     #[test]
     fn a_status_takes_its_tone_from_its_first_words() {
