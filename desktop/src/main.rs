@@ -930,7 +930,13 @@ fn send_as_view(
     ticks: &mut send_as::Ticks,
 ) -> bool {
     let words = Words { loading: ("Send as", "Loading the guide…"), failed: "Could not load the guide" };
-    screen(
+    // The January 2027 notice shows in every state, so a guide that fails to load still tells the
+    // user Gmail Send as is going away; loaded, it sits above the first step as before.
+    let notice = |ui: &mut egui::Ui| {
+        ui.label(theme::strong(send_as::NOTICE));
+        ui.add_space(8.0);
+    };
+    let reload = screen(
         ui,
         state,
         refocus,
@@ -938,11 +944,16 @@ fn send_as_view(
         |loaded| ("Send as".into(), send_as::summary(loaded)),
         |ui, loaded| {
             egui::ScrollArea::both().show(ui, |ui| {
+                notice(ui);
                 send_as::view(ui, loaded, ticks);
                 scroll_with_keys(ui);
             });
         },
-    )
+    );
+    if !matches!(state, State::Loaded(_)) {
+        notice(ui);
+    }
+    reload
 }
 
 /// Draw the Domains screen; true when the user asked to reload.
