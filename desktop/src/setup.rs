@@ -98,11 +98,19 @@ pub struct Wizard {
     outcome: Option<Outcome>,
     /// Why the form cannot be used as it is.
     problem: Option<String>,
-    /// Preview (true) or Start (false) had the keyboard focus when pressed. egui drops it once the
-    /// form is off: Cancel takes it while setup runs, and the button gets it back when setup ends.
-    refocus: Option<bool>,
+    /// The button that had the keyboard focus when pressed. egui drops it once the form is off:
+    /// Cancel takes it while the operation runs, and the button gets it back when it ends.
+    refocus: Option<Pressed>,
     /// A question is on screen: it keeps the keyboard focus.
     asking: bool,
+}
+
+/// A button of the form that starts an operation.
+#[derive(Clone, Copy, PartialEq)]
+enum Pressed {
+    Preview,
+    Run,
+    Choose,
 }
 
 impl Default for Wizard {
@@ -309,7 +317,8 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
     let busy = wizard.busy();
     let continuing = target.is_some_and(|target| target.continuing);
     let token_saved = target.is_some_and(|target| target.token_saved);
-    let (mut pressed, mut choose) = (None, false);
+    let (mut pressed, mut choose) = (None, None);
+    let back = wizard.refocus.take_if(|_| !busy);
     ui.add_enabled_ui(!busy, |ui| {
         if !continuing {
             ui.label("Where the domain is registered");
@@ -319,7 +328,11 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
         field(ui, "Domain", &mut wizard.domain, "example.com", false);
         if wizard.godaddy && !continuing {
             ui.label("Signs in to GoDaddy, then lists your domains. A new name is bought only once you approve its price and type it.");
-            choose = ui.button(CHOOSE).clicked();
+            let button = ui.button(CHOOSE);
+            if back == Some(Pressed::Choose) {
+                button.request_focus();
+            }
+            choose = button.clicked().then(|| button.has_focus());
         }
         if continuing {
             let saved = target.and_then(|target| Config::saved(target.path.clone()).ok());
@@ -343,9 +356,10 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
         ui.horizontal(|ui| {
             let preview = ui.button(PREVIEW);
             let run = ui.button(if continuing { CONTINUE } else { START });
-            if let Some(back) = wizard.refocus.take_if(|_| !busy) {
-                let button = if back { &preview } else { &run };
-                button.request_focus();
+            match back {
+                Some(Pressed::Preview) => preview.request_focus(),
+                Some(Pressed::Run) => run.request_focus(),
+                _ => {}
             }
             for (button, is_preview) in [(&preview, true), (&run, false)] {
                 if button.clicked() {
@@ -373,15 +387,16 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
         let label = ui.label(problem);
         ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
     }
-    if choose {
+    if let Some(focused) = choose {
         wizard.problem = None;
+        wizard.refocus = focused.then_some(Pressed::Choose);
         return Some(Action::Choose(config.to_path_buf()));
     }
     let (preview, focused) = pressed?;
     match wizard.request(config, preview) {
         Ok(action) => {
             wizard.problem = None;
-            wizard.refocus = focused.then_some(preview);
+            wizard.refocus = focused.then_some(if preview { Pressed::Preview } else { Pressed::Run });
             Some(action)
         }
         Err(problem) => {

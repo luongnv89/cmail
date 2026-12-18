@@ -283,6 +283,23 @@ esac
     }
 
     #[test]
+    fn a_choice_started_from_the_keyboard_gives_the_focus_back_to_its_button() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, _) = opened(&directory, &config);
+        window.get_by_label(GODADDY).click();
+        window.run();
+        window.get_by_label(CHOOSE).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle_until(&mut window, |window| window.dialog.is_some());
+        reply(&mut window, "Cancel");
+        settle_until(&mut window, |window| !window.wizard.busy());
+        window.get_by_label("No GoDaddy domain chosen: cancelled — no domain was chosen and nothing was bought");
+        assert!(window.get_by_label(CHOOSE).is_focused(), "the button pressed gets the focus back");
+    }
+
+    #[test]
     fn a_stop_during_sign_in_ends_before_the_domains_are_listed() {
         let _environment = crate::tests::environment();
         let directory = TempDir::new();
