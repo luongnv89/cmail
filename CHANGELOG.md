@@ -13,8 +13,10 @@
   step.
   Headings use Source Serif 4 Display and the rest IBM Plex Sans and Mono, built
   into the app under the SIL Open Font License (0.9 MB). The window opens at
-  1040×680 and still works at 720×420. `cmail-app --screenshot FILE --screen
-  NAME` saves any screen, for checks.
+  1040×680 and still works at 720×420. `CMAIL_CF_API=http://127.0.0.1:PORT
+  cmail-app --config FILE --screenshot FILE --screen NAME` saves any screen,
+  for checks; --config and the loopback CMAIL_CF_API are required, so a check
+  never reaches your real config or Cloudflare.
 
 - The desktop app's Setup screen sets up domains at GoDaddy (#96). Pick
   GoDaddy as the registrar, then **Choose GoDaddy domain**: the app signs in
