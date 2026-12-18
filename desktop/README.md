@@ -65,7 +65,12 @@ version and static Linux builds do not change.
 The window follows the cmail website: black text on white, one gray for what is
 secondary, and green only beside the screen shown. A sidebar groups the eight screens
 by task (Receive mail, Your domains, Send mail, This app); each screen opens with a
-serif heading, its status and **Reload** on the right, above a black line. Headings
+serif heading, its status and **Reload** on the right, above a black line. In the
+tables a status that failed or is blocked is red, one waiting on you or on Cloudflare
+amber, and one that is off or not set gray; the word says the same, so colour is never
+the only cue. Addresses and setting names are in monospace, and each screen's main
+action (Start setup, Enable sending, Send test message, Save, Yes) is the one black
+button; while setup runs, its nine steps also show as a strip of segments. Headings
 use Source Serif 4 Display, the rest IBM Plex Sans, and commands and records IBM Plex
 Mono. All three are under the SIL Open Font License and built into the app
 ([`assets/fonts`](assets/fonts)), so it looks the same on every system; they add

@@ -178,6 +178,89 @@ fn visuals() -> Visuals {
     visuals
 }
 
+/// How a status reads. Colour is never the only cue: the word itself says the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tone {
+    /// Done or fine: black, like the text around it.
+    Plain,
+    /// Off, empty or not read: gray.
+    Quiet,
+    /// Waiting on the user or on Cloudflare: amber text.
+    Warn,
+    /// Failed or blocked: red text.
+    Bad,
+}
+
+impl Tone {
+    pub fn color(self) -> Color32 {
+        match self {
+            Tone::Plain => TEXT,
+            Tone::Quiet => MUTED,
+            Tone::Warn => WARNING,
+            Tone::Bad => DANGER,
+        }
+    }
+}
+
+/// The tone of a status as the core words it: "fail: …", "pending", "disabled (ready)", "not set".
+/// The first word, or the first two for "not …" and "could not …", decides; a word not listed
+/// here is plain.
+pub fn tone_of(status: &str) -> Tone {
+    let head = status.split([':', '(']).next().unwrap_or_default().trim();
+    match head {
+        "fail" | "failed" | "blocked" | "invalid" | "could not read" => Tone::Bad,
+        "warn" | "pending" | "initializing" | "incomplete" | "unverified" | "unregistered" | "manual" => Tone::Warn,
+        "disabled" | "not configured" | "not read" | "not set" | "unused" | "skipped" | "nothing" | "no address" => {
+            Tone::Quiet
+        }
+        _ => Tone::Plain,
+    }
+}
+
+/// A status in its tone, for a table cell or a line.
+pub fn toned(status: impl Into<String>) -> RichText {
+    let status = status.into();
+    let tone = tone_of(&status);
+    RichText::new(status).color(tone.color())
+}
+
+/// What one copies, such as an address or a setting's name, in Plex Mono.
+pub fn mono(text: impl Into<String>) -> RichText {
+    RichText::new(text).text_style(TextStyle::Monospace).color(TEXT)
+}
+
+/// `text` laid out to wrap at `width`, as a table cell that must not push the next column away.
+pub fn wrapped(ui: &egui::Ui, text: impl Into<egui::WidgetText>, width: f32) -> Arc<egui::Galley> {
+    text.into().into_galley(ui, Some(egui::TextWrapMode::Wrap), width, TextStyle::Body)
+}
+
+/// The width `text` takes on one line.
+pub fn width(ui: &egui::Ui, text: impl Into<egui::WidgetText>) -> f32 {
+    wrapped(ui, text, f32::INFINITY).size().x
+}
+
+/// Setup's nine steps as a strip of segments: done ones black, the one running green, the rest
+/// light. The status line above it says the same in words, so the strip adds no text of its own.
+pub fn steps(ui: &mut egui::Ui, current: usize, total: usize) {
+    let (gap, height) = (4.0, 4.0);
+    let width = ui.available_width().min(480.0);
+    // Painted into space, not allocated as a widget: the strip comes and goes with a run, and the
+    // widgets after it must keep their ids, and with them the keyboard focus.
+    let rect = egui::Rect::from_min_size(ui.cursor().min + egui::vec2(0.0, 4.0), egui::vec2(width, height));
+    ui.add_space(height + 8.0);
+    let segment = (width - gap * (total as f32 - 1.0)) / total as f32;
+    for index in 0..total {
+        let left = rect.left() + index as f32 * (segment + gap);
+        let cell = egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(segment, height));
+        let color = match (index + 1).cmp(&current) {
+            std::cmp::Ordering::Less => TEXT,
+            std::cmp::Ordering::Equal => ACCENT,
+            std::cmp::Ordering::Greater => LINE,
+        };
+        ui.painter().rect_filled(cell, 1.0, color);
+    }
+}
+
 /// A test window that draws with this theme, as the app does, so tests see the fonts it ships.
 #[cfg(test)]
 pub fn harness<State>() -> egui_kittest::HarnessBuilder<State> {
@@ -186,7 +269,13 @@ pub fn harness<State>() -> egui_kittest::HarnessBuilder<State> {
 
 /// The main action of a screen or dialog: black, with white text. Everything else is outlined.
 pub fn primary(ui: &mut egui::Ui, text: &str) -> Response {
-    let response = ui.add(egui::Button::new(RichText::new(text).font(semibold(13.0)).color(SURFACE)).fill(TEXT));
+    primary_enabled(ui, true, text)
+}
+
+/// [`primary`], greyed out and inert unless `enabled`.
+pub fn primary_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> Response {
+    let button = egui::Button::new(RichText::new(text).font(semibold(13.0)).color(SURFACE)).fill(TEXT);
+    let response = ui.add_enabled(enabled, button);
     // A border on a black fill does not show: hover, focus and press draw the 2 px ring 3 px outside.
     if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
         let ring = response.rect.expand(3.0);
@@ -224,4 +313,31 @@ pub fn row_line(ui: &egui::Ui, below: f32, color: Color32) {
     let y = below + ui.spacing().item_spacing.y / 2.0;
     let x = ui.max_rect().x_range();
     ui.painter().hline(x, y, Stroke::new(1.0, color));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_takes_its_tone_from_its_first_words() {
+        let cases = [
+            ("fail: Cloudflare token check failed", Tone::Bad),
+            ("blocked: CF_ZONE_ID is not set.", Tone::Bad),
+            ("could not read", Tone::Bad),
+            ("pending", Tone::Warn),
+            ("unverified", Tone::Warn),
+            ("manual: _dmarc.example.com is missing", Tone::Warn),
+            ("disabled (ready)", Tone::Quiet),
+            ("not set", Tone::Quiet),
+            ("not configured", Tone::Quiet),
+            ("pass: configuration ready", Tone::Plain),
+            ("enabled", Tone::Plain),
+            ("active", Tone::Plain),
+            ("contact@example.com (disabled)", Tone::Plain),
+        ];
+        for (status, tone) in cases {
+            assert_eq!(tone_of(status), tone, "{status}");
+        }
+    }
 }

@@ -394,7 +394,7 @@ impl Form<'_> {
         ui.add_space(4.0);
         let refused = refused(plan);
         let ready = refused.is_none() && !self.busy && self.planned == *self.choice;
-        let enable = ui.add_enabled(ready, egui::Button::new(ENABLE));
+        let enable = crate::theme::primary_enabled(ui, ready, ENABLE);
         // Once sending is enabled, Enable sending stays off: the keyboard goes to the next step instead.
         let send_focus = match self.ended {
             Some(ENABLE) if ready => {
@@ -450,7 +450,7 @@ impl Form<'_> {
             let field = egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY);
             ui.add(field).labelled_by(label.id);
         }
-        let send = ui.add_enabled(!self.busy, egui::Button::new(SEND));
+        let send = crate::theme::primary_enabled(ui, !self.busy, SEND);
         if focus {
             send.request_focus();
         }
@@ -522,8 +522,8 @@ fn table(ui: &mut egui::Ui, checks: &[Check]) {
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, check) in checks.iter().enumerate() {
             let result = format!("{}: {}", check.state, check.message);
-            let cells =
-                [check.name.as_str().into(), wrapped(ui, &result, rest).into(), wrapped(ui, &check.next, rest).into()];
+            let result = crate::theme::wrapped(ui, crate::theme::toned(result), rest).into();
+            let cells = [check.name.as_str().into(), result, wrapped(ui, &check.next, rest).into()];
             crate::table_row(ui, index + 1, Role::Cell, cells);
         }
     });

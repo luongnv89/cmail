@@ -1075,7 +1075,9 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
         egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
     };
     let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
-    let addresses = listing.rows.iter().map(|row| width(&row.address)).fold(width("catch-all"), f32::max);
+    // Addresses are set in Plex Mono, so they are measured in it too.
+    let mono = |text: &str| theme::width(ui, theme::mono(text));
+    let addresses = listing.rows.iter().map(|row| mono(&row.address)).fold(mono("catch-all"), f32::max);
     let target_width = (ui.available_width() - addresses - width("not configured") - 2.0 * 24.0).max(120.0);
     egui::Grid::new("addresses").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
         // A title row, each address, then the catch-all, configured or not.
@@ -1091,10 +1093,12 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
         for (index, row) in listing.rows.iter().chain(&listing.catch_all).enumerate() {
             let status = if row.enabled { "enabled" } else { "disabled" };
             let target = wrapped(ui, &row.target, target_width).into();
-            table_row(ui, index + 1, Role::Cell, [row.address.as_str().into(), target, status.into()]);
+            let cells = [theme::mono(&row.address).into(), target, theme::toned(status).into()];
+            table_row(ui, index + 1, Role::Cell, cells);
         }
         if listing.catch_all.is_none() {
-            table_row(ui, rows - 1, Role::Cell, ["catch-all".into(), "".into(), "not configured".into()]);
+            let cells = [theme::mono("catch-all").into(), "".into(), theme::toned("not configured").into()];
+            table_row(ui, rows - 1, Role::Cell, cells);
         }
     });
 }

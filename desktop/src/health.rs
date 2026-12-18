@@ -108,7 +108,8 @@ pub fn view(ui: &mut egui::Ui, health: &Health, offline: &mut Offline) -> bool {
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, check) in health.checks.iter().enumerate() {
             let next = wrapped(ui, &check.next, next_width).into();
-            crate::table_row(ui, index + 1, Role::Cell, [check.name.into(), result(check).into(), next]);
+            let result = crate::theme::toned(result(check)).into();
+            crate::table_row(ui, index + 1, Role::Cell, [check.name.into(), result, next]);
         }
     });
     turned

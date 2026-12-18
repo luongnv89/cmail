@@ -235,14 +235,18 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
                 let refocus = form.refocus && form.opened == Some(setting.key);
                 // After Cancel the button is scrolled to; when a change ends, its outcome is instead.
                 let scroll = refocus && !form.reveal;
-                let value: egui::WidgetText = wrapped(ui, &setting.shown, value_width).into();
+                // A value is no status: only "not set" reads differently, in gray.
+                let tone =
+                    if setting.shown == "not set" { crate::theme::Tone::Quiet } else { crate::theme::Tone::Plain };
+                let value = egui::RichText::new(setting.shown.as_str()).color(tone.color());
+                let value: egui::WidgetText = crate::theme::wrapped(ui, value, value_width).into();
                 let mut clicked = false;
                 row(
                     ui,
                     index + 1,
                     Role::Cell,
                     [
-                        Box::new(|ui: &mut egui::Ui| ui.label(setting.key))
+                        Box::new(|ui: &mut egui::Ui| ui.label(crate::theme::mono(setting.key)))
                             as Box<dyn FnOnce(&mut egui::Ui) -> egui::Response>,
                         Box::new(|ui: &mut egui::Ui| ui.label(value)),
                         Box::new(|ui: &mut egui::Ui| {
@@ -353,7 +357,8 @@ fn change(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<Act
         ui.ctx().accesskit_node_builder(field.id, |node| node.set_description(refusal.as_str()));
     }
     let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    let (save, cancel) = ui.horizontal(|ui| (ui.button("Save").clicked(), ui.button("Cancel").clicked())).inner;
+    let (save, cancel) =
+        ui.horizontal(|ui| (crate::theme::primary(ui, "Save").clicked(), ui.button("Cancel").clicked())).inner;
     if cancel {
         form.editing = None;
         form.refocus = true;
@@ -388,6 +393,8 @@ fn row<F: FnOnce(&mut egui::Ui) -> egui::Response>(ui: &mut egui::Ui, index: usi
         });
         bounds = bounds.union(cell.rect);
     }
+    let line = if role == Role::ColumnHeader { crate::theme::TEXT } else { crate::theme::LINE };
+    crate::theme::row_line(ui, bounds.max.y, line);
     ui.ctx().accesskit_node_builder(row, |node| {
         node.set_row_index(index);
         node.set_bounds(egui::accesskit::Rect::new(

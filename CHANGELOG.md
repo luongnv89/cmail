@@ -6,6 +6,9 @@
   for what is secondary, and green only beside the screen shown. A sidebar groups
   the eight screens by task and names the configuration file and which tokens it
   sets; each screen opens with its heading, its status and Reload on the right.
+  Statuses are coloured by what they need (red failed, amber waiting, gray off),
+  the main action of a screen is the one black button, and setup's nine steps show
+  as a strip while it runs.
   Headings use Source Serif 4 Display and the rest IBM Plex Sans and Mono, built
   into the app under the SIL Open Font License (0.9 MB). The window opens at
   1040×680 and still works at 720×420. `cmail-app --screenshot FILE --screen
