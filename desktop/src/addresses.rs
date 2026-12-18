@@ -259,7 +259,7 @@ pub(crate) fn run(ctx: &Context<'_>, path: PathBuf, change: Change) -> Result<Re
 }
 
 /// How the core's messages name cmail: run on this file, so a command they give works in a terminal.
-fn program(path: &Path) -> String {
+pub(crate) fn program(path: &Path) -> String {
     if path == config::default_path() {
         return "cmail".into();
     }
