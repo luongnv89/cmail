@@ -1,7 +1,7 @@
 //! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them,
 //! the inboxes of every configured domain by Cloudflare account, an overview of every configured
-//! domain, the checks of `cmail doctor`, and the settings, which it changes as `cmail config set`
-//! does.
+//! domain, the checks of `cmail doctor`, the settings, which it changes as `cmail config set`
+//! does, and setup of a domain, as `cmail setup` does it.
 //!
 //! It links the cmail core and uses only its configuration file and the domain files beside it.
 //! Every core operation runs
@@ -16,6 +16,7 @@ mod list;
 mod parity;
 mod runner;
 mod settings;
+mod setup;
 mod startup;
 
 use cmail::config::{self, Config};
@@ -35,8 +36,9 @@ const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
 Shows the addresses of the domain in your cmail configuration file, the inboxes
 of every configured domain by Cloudflare account, every configured domain with
 its setup, zone and Email Routing, the checks of cmail doctor, and the settings,
-which you can change there. Settings exported in the environment, such as
-DOMAIN, are ignored: only the files count.
+which you can change there. The Setup screen sets up receiving for a domain at
+any registrar, as cmail setup does. Settings exported in the environment, such
+as DOMAIN, are ignored: only the files count.
 
   --config FILE      configuration file (default: ~/.config/cmail/.env)
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
@@ -110,6 +112,7 @@ enum Screen {
     Domains,
     Health,
     Settings,
+    Setup,
 }
 
 /// How a --screenshot run ended; None until it has.
@@ -141,6 +144,8 @@ struct App {
     loading_settings: Option<Operation<Settings>>,
     /// What has been typed on the Settings screen.
     form: settings::Form,
+    /// The Setup screen's form and the setup in progress.
+    setup: setup::Wizard,
     /// The question on screen and what has been typed into it.
     dialog: Option<(Question, String)>,
     workers: Workers,
@@ -176,6 +181,7 @@ impl App {
             settings: None,
             loading_settings: None,
             form: settings::Form::default(),
+            setup: setup::Wizard::default(),
             dialog: None,
             workers,
             screenshot,
@@ -244,6 +250,7 @@ impl App {
             Screen::Domains => self.loading_domains.is_some(),
             Screen::Health => self.loading_health.is_some(),
             Screen::Settings => self.loading_settings.is_some(),
+            Screen::Setup => self.setup.busy(),
         }
     }
 }
@@ -289,6 +296,19 @@ impl eframe::App for App {
         if let Some(answer) = finished(&mut self.loading_health, &mut self.dialog) {
             self.health = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
+        if self.setup.finished(&mut self.dialog) {
+            // Setup changed a file and Cloudflare: the other screens load again when next shown.
+            self.header = Header::read(&self.config);
+            if self.loading_inboxes.is_none() {
+                self.inboxes = None;
+            }
+            if self.loading_domains.is_none() {
+                self.domains = None;
+            }
+            if self.loading_health.is_none() {
+                self.health = None;
+            }
+        }
         if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
             self.header = Header::read(&self.config);
             if let Ok(settings) = &answer {
@@ -319,6 +339,7 @@ impl eframe::App for App {
             Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
             Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
             Screen::Settings => self.loading_settings.as_ref().and_then(Operation::waiting),
+            Screen::Setup => self.setup.waiting(),
         };
         let mut screen = self.screen;
         let mut change = None;
@@ -350,6 +371,12 @@ impl eframe::App for App {
                         change = asked;
                         reload
                     }
+                    Screen::Setup => {
+                        if let Some(action) = setup::view(ui, &mut self.setup, &self.config) {
+                            self.setup.start(&self.workers, ui.ctx(), action);
+                        }
+                        false // nothing to reload
+                    }
                 };
                 let stop = waiting.is_some_and(|text| {
                     ui.label(text);
@@ -368,6 +395,7 @@ impl eframe::App for App {
                 Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
                 Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
                 Screen::Settings => self.loading_settings.iter().for_each(Operation::stop_waiting),
+                Screen::Setup => self.setup.stop_waiting(),
             }
         }
         self.screen = screen;
@@ -386,6 +414,7 @@ impl eframe::App for App {
                 Screen::Domains => self.load_domains(ui.ctx()),
                 Screen::Health => self.load_health(ui.ctx()),
                 Screen::Settings => self.load_settings(ui.ctx()),
+                Screen::Setup => {}
             }
         }
         // One change at a time: there is one dialog for its question.
@@ -412,6 +441,7 @@ impl eframe::App for App {
         self.loading_domains = None;
         self.loading_health = None;
         self.loading_settings = None;
+        self.setup = setup::Wizard::default();
     }
 }
 
@@ -449,9 +479,14 @@ fn token_name(key: &'static str) -> &'static str {
 fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String) -> Option<Answer> {
     let modal = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
         ui.set_max_width(520.0);
-        for line in shown {
-            ui.label(line);
-        }
+        // What led to the question can be long, such as setup's token instructions: it scrolls, so
+        // the question and its buttons stay in the window.
+        let room = ui.ctx().content_rect().height() * 0.5;
+        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            for line in shown {
+                ui.label(line);
+            }
+        });
         let mut answer = None;
         let (question, field) = match kind {
             Kind::Confirm(question) => (question.as_str(), None),
@@ -542,6 +577,7 @@ fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
             (Screen::Domains, "Domains"),
             (Screen::Health, "Health"),
             (Screen::Settings, "Settings"),
+            (Screen::Setup, "Setup"),
         ];
         for (value, name) in screens {
             ui.selectable_value(screen, value, name);
@@ -696,25 +732,14 @@ fn screen<T>(
     title: impl FnOnce(&T) -> (String, String),
     body: impl FnOnce(&mut egui::Ui, &T),
 ) -> bool {
-    ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |window| window.set_label(TITLE));
     let (heading, status) = match state {
         State::Loading => (words.loading.0.to_owned(), words.loading.1.to_owned()),
         State::Failed(message) => (words.failed.to_owned(), message.clone()),
         State::Loaded(loaded) => title(loaded),
     };
-    let heading = heading.as_str();
     // Every state draws these two first, so they keep their ids, and a screen reader
     // reads out their new text when a load starts, finishes or fails.
-    let (heading_id, status) = (ui.heading(heading).id, ui.label(status).id);
-    ui.ctx().accesskit_node_builder(heading_id, |node| {
-        // A label's text is its value; a heading is named by its label.
-        node.set_role(Role::Heading);
-        node.clear_value();
-        node.set_label(heading);
-        node.set_level(1);
-        node.set_live(Live::Polite);
-    });
-    ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
+    headline(ui, &heading, &status);
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Configuration file: {}", header.config.display()));
         for (name, set) in &header.tokens {
@@ -737,6 +762,22 @@ fn screen<T>(
     let clicked = reload.clicked();
     *refocus = clicked && reload.has_focus();
     clicked
+}
+
+/// A screen's heading and the status under it, both read out when their text changes. It also
+/// names the window.
+fn headline(ui: &mut egui::Ui, heading: &str, status: &str) {
+    ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |window| window.set_label(TITLE));
+    let (heading_id, status) = (ui.heading(heading).id, ui.label(status).id);
+    ui.ctx().accesskit_node_builder(heading_id, |node| {
+        // A label's text is its value; a heading is named by its label.
+        node.set_role(Role::Heading);
+        node.clear_value();
+        node.set_label(heading);
+        node.set_level(1);
+        node.set_live(Live::Polite);
+    });
+    ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
 }
 
 /// egui scrolls by wheel and drag only. A page keeps a little of the last one in view;
