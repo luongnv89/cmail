@@ -43,7 +43,7 @@
   waits for Cloudflare. Cancel stops before the next step, keeping what was saved,
   and Continue goes on with a domain's saved file, also after the app was closed,
   skipping what is done. The token stays in memory until Cloudflare accepts it.
-  Domains at GoDaddy still need `cmail setup` in a terminal. Messages in the app
+  Domains at GoDaddy are set up there too (#96). Messages in the app
   that said to run `cmail setup` in a terminal now point to the Setup screen.
 
 - Tests check that the desktop app and `cmail` do the same thing (#90). Each
