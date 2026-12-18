@@ -6,7 +6,9 @@ mod support;
 
 use cmail::config::{Config, Overrides};
 use cmail::context::Context;
-use cmail::error::Error;
+use cmail::doctor;
+use cmail::error::{Error, Part};
+use cmail::godaddy::{self, Io};
 use cmail::setup::{Setup, Stopped};
 use serde_json::json;
 use std::ffi::OsString;
@@ -165,6 +167,16 @@ fn only_the_typed_domain_name_buys_it() {
 }
 
 #[test]
+fn a_stop_during_sign_in_ends_setup_before_the_domain_list() {
+    let godaddy = GoDaddy::new(CONFIG, "new.example");
+    let prompts = Scripted::new([]).stop_after("done: gddy authenticated");
+    let result = godaddy.setup(&prompts);
+    assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
+    assert_eq!(godaddy.calls(), ["auth status --json", "auth login --env ote"]);
+    assert_eq!(godaddy.fixture.requests(), 0);
+}
+
+#[test]
 fn nameservers_change_only_after_a_yes() {
     for answers in [vec![Answer::No], vec![]] {
         let godaddy = GoDaddy::new(&format!("{CONFIG}DOMAIN=owned.example\n"), "owned.example");
@@ -177,4 +189,174 @@ fn nameservers_change_only_after_a_yes() {
             ["auth status --json", "auth login --env ote", "domain get owned.example --env ote --json"]
         );
     }
+}
+
+/// Prints where it was started from and the PATH it got, on stdout, and a line on stderr.
+const WHERE: &str = r#"#!/bin/sh
+printf '%s\n%s\n' "$0" "$PATH"
+printf 'signing in to %s\n' "$1" >&2
+"#;
+
+/// PATH without gddy, as an app opened from Finder has it, and a directory holding [`WHERE`] as
+/// gddy. Both are in the fixture's directory, removed with it.
+fn finder_path(godaddy: &GoDaddy) -> (PathBuf, PathBuf) {
+    let directory = godaddy.gddy().parent().unwrap().to_path_buf();
+    let (empty, tools) = (directory.join("empty"), directory.join("tools"));
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(tools.join("gddy"), WHERE).unwrap();
+    std::fs::set_permissions(tools.join("gddy"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("PATH", &empty);
+    assert_eq!(cmail::find_in_path("gddy"), None, "gddy must not be on PATH");
+    (empty, tools)
+}
+
+fn config(godaddy: &GoDaddy) -> Config {
+    Config::load(godaddy.fixture.config_path(), &Overrides::default()).unwrap()
+}
+
+#[test]
+fn gddy_outside_path_is_found_in_the_tool_directories_and_run_by_its_full_path() {
+    let godaddy = GoDaddy::new(CONFIG, "new.example");
+    let (empty, tools) = finder_path(&godaddy);
+    let prompts = Scripted::new([]);
+    let mut ctx = Context::new(&prompts);
+    assert_eq!(cmail::find_tool(&ctx, "gddy"), None);
+    assert_eq!(godaddy::gddy(&ctx, &config(&godaddy), &["auth", "status"], Io::Capture), (false, String::new()));
+
+    ctx.tool_dirs = vec![empty.join("missing"), tools.clone()];
+    let gddy = tools.join("gddy");
+    assert_eq!(cmail::find_tool(&ctx, "gddy"), Some(gddy.clone()));
+    let (ok, out) = godaddy::gddy(&ctx, &config(&godaddy), &["auth", "status"], Io::Capture);
+    assert!(ok, "{out}");
+    let path = std::env::join_paths([empty.clone(), empty.join("missing"), tools]).unwrap();
+    assert_eq!(out, format!("{}\n{}\n", gddy.display(), path.to_string_lossy()));
+    assert!(godaddy.calls().is_empty(), "the fake on PATH before was not run");
+}
+
+#[test]
+fn setup_and_doctor_say_gddy_is_missing_only_when_no_tool_directory_has_it() {
+    let godaddy = GoDaddy::new(CONFIG, "new.example");
+    let (empty, tools) = finder_path(&godaddy);
+    let hint = |tool_dirs: Vec<PathBuf>| {
+        let prompts = Scripted::new([]);
+        let mut ctx = Context::new(&prompts);
+        ctx.tool_dirs = tool_dirs;
+        let setup = Setup::load(godaddy.fixture.config_path(), Overrides::default()).unwrap();
+        match setup.run_in(&ctx) {
+            Err(Stopped::Failed(Error::Fail(problem))) => {
+                assert_eq!(problem.message, "gddy missing");
+                match &problem.next[0] {
+                    Part::Text(text) => text.clone(),
+                    other => panic!("{other:?}"),
+                }
+            }
+            other => panic!("expected gddy missing, got {other:?}"),
+        }
+    };
+    let install =
+        "Install manually: https://developer.godaddy.com/en/docs/api-users/cli/set-up; check GitHub/network access, ";
+    assert_eq!(hint(Vec::new()), format!("{install}add ~/.local/bin to PATH, then re-run "));
+    assert_eq!(
+        hint(vec![empty.clone(), empty.join("missing")]),
+        format!("{install}put it in {}, {} or on PATH, then re-run ", empty.display(), empty.join("missing").display())
+    );
+
+    let prompts = Scripted::new([]);
+    let mut ctx = Context::new(&prompts);
+    let gddy_row = |ctx: &Context<'_>| {
+        let report = doctor::checks(ctx, None, "godaddy", true).unwrap();
+        report.rows.into_iter().find(|row| row.name == "gddy").map(|row| (row.state, row.message))
+    };
+    assert_eq!(gddy_row(&ctx), Some(("fail", "gddy missing")));
+    ctx.tool_dirs = vec![tools];
+    assert_eq!(gddy_row(&ctx), Some(("pass", "gddy available")));
+}
+
+#[test]
+fn a_program_without_a_terminal_gets_what_gddy_shows_as_lines_of_the_run() {
+    let godaddy = GoDaddy::new(CONFIG, "new.example");
+    let (empty, tools) = finder_path(&godaddy);
+    let gddy = tools.join("gddy").display().to_string();
+    let path = std::env::join_paths([empty, tools.clone()]).unwrap().to_string_lossy().into_owned();
+    let stdout = format!("{gddy}\n{path}\n");
+    let stderr = "signing in to auth";
+    for (io, returned, shown) in [
+        (Io::ToStderr, "", vec![gddy.as_str(), path.as_str(), stderr]),
+        (Io::CaptureShowErrors, stdout.as_str(), vec![stderr]),
+        (Io::Capture, stdout.as_str(), vec![]),
+        (Io::Silent, "", vec![]),
+    ] {
+        let prompts = Scripted::new([]);
+        let mut ctx = Context::new(&prompts);
+        ctx.tool_dirs = vec![tools.clone()];
+        ctx.capture_tool_output = true;
+        assert_eq!(godaddy::gddy(&ctx, &config(&godaddy), &["auth", "login"], io), (true, returned.to_string()));
+        let said = prompts.transcript();
+        let mut notes: Vec<&str> = said.iter().filter_map(|said| said.strip_prefix("note: ")).collect();
+        notes.sort(); // stdout and stderr are read side by side, so they may interleave
+        let mut shown = shown;
+        shown.sort();
+        assert_eq!(notes, shown);
+    }
+}
+
+/// Exits at once, with its output still open in a program it leaves running, as a browser gddy
+/// opens may be. Writes that program's id next to it, to be stopped once seen.
+const LEAVES_RUNNING: &str = r#"#!/bin/sh
+echo '{"data":[]}'
+echo 'Opening the browser' >&2
+/bin/sleep 30 &
+echo $! > "$0.pid"
+exit "$1"
+"#;
+
+#[test]
+fn gddy_ends_once_it_exits_even_when_a_program_it_left_running_holds_its_output() {
+    let godaddy = GoDaddy::new(CONFIG, "new.example");
+    let (_, tools) = finder_path(&godaddy);
+    let gddy = tools.join("gddy");
+    std::fs::write(&gddy, LEAVES_RUNNING).unwrap();
+    for (io, code, expected, shown) in [
+        (Io::ToStderr, "0", (true, ""), vec!["Opening the browser", r#"{"data":[]}"#]),
+        (Io::Capture, "0", (true, "{\"data\":[]}\n"), vec![]),
+        (Io::CaptureShowErrors, "3", (false, "{\"data\":[]}\n"), vec!["Opening the browser"]),
+    ] {
+        let prompts = Scripted::new([]);
+        let mut ctx = Context::new(&prompts);
+        ctx.tool_dirs = vec![tools.clone()];
+        ctx.capture_tool_output = true;
+        let started = std::time::Instant::now();
+        let result = godaddy::gddy(&ctx, &config(&godaddy), &[code], io);
+        let took = started.elapsed();
+        if let Ok(pid) = std::fs::read_to_string(gddy.with_extension("pid")) {
+            let _ = std::process::Command::new("/bin/kill").arg(pid.trim()).status();
+        }
+        assert!(took < std::time::Duration::from_secs(5), "{code}: took {took:?}");
+        assert_eq!((result.0, result.1.as_str()), expected, "{code}");
+        let said = prompts.transcript();
+        let mut notes: Vec<&str> = said.iter().filter_map(|said| said.strip_prefix("note: ")).collect();
+        notes.sort();
+        let mut shown = shown;
+        shown.sort();
+        assert_eq!(notes, shown, "{code}");
+    }
+}
+
+#[test]
+fn the_app_buys_a_new_name_only_once_it_is_typed_and_lists_owned_domains() {
+    let godaddy = GoDaddy::new(CONFIG, "new.example");
+    let prompts = Scripted::new([]);
+    let ctx = Context::new(&prompts);
+    let config = config(&godaddy);
+    assert_eq!(godaddy::owned_domains(&ctx, &config).unwrap(), ["owned.example"]);
+    godaddy::register_if_new(&ctx, &config, "owned.example").unwrap();
+    for (typed, bought) in [("New.Example", false), ("new.example", true)] {
+        let prompts = Scripted::new([Answer::Yes, Answer::Typed(typed)]);
+        let result = godaddy::register_if_new(&Context::new(&prompts), &config, "new.example");
+        assert_eq!(result.is_ok(), bought, "{typed}: {result:?}");
+        let purchases = godaddy.calls().iter().filter(|call| call.starts_with("domain purchase")).count();
+        assert_eq!(purchases, usize::from(bought), "{typed}");
+    }
+    assert_eq!(godaddy.fixture.config(), CONFIG, "nothing is saved");
 }

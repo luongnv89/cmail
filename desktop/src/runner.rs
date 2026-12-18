@@ -24,6 +24,7 @@ use cmail::error::{die, Error, Input, Result, Step, Words};
 use cmail::forward::Action;
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 use eframe::egui;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -116,11 +117,20 @@ type Worker = (JoinHandle<()>, Arc<Shared>);
 
 /// The workers of this process, so that it can wait for approved writes before it exits.
 #[derive(Clone, Default)]
-pub struct Workers(Arc<Mutex<Vec<Worker>>>);
+pub struct Workers {
+    running: Arc<Mutex<Vec<Worker>>>,
+    /// Where operations look for a tool such as gddy after PATH: [`Context::tool_dirs`].
+    tool_dirs: Vec<PathBuf>,
+}
 
 impl Workers {
+    /// Workers whose operations also look for tools in `tool_dirs`.
+    pub fn with_tool_dirs(tool_dirs: Vec<PathBuf>) -> Workers {
+        Workers { tool_dirs, ..Workers::default() }
+    }
+
     fn add(&self, worker: JoinHandle<()>, shared: Arc<Shared>) {
-        let mut workers = locked(&self.0);
+        let mut workers = locked(&self.running);
         workers.retain(|(worker, _)| !worker.is_finished());
         workers.push((worker, shared));
     }
@@ -129,7 +139,7 @@ impl Workers {
     /// configuration change after it finish. Call it once the window is gone: then every open
     /// question has been answered no. Reads are not waited for.
     pub fn finish(&self) {
-        for (worker, shared) in std::mem::take(&mut *locked(&self.0)) {
+        for (worker, shared) in std::mem::take(&mut *locked(&self.running)) {
             if shared.approved.load(Ordering::SeqCst) {
                 let _ = worker.join();
             }
@@ -154,8 +164,13 @@ impl<T: Send + 'static> Operation<T> {
         let shared = Arc::new(Shared::default());
         let dialogs =
             Dialogs { messages: send, lines: Mutex::default(), shared: Arc::clone(&shared), window: window.clone() };
+        let tool_dirs = workers.tool_dirs.clone();
         let worker = std::thread::spawn(move || {
-            let result = run(&Context::new(&dialogs));
+            let mut ctx = Context::new(&dialogs);
+            ctx.tool_dirs = tool_dirs;
+            // The app has no terminal: what a tool such as gddy shows comes as lines of the run.
+            ctx.capture_tool_output = true;
+            let result = run(&ctx);
             let lines = std::mem::take(&mut *locked(&dialogs.lines));
             let _ = dialogs.messages.send(Message::Done(result, lines));
             dialogs.window.request_repaint();

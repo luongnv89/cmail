@@ -3,9 +3,13 @@
 use crate::config::{self, Config};
 use crate::context::{Context, SETUP_STEPS};
 use crate::error::{config_error, die, Problem, Result, Step};
+use crate::find_tool;
 use crate::prompt::confirm_typed;
 use serde_json::Value;
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 /// How a gddy call's output is wired.
 #[derive(Clone, Copy)]
@@ -20,15 +24,27 @@ pub enum Io {
     Silent,
 }
 
-/// Run `gddy ARGS --timeout Ns` with GDDY_ENV and GDDY_PAT exported.
-/// Login waits up to --wait-timeout; everything else uses --timeout.
+/// Run `gddy ARGS --timeout Ns` with GDDY_ENV and GDDY_PAT exported; gddy is found with
+/// [`find_tool`]. Login waits up to --wait-timeout; everything else uses --timeout.
 pub fn gddy(ctx: &Context<'_>, config: &Config, args: &[&str], io: Io) -> (bool, String) {
+    let Some(program) = find_tool(ctx, "gddy") else { return (false, String::new()) };
     let login = args.len() >= 2 && args[0] == "auth" && args[1] == "login";
     let timeout = if login { ctx.wait_timeout } else { ctx.timeout as u64 };
-    let mut command = Command::new("gddy");
+    let mut command = Command::new(program);
     command.args(args).arg("--timeout").arg(format!("{timeout}s")).env("GDDY_ENV", config.get("GDDY_ENV"));
     if !config.get("GDDY_PAT").is_empty() {
         command.env("GDDY_PAT", config.get("GDDY_PAT"));
+    }
+    if !ctx.tool_dirs.is_empty() {
+        // A gddy started as `#!/usr/bin/env python3` looks for its interpreter there too.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::env::split_paths(&path).chain(ctx.tool_dirs.iter().cloned());
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            command.env("PATH", joined);
+        }
+    }
+    if ctx.capture_tool_output {
+        return run_captured(ctx, &mut command, io);
     }
     let (stdout, stderr) = match io {
         Io::Capture => (Stdio::piped(), Stdio::null()),
@@ -39,6 +55,95 @@ pub fn gddy(ctx: &Context<'_>, config: &Config, args: &[&str], io: Io) -> (bool,
     match command.stdout(stdout).stderr(stderr).output() {
         Ok(output) => (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()),
         Err(_) => (false, String::new()),
+    }
+}
+
+/// [`gddy`] for a program without a terminal: what it would show on stderr goes to `ctx.note`
+/// line by line as it comes, so a sign-in link shows while login still waits for it.
+///
+/// It ends once gddy has exited, not when its output ends: a program gddy leaves running, such as
+/// a browser it opened, can hold the output open long after. What comes within [`AFTER_EXIT`] of
+/// the exit is still taken; the readers are left to finish on their own.
+fn run_captured(ctx: &Context<'_>, command: &mut Command, io: Io) -> (bool, String) {
+    let (stdout, stderr) = match io {
+        Io::Capture => (Stdio::piped(), Stdio::null()),
+        Io::CaptureShowErrors | Io::ToStderr => (Stdio::piped(), Stdio::piped()),
+        Io::Silent => (Stdio::null(), Stdio::null()),
+    };
+    let Ok(mut child) = command.stdin(Stdio::null()).stdout(stdout).stderr(stderr).spawn() else {
+        return (false, String::new());
+    };
+    let (send, received) = channel();
+    if let Some(out) = child.stdout.take() {
+        let send = send.clone();
+        match io {
+            Io::ToStderr => std::thread::spawn(move || send_lines(out, &send)),
+            _ => std::thread::spawn(move || send_bytes(out, &send)),
+        };
+    }
+    if let Some(err) = child.stderr.take() {
+        let send = send.clone();
+        std::thread::spawn(move || send_lines(err, &send));
+    }
+    drop(send);
+    let (mut captured, mut exited, mut until) = (Vec::new(), None, None);
+    loop {
+        let wait = until.map_or(POLL, |until: Instant| until.saturating_duration_since(Instant::now()).min(POLL));
+        match received.recv_timeout(wait) {
+            Ok(Output::Line(line)) => ctx.note(&line),
+            Ok(Output::Bytes(bytes)) => captured.extend(bytes),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if exited.is_none() {
+            exited = match child.try_wait() {
+                Ok(Some(status)) => Some(status.success()),
+                Ok(None) => None,
+                Err(_) => Some(false),
+            };
+            if exited.is_some() {
+                until = Some(Instant::now() + AFTER_EXIT);
+            }
+        }
+        if until.is_some_and(|until| Instant::now() >= until) {
+            break;
+        }
+    }
+    let ok = exited.unwrap_or_else(|| child.wait().is_ok_and(|status| status.success()));
+    (ok, String::from_utf8_lossy(&captured).into_owned())
+}
+
+/// How often [`run_captured`] looks whether gddy has exited.
+const POLL: Duration = Duration::from_millis(50);
+/// How long [`run_captured`] still takes output once gddy has exited.
+const AFTER_EXIT: Duration = Duration::from_millis(500);
+
+/// What a reader of gddy's output sends.
+enum Output {
+    /// A line to show.
+    Line(String),
+    /// Part of the output to return.
+    Bytes(Vec<u8>),
+}
+
+/// Send what `stream` has, as it comes, until it ends.
+fn send_bytes(mut stream: impl Read, send: &Sender<Output>) {
+    let mut buffer = [0; 8192];
+    while let Ok(read @ 1..) = stream.read(&mut buffer) {
+        let _ = send.send(Output::Bytes(buffer[..read].to_vec()));
+    }
+}
+
+/// Send each line of `stream` that is not blank, until it ends.
+fn send_lines(stream: impl Read, send: &Sender<Output>) {
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        let text = String::from_utf8_lossy(&line);
+        if !text.trim().is_empty() {
+            let _ = send.send(Output::Line(text.trim_end().to_string()));
+        }
+        line.clear();
     }
 }
 
@@ -80,6 +185,37 @@ pub fn pick_domain(ctx: &Context<'_>, config: &mut Config) -> Result<()> {
         ctx.done(&format!("DOMAIN={} (from config)", config.get("DOMAIN")));
         return Ok(());
     }
+    let names = owned_domains(ctx, config)?;
+    if !names.is_empty() {
+        let mut text = String::from("Your GoDaddy domains:\n");
+        for name in &names {
+            text.push_str(&format!("  - {name}\n"));
+        }
+        text.push_str("  - (type any other name to register a new one)\n");
+        ctx.text(&text);
+    }
+    let Some(value) = ctx.prompts.ask("domain to use", false) else {
+        return die(Problem::new("domain input unavailable")
+            .next(" — ", "run ")
+            .step(Step::AnswerSetup)
+            .and(", or set DOMAIN in your private config"));
+    };
+    if value.is_empty() {
+        return die(Problem::new("domain required")
+            .next(" — ", "set DOMAIN in your private config or enter a domain when re-running ")
+            .step(Step::Setup));
+    }
+    if !config::domain_valid(&value) {
+        return config_error("DOMAIN must be a domain name without a scheme or path");
+    }
+    if !names.contains(&value) {
+        register_if_new(ctx, config, &value)?;
+    }
+    config.set("DOMAIN", &value)
+}
+
+/// The domains of the GoDaddy account, sorted.
+pub fn owned_domains(ctx: &Context<'_>, config: &Config) -> Result<Vec<String>> {
     let env = config.get("GDDY_ENV").to_string();
     let (ok, out) = gddy(ctx, config, &["domain", "list", "--env", &env, "--json"], Io::Capture);
     if !ok {
@@ -108,35 +244,12 @@ pub fn pick_domain(ctx: &Context<'_>, config: &mut Config) -> Result<()> {
             .next(" — ", format!("check gddy domain list --env {env} --json and your GoDaddy dashboard; update gddy if its response format changed, then re-run "))
             .step(Step::Setup));
     };
-    if !names.is_empty() {
-        let mut text = String::from("Your GoDaddy domains:\n");
-        for name in &names {
-            text.push_str(&format!("  - {name}\n"));
-        }
-        text.push_str("  - (type any other name to register a new one)\n");
-        ctx.text(&text);
-    }
-    let Some(value) = ctx.prompts.ask("domain to use", false) else {
-        return die(Problem::new("domain input unavailable")
-            .next(" — ", "run ")
-            .step(Step::AnswerSetup)
-            .and(", or set DOMAIN in your private config"));
-    };
-    if value.is_empty() {
-        return die(Problem::new("domain required")
-            .next(" — ", "set DOMAIN in your private config or enter a domain when re-running ")
-            .step(Step::Setup));
-    }
-    if !config::domain_valid(&value) {
-        return config_error("DOMAIN must be a domain name without a scheme or path");
-    }
-    if !names.contains(&value) {
-        maybe_register(ctx, config, &value)?;
-    }
-    config.set("DOMAIN", &value)
+    Ok(names)
 }
 
-fn maybe_register(ctx: &Context<'_>, config: &Config, domain: &str) -> Result<()> {
+/// Buy `domain` unless the account already has it: only after a yes, the quote shown, and the
+/// name typed back exactly.
+pub fn register_if_new(ctx: &Context<'_>, config: &Config, domain: &str) -> Result<()> {
     let env = config.get("GDDY_ENV").to_string();
     if gddy(ctx, config, &["domain", "get", domain, "--env", &env], Io::Silent).0 {
         return Ok(());

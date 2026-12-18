@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The desktop app's Setup screen sets up domains at GoDaddy (#96). Pick
+  GoDaddy as the registrar, then **Choose GoDaddy domain**: the app signs in
+  with `gddy`, shows the sign-in output on the screen, and lists the account's
+  domains. Pick one, or type another name: the app shows its quote and buys it
+  only once you type the name exactly. The name goes in the form, and Start
+  setup runs the nine steps with GoDaddy as the registrar, showing the current
+  and new nameservers before it asks to change them. A file that uses GoDaddy is
+  no longer refused. The app finds `gddy` in `~/.local/bin`,
+  `/opt/homebrew/bin` and `/usr/local/bin` when it is not on its `PATH`, as
+  when the app is opened from Finder. `cmail setup` and `cmail doctor` still
+  look on `PATH` only, and print what they printed before.
+
 - The Setup screen can use a Cloudflare API token already saved for another
   domain (#92). When the domain has no token of its own, it offers one choice for
   each different token in the other domains' files, named by those domains, beside
@@ -47,7 +59,7 @@
   waits for Cloudflare. Cancel stops before the next step, keeping what was saved,
   and Continue goes on with a domain's saved file, also after the app was closed,
   skipping what is done. The token stays in memory until Cloudflare accepts it.
-  Domains at GoDaddy still need `cmail setup` in a terminal. Messages in the app
+  Domains at GoDaddy are set up there too (#96). Messages in the app
   that said to run `cmail setup` in a terminal now point to the Setup screen.
 
 - Tests check that the desktop app and `cmail` do the same thing (#90). Each
