@@ -16,6 +16,7 @@ mod inboxes;
 mod list;
 #[cfg(test)]
 mod parity;
+mod recheck;
 mod runner;
 mod send_as;
 mod sending;
@@ -161,6 +162,8 @@ struct App {
     loading_send_as: Option<Operation<cmail::send_as::Guide>>,
     /// The steps ticked on the Send as screen.
     ticks: send_as::Ticks,
+    /// Pending domains read again in the background, and the banner of those that became active.
+    recheck: recheck::Recheck,
     /// The question on screen and what has been typed into it.
     dialog: Option<(Question, String)>,
     workers: Workers,
@@ -201,6 +204,7 @@ impl App {
             send_as: None,
             loading_send_as: None,
             ticks: send_as::Ticks::default(),
+            recheck: recheck::Recheck::new(recheck::INTERVAL),
             dialog: None,
             workers,
             screenshot,
@@ -291,6 +295,17 @@ impl App {
             self.send_as = None; // its steps name the settings
         }
         self.sending.forget_plan();
+        self.recheck.due();
+    }
+
+    /// Read pending domains again when due, whichever screen is shown; a Domains screen that has loaded
+    /// shows what was read.
+    fn recheck_domains(&mut self, ctx: &egui::Context) {
+        let overview = match &mut self.domains {
+            Some(State::Loaded(overview)) => Some(overview),
+            _ => None,
+        };
+        self.recheck.update(&self.workers, ctx, &self.config, overview);
     }
 
     /// Whether the screen on show is loading.
@@ -353,6 +368,7 @@ impl eframe::App for App {
             self.after_setup(ctx);
         }
         self.sending.finished(&mut self.dialog);
+        self.recheck_domains(ctx);
         if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
             self.header = Header::read(&self.config);
             if let Ok(settings) = &answer {
@@ -401,6 +417,7 @@ impl eframe::App for App {
         let (reload, stop) = egui::CentralPanel::default()
             .show(ui, |ui| {
                 switcher(ui, &mut screen);
+                recheck::banner(ui, &mut self.recheck, &mut screen, &mut self.setup);
                 let (header, refocus) = (&self.header, &mut self.refocus);
                 let reload = match screen {
                     Screen::Addresses => {
@@ -512,6 +529,7 @@ impl eframe::App for App {
         self.setup = setup::Wizard::default();
         self.sending = sending::Page::default();
         self.loading_send_as = None;
+        self.recheck.stop();
     }
 }
 
@@ -1771,5 +1789,34 @@ mod tests {
             window.run();
             assert_eq!(window.state(), &Some(answer), "{button}");
         }
+    }
+
+    #[test]
+    fn pending_domains_are_read_again_without_the_domains_screen() {
+        let _environment = environment();
+        let zone = "a".repeat(32);
+        let routes = std::collections::HashMap::from([(
+            format!("GET /zones/{zone}"),
+            serde_json::json!({"id": zone, "name": "example.com", "status": "pending"}),
+        )]);
+        let (url, requests, _) = runner::tests::recording(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config(&format!(
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={zone}\n"
+        ));
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config, Workers::default(), None, Outcome::default());
+        // Only the Domains screen's read asks for Email Routing itself, and it does so last.
+        let routing = format!("GET /zones/{zone}/email/routing");
+        let read = |requests: &runner::tests::Log<String>| requests.lock().unwrap().contains(&routing);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !read(&requests) {
+            assert!(std::time::Instant::now() < deadline, "the pending zone was never read");
+            app.recheck_domains(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.domains.is_none(), "the Domains screen was never shown");
+        eframe::App::on_exit(&mut app, None);
     }
 }

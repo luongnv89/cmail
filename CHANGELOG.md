@@ -24,6 +24,14 @@
   again now names the Sending screen. Parity tests check that the app and
   `cmail` send the same requests for each DMARC choice and for the test message.
 
+- The desktop app rechecks pending domains while it is open (#93). Every minute,
+  whichever screen is shown, it reads Cloudflare again for each zone that is
+  pending, initializing or not read yet, with reads only. When a pending zone
+  becomes active, a banner says so, read out by screen readers, with Continue
+  setup for that domain, which opens the Setup screen with it filled in. The
+  Domains screen shows the new status without loading again. `cmail setup` and
+  the app now share one rule for what a zone status means.
+
 - The desktop app has a Setup screen (#91). It sets up receiving for a domain at
   any registrar in the nine steps of `cmail setup`, without a terminal. Preview
   shows what setup would do and changes nothing. Start asks first, then shows each
