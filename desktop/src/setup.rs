@@ -83,8 +83,9 @@ pub struct Wizard {
     inbox: String,
     addresses: String,
     token: String,
-    /// The file of another domain whose saved token this domain uses instead of a typed one. The token
-    /// itself is read from it only when Preview or Start is pressed, and never shown.
+    /// The file of another domain whose saved token this domain uses instead of a typed one, while the
+    /// domain's own file holds none. The token is read again from it when Preview or Start is pressed,
+    /// and never shown or kept in the form.
     reuse: Option<PathBuf>,
     /// The domain of the app's file was put in the form when the screen was first shown.
     filled: bool,
@@ -162,6 +163,7 @@ impl Wizard {
         let ran = matches!(outcome, Outcome::Finished(_) | Outcome::Stopped { .. });
         if ran {
             self.token.clear(); // saved, or to be typed again
+            self.reuse = None; // saved too once Cloudflare accepted it, so it is not chosen again by itself
         }
         self.outcome = Some(outcome);
         ran
@@ -187,12 +189,15 @@ impl Wizard {
         };
         let typed = |value: &str| Some(value.trim().to_string()).filter(|value| !value.is_empty());
         let token = match &self.reuse {
-            // Only a file still offered for this domain: never the domain's own, never one that lost its token.
-            Some(source) => match saved_tokens(config, &path).into_iter().find(|shared| shared.path == *source) {
-                Some(shared) => Some(shared.token()?),
-                None => return Err(TOKEN_GONE.into()),
-            },
-            None => typed(&self.token),
+            // Only while this domain's file holds no token, and only a file still offered for it: never
+            // the domain's own, never one that lost its token.
+            Some(source) if !token_saved => {
+                match saved_tokens(config, &path).into_iter().find(|shared| shared.path == *source) {
+                    Some(shared) => Some(shared.token()?),
+                    None => return Err(TOKEN_GONE.into()),
+                }
+            }
+            _ => typed(&self.token),
         };
         let overrides = if continuing {
             if token.is_none() && !token_saved {
@@ -373,6 +378,7 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
             field(ui, "Addresses to create, separated by commas", &mut wizard.addresses, "hello,contact", false);
         }
         if token_saved {
+            wizard.reuse = None; // the domain has its own token now
             field(ui, "Cloudflare API token (leave empty to use the saved one)", &mut wizard.token, "", true);
         } else {
             token_choice(ui, wizard, config, target);
@@ -444,7 +450,7 @@ fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: O
     } else {
         let domain = wizard.domain.trim();
         ui.label(format!(
-            "The token is read from that domain's file, never shown, and saved for {domain} once Cloudflare has checked it. It must also reach {domain}: a token made for specific zones passes that check, then stops setup when it looks for the zone. Enter a new token then."
+            "The token is read from that domain's file, never shown, and saved for {domain} once Cloudflare has checked it. It must also reach {domain}: a token made for specific zones passes that check, then may fail at the zone step, where setup finds or adds the zone. Then type a new token here and continue."
         ));
     }
 }
@@ -823,6 +829,13 @@ pub mod tests {
         let third = domain_file(&config, "third.example", &settings("third.example", REUSED));
         domain_file(&config, "fourth.example", &settings("fourth.example", "fourth-token"));
         domain_file(&config, "fifth.example", &settings("fifth.example", ""));
+        // Only CLOUDFLARE_API_TOKEN is offered, and only from a file that commands would use.
+        domain_file(
+            &config,
+            "sixth.example",
+            &format!("{}CF_SENDING_TOKEN=sending-token\n", settings("sixth.example", "")),
+        );
+        domain_file(&config, "seventh.example", &settings("other.example", "invalid-token"));
         let own = config.with_file_name("domains").join("example.com.env");
         let mut window = open(&config, "active");
         window.state_mut().wizard.domain = "example.com".into();
@@ -834,7 +847,14 @@ pub mod tests {
         window.get_by_label(NEW_TOKEN);
         window.get_by_label(shared);
         window.get_by_label("Use the token saved for fourth.example");
-        assert_eq!(window.query_all_by_label("Use the token saved for fifth.example").count(), 0, "it has no token");
+        for (domain, why) in [
+            ("fifth.example", "it has no token"),
+            ("sixth.example", "a sending token is not offered"),
+            ("seventh.example", "a file for another domain than its name is not used"),
+        ] {
+            assert_eq!(window.query_all_by_label(&format!("Use the token saved for {domain}")).count(), 0, "{why}");
+        }
+        assert!(!shown(&window, "sending-token") && !shown(&window, "invalid-token"));
         window.get_by_role_and_label(Role::PasswordInput, "Cloudflare API token");
         press(&mut window, START);
         window.get_by_label(TOKEN_NEEDED);
@@ -843,7 +863,7 @@ pub mod tests {
         window.get_by_label(shared).click();
         window.run();
         assert!(window.query_by_role_and_label(Role::PasswordInput, "Cloudflare API token").is_none());
-        assert!(shown(&window, "a token made for specific zones passes that check, then stops setup"));
+        assert!(shown(&window, "a token made for specific zones passes that check, then may fail at the zone step"));
         press(&mut window, PREVIEW);
         window.get_by_label("Preview ready: nothing was changed");
         assert!(!own.exists(), "Preview saves nothing");
@@ -888,6 +908,34 @@ pub mod tests {
         press(&mut window, START);
         window.get_by_label(TOKEN_NEEDED);
         assert_eq!(requests(&window), Vec::new());
+    }
+
+    #[test]
+    fn a_token_typed_after_a_stop_replaces_the_one_reused() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let own = config.with_file_name("domains").join("example.com.env");
+        let mut window = open(&config, "active");
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        window.get_by_label("Use the token saved for other.example").click();
+        window.run();
+        // Setup saved the reused token, then stopped, as at a zone the token cannot reach.
+        domain_file(&config, "example.com", &format!("{}ADDRESSES=hello\n", settings("example.com", REUSED)));
+        window.run();
+        assert_eq!(window.state().wizard.reuse, None, "the domain has its own token now");
+        // Chosen before the file changed, it is ignored when the form is used, without waiting for a frame.
+        window.state_mut().wizard.reuse = Some(config.clone());
+        let Ok(Action::Run(request)) = window.state().wizard.request(&config, false) else { panic!("not a run") };
+        assert_eq!(request.overrides.token, None, "the saved one is used, not the other domain's");
+        let typed = "typed-token";
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token (leave empty to use the saved one)", typed);
+        press(&mut window, CONTINUE);
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        assert_eq!(Config::saved(own).unwrap().get("CLOUDFLARE_API_TOKEN"), typed, "the typed token is used");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), settings("other.example", REUSED));
     }
 
     #[test]

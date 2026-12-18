@@ -7,7 +7,8 @@
   each different token in the other domains' files, named by those domains, beside
   entering a new token, which stays the default. The token is never shown; setup
   checks it with Cloudflare before saving it for the new domain. A token made for
-  specific zones may still stop setup when it looks for the new zone.
+  specific zones may still fail at the zone step, where setup finds or adds the
+  new zone; a token typed then replaces it.
 
 - The desktop app has a Setup screen (#91). It sets up receiving for a domain at
   any registrar in the nine steps of `cmail setup`, without a terminal. Preview

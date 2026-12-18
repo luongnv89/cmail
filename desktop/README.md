@@ -64,11 +64,12 @@ The token stays in memory until setup has checked it with Cloudflare and saved i
 When the domain's file holds no token and other domains' files do, the form also
 offers **Use the token saved for** those domains (#92): one choice for each
 different token, named by the domains that share it. **Enter a new token** stays
-the default, as a token for each domain is safer. A saved token is read from its
-file when you press Preview or Start, is never shown, and is saved for the new
-domain once Cloudflare has checked it. It must also reach the new domain: a token
-made for specific zones passes that check, then stops setup when it looks for the
-zone.
+the default, as a token for each domain is safer. The other files are read to list
+the choices; the chosen token is read again when you press Preview or Start, is
+never shown, and is saved for the new domain once Cloudflare has checked it. It
+must also reach the new domain: a token made for specific zones passes that check,
+then may fail at the zone step, where setup finds or adds the zone. Type a new
+token then and continue.
 The screen uses the file `cmail setup --domain` would use, relative to the app's
 file (that file itself, or `domains/<domain>.env` beside it), and names it above the
 form.
