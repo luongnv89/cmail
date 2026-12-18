@@ -1,0 +1,409 @@
+//! Choosing the domain of a GoDaddy setup on the Setup screen, before setup runs: sign in to GoDaddy,
+//! then pick one of the account's domains, or type a new name to register. Cancel stops a sign-in
+//! that is still waiting, and nothing more is sent. A new name is bought only
+//! after a yes, with its price and agreements shown, and once its name is typed back. The name then
+//! goes in the form, and setup changes its nameservers at GoDaddy once asked, after showing the
+//! current and the new ones.
+//!
+//! gddy is looked for on PATH, then in the directories the app's operations get: an app opened from
+//! Finder does not get the PATH a shell sets up.
+
+use cmail::config::{self, Config, Overrides};
+use cmail::context::Context;
+use cmail::error::{die, Result};
+use cmail::godaddy;
+use std::path::Path;
+
+/// The Setup screen's button that starts [`choose`].
+pub const CHOOSE: &str = "Choose GoDaddy domain";
+/// The option for a name the account does not have yet.
+pub const ANOTHER: &str = "Another name, to register";
+
+/// Sign in to GoDaddy, then the domain to set up: one the account has, or a new one, bought once
+/// approved. GDDY_ENV and GDDY_PAT come from the app's file at `config`, which this never changes.
+pub fn choose(ctx: &Context<'_>, config: &Path) -> Result<String> {
+    let overrides = Overrides { registrar: Some("godaddy".into()), ..Overrides::default() };
+    let config = Config::load(config.to_path_buf(), &overrides)?;
+    godaddy::ensure_auth(ctx, &config)?;
+    ctx.check()?;
+    let owned = godaddy::owned_domains(ctx, &config)?;
+    if owned.is_empty() {
+        ctx.note("This GoDaddy account has no domains yet.");
+    }
+    let options: Vec<String> = owned.iter().cloned().chain([ANOTHER.to_string()]).collect();
+    let Some(picked) = ctx.prompts.choose("Which domain should receive mail?", &options) else {
+        return die("cancelled — no domain was chosen and nothing was bought");
+    };
+    if let Some(domain) = owned.get(picked) {
+        return Ok(domain.clone());
+    }
+    let Some(typed) = ctx.prompts.ask("Domain to register at GoDaddy", false) else {
+        return die("cancelled — nothing was bought");
+    };
+    let domain = typed.trim().to_ascii_lowercase();
+    if !config::domain_valid(&domain) {
+        return die(format!("{typed} is not a domain name; enter one such as example.com, without https:// or a path"));
+    }
+    godaddy::register_if_new(ctx, &config, &domain)?;
+    Ok(domain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::tests::done;
+    use crate::runner::{Kind, Operation, Workers};
+    use crate::setup::tests::{open_with, press, settle_until, shown, type_into, writes, Window};
+    use crate::setup::{CANCEL, CONTINUE, GODADDY, START};
+    use crate::tests::TempDir;
+    use cmail::error::Error;
+    use eframe::egui;
+    use eframe::egui::accesskit::Role;
+    use egui_kittest::{kittest::Queryable, Harness};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    /// Signed out, and owns owned.example; example.com can be bought, and is the account's once
+    /// bought. Only shell builtins: PATH has nothing on it. Nothing leaves this machine.
+    const GDDY: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.log"
+case "$1 $2" in
+  'auth status') echo '{"data":[]}' ;;
+  'auth login') echo 'Opening https://sso.godaddy.example/authorize in your browser' >&2 ;;
+  'domain list') echo '{"data":[{"domain":"owned.example"}]}' ;;
+  'domain get')
+    [ "$3" = owned.example ] || [ -e "$0.bought" ] || exit 1
+    echo '{"data":{"nameServers":["ns1.registrar.example","ns2.registrar.example"]}}' ;;
+  'domain available') echo "$3 is available" ;;
+  'domain quote')
+    echo '{"data":{"domain":"example.com","available":true,"price":"12.00","currency":"USD","quoteToken":"quote-1",
+      "requiredAgreements":[{"title":"Terms","url":"https://example.com/terms"}]}}' ;;
+  'domain purchase') : > "$0.bought" ;;
+  'domain nameservers') ;;
+  *) exit 99 ;;
+esac
+"#;
+
+    const BUY: &str = "attempt registration via gddy now? (charges your GoDaddy account)";
+    const APPROVE: &str =
+        "purchase example.com at the quoted price, including fees, and accept the displayed agreements?";
+    const CURRENT: &str = r#"current nameservers: ["ns1.registrar.example","ns2.registrar.example"]"#;
+    const DESIRED: &str = r#"desired nameservers: ["alice.ns.cloudflare.com","bob.ns.cloudflare.com"]"#;
+    const SET: &str = "domain nameservers set --nameserver alice.ns.cloudflare.com --nameserver bob.ns.cloudflare.com example.com --env prod";
+
+    /// The Setup screen for the app's file at `config`, opened as from Finder: gddy is not on PATH,
+    /// and only the fake in `directory`'s tools is in the app's tool directories, so the real gddy
+    /// can never run. Returns the fake's path.
+    fn opened(directory: &TempDir, config: &Path) -> (Harness<'static, Window>, PathBuf) {
+        let mut window = open_with(config, "active", Workers::default());
+        let (workers, gddy) = finder(directory);
+        window.state_mut().workers = workers;
+        (window, gddy)
+    }
+
+    /// Workers that find only the fake in `directory`'s tools, with PATH set to have no gddy, as
+    /// when the app is opened from Finder. Call it holding the environment lock, which puts PATH
+    /// back. Returns the fake's path.
+    fn finder(directory: &TempDir) -> (Workers, PathBuf) {
+        let (tools, empty) = (directory.0.join("tools"), directory.0.join("empty"));
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let gddy = tools.join("gddy");
+        std::fs::write(&gddy, GDDY).unwrap();
+        std::fs::set_permissions(&gddy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", &empty);
+        assert_eq!(cmail::find_in_path("gddy"), None, "gddy must not be on PATH");
+        (Workers::with_tool_dirs(vec![tools]), gddy)
+    }
+
+    /// Every gddy command so far, without its time limit.
+    fn calls(gddy: &Path) -> Vec<String> {
+        let log = std::fs::read_to_string(gddy.with_extension("log")).unwrap_or_default();
+        log.lines().map(|line| line.split(" --timeout ").next().unwrap().to_string()).collect()
+    }
+
+    /// The fake with one case arm replaced, so a test can make a call wait.
+    fn fake_with(gddy: &Path, from: &str, to: &str) {
+        let script = std::fs::read_to_string(gddy).unwrap();
+        let changed = script.replace(from, to);
+        assert_ne!(changed, script, "the fake must contain: {from}");
+        std::fs::write(gddy, changed).unwrap();
+    }
+
+    fn purchases(gddy: &Path) -> usize {
+        calls(gddy).iter().filter(|call| call.starts_with("domain purchase")).count()
+    }
+
+    fn asked(window: &Harness<'_, Window>) -> Kind {
+        window.state().dialog.as_ref().map(|(question, _)| question.kind.clone()).expect("a question is open")
+    }
+
+    /// Press a button of the open question once it stays in place: a long question that follows
+    /// another takes a few frames to settle where it is drawn, and a click goes where it was.
+    fn reply(window: &mut Harness<'_, Window>, button: &str) {
+        for _ in 0..10 {
+            let before = window.get_by_label(button).rect();
+            window.run();
+            if window.get_by_label(button).rect() == before {
+                break;
+            }
+        }
+        press(window, button);
+    }
+
+    fn domain(window: &Harness<'_, Window>) -> String {
+        window.get_by_role_and_label(Role::TextInput, "Domain").value().unwrap_or_default()
+    }
+
+    /// Choose GoDaddy, sign in, and take "another name": `typed`, which is then offered for sale.
+    fn another_name(window: &mut Harness<'_, Window>, typed: &str) {
+        window.get_by_label(GODADDY).click();
+        window.run();
+        press(window, CHOOSE);
+        assert!(matches!(asked(window), Kind::Choose { .. }), "{:?}", asked(window));
+        reply(window, ANOTHER);
+        type_into(window, Role::TextInput, "Domain to register at GoDaddy", typed);
+        reply(window, "OK");
+    }
+
+    /// Answer the purchase approval with `typed` (None: Cancel), once its question is open.
+    fn approve(window: &mut Harness<'_, Window>, typed: Option<&str>) {
+        assert_eq!(asked(window), Kind::Confirm(BUY.into()));
+        reply(window, "Yes");
+        assert_eq!(asked(window), Kind::TypePhrase { question: APPROVE.into(), phrase: "example.com".into() });
+        // The price and the agreements are shown with the approval.
+        let (question, _) = window.state().dialog.as_ref().unwrap();
+        let quote = question.shown.last().unwrap();
+        assert!(quote.contains(r#""price": "12.00""#) && quote.contains("https://example.com/terms"), "{quote}");
+        match typed {
+            Some(typed) => {
+                type_into(window, Role::TextInput, APPROVE, typed);
+                reply(window, "OK");
+            }
+            None => reply(window, "Cancel"),
+        }
+        settle_until(window, |window| !window.wizard.busy());
+    }
+
+    #[test]
+    fn godaddy_sign_in_choice_quote_purchase_and_nameserver_change_work_in_the_app() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, gddy) = opened(&directory, &config);
+        another_name(&mut window, "Example.com");
+        // gddy's sign-in output is shown in the window, not on a terminal the app does not have.
+        assert!(shown(&window, "Opening https://sso.godaddy.example/authorize in your browser"));
+        assert!(shown(&window, "example.com is available"));
+        approve(&mut window, Some("example.com"));
+        window.get_by_label("GoDaddy domain chosen: example.com");
+        assert_eq!(domain(&window), "example.com");
+        assert_eq!(purchases(&gddy), 1);
+        assert!(!config.exists(), "choosing writes no file");
+
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, START);
+        window.get_by_label(&format!("Set up example.com with {}?", config.display()));
+        reply(&mut window, "Yes");
+        assert_eq!(asked(&window), Kind::Confirm("apply nameserver change".into()));
+        reply(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        assert_eq!(writes(&window), ["POST /zones/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/email/routing/rules"]);
+        let saved = Config::saved(config).unwrap();
+        assert_eq!((saved.get("DOMAIN"), saved.get("REGISTRAR")), ("example.com", "godaddy"));
+        assert_eq!(
+            calls(&gddy),
+            [
+                "auth status --json",
+                "auth login --env prod",
+                "domain list --env prod --json",
+                "domain get example.com --env prod",
+                "domain available example.com --env prod",
+                "domain quote example.com --env prod --json --fields all",
+                "domain purchase --quote-token quote-1 --agree --confirm --env prod",
+                // Start setup: the fake is never signed in, so it signs in again.
+                "auth status --json",
+                "auth login --env prod",
+                "domain get example.com --env prod --json",
+                SET,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_owned_domain_is_chosen_without_buying_anything() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, gddy) = opened(&directory, &config);
+        window.get_by_label(GODADDY).click();
+        window.run();
+        press(&mut window, CHOOSE);
+        assert_eq!(
+            asked(&window),
+            Kind::Choose {
+                question: "Which domain should receive mail?".into(),
+                options: vec!["owned.example".into(), ANOTHER.into()]
+            }
+        );
+        reply(&mut window, "owned.example");
+        window.get_by_label("GoDaddy domain chosen: owned.example");
+        assert_eq!(domain(&window), "owned.example");
+        assert_eq!(calls(&gddy), ["auth status --json", "auth login --env prod", "domain list --env prod --json"]);
+    }
+
+    #[test]
+    fn buying_a_domain_requires_typing_its_name() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, gddy) = opened(&directory, &config);
+        let declined = "No GoDaddy domain chosen: purchase declined — no purchase requested; check GoDaddy orders/domain ownership, then re-run setup on the Setup screen when ready";
+        for typed in [Some("Example.com"), Some("example.com "), Some("owned.example"), Some(""), None] {
+            another_name(&mut window, "example.com");
+            approve(&mut window, typed);
+            window.get_by_label(declined);
+            assert_eq!(purchases(&gddy), 0, "{typed:?}");
+            assert_eq!(domain(&window), "", "{typed:?}");
+        }
+        another_name(&mut window, "example.com");
+        approve(&mut window, Some("example.com"));
+        assert_eq!(purchases(&gddy), 1);
+        assert_eq!(domain(&window), "example.com");
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_domain_or_a_cancelled_choice_buys_nothing() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, gddy) = opened(&directory, &config);
+        another_name(&mut window, "https://example.com/");
+        window.get_by_label("No GoDaddy domain chosen: https://example.com/ is not a domain name; enter one such as example.com, without https:// or a path");
+        assert_eq!(
+            calls(&gddy).last().map(String::as_str),
+            Some("domain list --env prod --json"),
+            "no gddy call after it"
+        );
+
+        press(&mut window, CHOOSE);
+        reply(&mut window, "Cancel");
+        window.get_by_label("No GoDaddy domain chosen: cancelled — no domain was chosen and nothing was bought");
+        assert_eq!(purchases(&gddy), 0);
+        assert_eq!(domain(&window), "");
+        assert_eq!(writes(&window), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_choice_started_from_the_keyboard_gives_the_focus_back_to_its_button() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, _) = opened(&directory, &config);
+        window.get_by_label(GODADDY).click();
+        window.run();
+        window.get_by_label(CHOOSE).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle_until(&mut window, |window| window.dialog.is_some());
+        reply(&mut window, "Cancel");
+        settle_until(&mut window, |window| !window.wizard.busy());
+        window.get_by_label("No GoDaddy domain chosen: cancelled — no domain was chosen and nothing was bought");
+        assert!(window.get_by_label(CHOOSE).is_focused(), "the button pressed gets the focus back");
+    }
+
+    #[test]
+    fn a_stop_before_sign_in_sends_nothing() {
+        let _environment = crate::tests::environment();
+        let directory = TempDir::new();
+        let (workers, gddy) = finder(&directory);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let config = directory.0.join("config.env");
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| {
+            released.recv().unwrap();
+            choose(ctx, &config)
+        });
+        operation.stop_waiting();
+        release.send(()).unwrap();
+        let (result, _) = done(&operation);
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        assert!(calls(&gddy).is_empty(), "a run already stopped sends nothing: {:?}", calls(&gddy));
+    }
+
+    #[test]
+    fn a_cancel_during_sign_in_ends_it_within_seconds_and_sends_nothing_more() {
+        let _environment = crate::tests::environment();
+        let directory = TempDir::new();
+        let (workers, gddy) = finder(&directory);
+        // A sign-in that waits for the browser flow, as the real gddy does. /bin/sleep, not sleep:
+        // the fake runs with an empty PATH, so only builtins and absolute paths work.
+        fake_with(
+            &gddy,
+            "'auth login') echo 'Opening https://sso.godaddy.example/authorize in your browser' >&2 ;;",
+            "'auth login') echo 'Opening https://sso.godaddy.example/authorize in your browser' >&2; /bin/sleep 30 ;;",
+        );
+        let config = directory.0.join("config.env");
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| choose(ctx, &config));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !calls(&gddy).iter().any(|call| call.starts_with("auth login")) {
+            assert!(Instant::now() < deadline, "the sign-in never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        operation.stop_waiting();
+        let (result, _) = done(&operation);
+        assert!(started.elapsed() < Duration::from_secs(5), "the cancelled sign-in took {:?}", started.elapsed());
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        assert_eq!(
+            calls(&gddy),
+            ["auth status --json", "auth login --env prod"],
+            "nothing more is sent after the cancelled sign-in"
+        );
+    }
+
+    #[test]
+    fn a_cancel_while_the_status_is_read_starts_no_sign_in() {
+        let _environment = crate::tests::environment();
+        let directory = TempDir::new();
+        let (workers, gddy) = finder(&directory);
+        // A status read that takes a moment, so the stop lands while it runs.
+        fake_with(
+            &gddy,
+            "'auth status') echo '{\"data\":[]}' ;;",
+            "'auth status') /bin/sleep 1; echo '{\"data\":[]}' ;;",
+        );
+        let config = directory.0.join("config.env");
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| choose(ctx, &config));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while calls(&gddy).is_empty() {
+            assert!(Instant::now() < deadline, "the status read never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        operation.stop_waiting();
+        let (result, _) = done(&operation);
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        assert_eq!(calls(&gddy), ["auth status --json"], "no sign-in is started once the run is stopped");
+    }
+
+    #[test]
+    fn a_domain_at_godaddy_shows_its_current_and_new_nameservers_before_they_change() {
+        let directory = TempDir::new();
+        let text = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nREGISTRAR=godaddy\nCLOUDFLARE_API_TOKEN=synthetic-token\n";
+        let config = directory.config(text);
+        let (mut window, gddy) = opened(&directory, &config);
+        std::fs::write(gddy.with_extension("bought"), "").unwrap(); // the account has example.com
+        assert_eq!(window.query_all_by_label(GODADDY).count(), 0, "a continued domain keeps its file's registrar");
+        press(&mut window, CONTINUE);
+        reply(&mut window, "Yes");
+        assert_eq!(asked(&window), Kind::Confirm("apply nameserver change".into()));
+        let (question, _) = window.state().dialog.as_ref().unwrap();
+        for line in [CURRENT, DESIRED] {
+            assert!(question.shown.iter().any(|shown| shown == line), "{line}: {:?}", question.shown);
+            assert!(shown(&window, line), "{line} is on screen");
+        }
+        assert!(!calls(&gddy).contains(&SET.to_string()), "nothing is changed before the answer");
+        reply(&mut window, "No");
+        window.get_by_label("Setup stopped");
+        assert!(shown(&window, "Stopped: aborted before nameserver change"));
+        assert!(!calls(&gddy).contains(&SET.to_string()));
+        assert_eq!(writes(&window), Vec::<String>::new());
+        assert_eq!(window.query_all_by_label(CANCEL).count(), 0, "setup has ended");
+    }
+}

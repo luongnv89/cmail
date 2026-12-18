@@ -1,0 +1,59 @@
+name: Desktop trial
+
+# Separate from "CLI checks", and only for changes that can affect the desktop crate.
+on:
+  push:
+    branches: [main, next]
+    paths:
+      - 'desktop/**'
+      - 'src/**'
+      - 'tests/fixture_server.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/desktop.yml'
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - 'src/**'
+      - 'tests/fixture_server.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install a virtual display, software OpenGL and AT-SPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libgl1 libegl1 \
+            libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 at-spi2-core dbus python3-gi gir1.2-atspi-2.0
+      - name: Show Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          cargo --version
+      # The parity tests run this cmail against the app.
+      - name: Build the CLI
+        run: cargo build --locked
+      - name: Lint and test the desktop crate
+        working-directory: desktop
+        env:
+          CMAIL_BIN: ${{ github.workspace }}/target/debug/cmail
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo build --locked
+      - name: Open the window offline and read its accessibility tree
+        run: xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py

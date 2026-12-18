@@ -3,14 +3,21 @@
 //! Precedence: CLI options > environment variables > config file > defaults.
 //! The file is `KEY=value` lines with shell-style quoting, mode 600, owned by
 //! the user, and never a symlink. Writes replace it by a same-directory rename.
+//!
+//! A domain may have a file of its own, `domains/<domain>.env` beside the default file. Any program
+//! may write to a file at any time, so every change holds a lock from reading it to the rename
+//! ([`Locked`]).
 
-use crate::error::{config_error, die, Result};
-use crate::ui;
+use crate::context::Context;
+use crate::error::{config_error, die, Error, Problem, Result, Step};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 pub const KEYS: [&str; 13] = [
     "DOMAIN",
@@ -38,21 +45,41 @@ pub fn is_secret(key: &str) -> bool {
     matches!(key, "CLOUDFLARE_API_TOKEN" | "CF_SENDING_TOKEN" | "GDDY_PAT")
 }
 
+fn nonempty_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+/// The file the user chose, if any.
+fn chosen_path(cli: Option<&str>) -> Option<String> {
+    cli.map(str::to_string).or_else(|| nonempty_env("CMAIL_CONFIG")).or_else(|| nonempty_env("ENV_FILE"))
+}
+
+/// Whether the user chose a file, with `--config` or the environment.
+pub fn is_chosen(cli: Option<&str>) -> bool {
+    chosen_path(cli).is_some()
+}
+
 /// `--config` > `CMAIL_CONFIG` > `ENV_FILE` > `${XDG_CONFIG_HOME:-~/.config}/cmail/.env`.
 /// Relative paths resolve against the working directory. Empty values count as unset.
 pub fn resolve_path(cli: Option<&str>) -> PathBuf {
-    let nonempty = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
-    let chosen = cli.map(str::to_string).or_else(|| nonempty("CMAIL_CONFIG")).or_else(|| nonempty("ENV_FILE"));
-    let path = match chosen {
-        Some(path) => PathBuf::from(path),
-        None => {
-            let base = nonempty("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| PathBuf::from(nonempty("HOME").unwrap_or_else(|| "/".into())).join(".config"));
-            base.join("cmail").join(".env")
-        }
-    };
+    chosen_path(cli).map_or_else(default_path, |path| absolute(PathBuf::from(path)))
+}
+
+/// The file used when the user chooses none: `${XDG_CONFIG_HOME:-~/.config}/cmail/.env`.
+pub fn default_path() -> PathBuf {
+    let base = nonempty_env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(nonempty_env("HOME").unwrap_or_else(|| "/".into())).join(".config"));
+    absolute(base.join("cmail").join(".env"))
+}
+
+/// The environment variable that chooses a file instead of the default one, if any.
+pub fn chosen_by() -> Option<&'static str> {
+    ["CMAIL_CONFIG", "ENV_FILE"].into_iter().find(|name| nonempty_env(name).is_some())
+}
+
+fn absolute(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
     } else {
@@ -60,13 +87,91 @@ pub fn resolve_path(cli: Option<&str>) -> PathBuf {
     }
 }
 
-/// Values given on the command line (setup, list, forward).
+/// Where the settings of `domain` belong when the user chose no file: in the default file if it is for
+/// this domain, or for none yet, and otherwise in the domain's own file, which may not exist.
+pub fn home_path(domain: &str) -> PathBuf {
+    home_path_in(&default_path(), domain)
+}
+
+/// [`home_path`] with `default` as the default file, such as the one a program was given to use.
+pub fn home_path_in(default: &Path, domain: &str) -> PathBuf {
+    if let Some(own) = own_file(default, domain) {
+        return own;
+    }
+    let of_another = read_file(default).is_ok_and(|saved| {
+        let saved = value_of(&saved, "DOMAIN");
+        !saved.is_empty() && !saved.eq_ignore_ascii_case(domain)
+    });
+    domain_path(default, domain).filter(|_| of_another).unwrap_or_else(|| default.to_path_buf())
+}
+
+/// Whether `path` is in `domains/` beside the default file.
+pub fn is_own_file(path: &Path) -> bool {
+    path.parent() == Some(&default_path().with_file_name("domains"))
+}
+
+/// Where `domain` is configured apart from the default file: `domains/<domain>.env` beside it, lowercase.
+/// `None` when it is not a domain name, so no other path can be named.
+pub fn domain_path(default: &Path, domain: &str) -> Option<PathBuf> {
+    let name = format!("{}.env", domain.to_ascii_lowercase());
+    domain_valid(domain).then(|| default.with_file_name("domains").join(name))
+}
+
+/// The domain's own file if it exists. A default file for the same domain goes first: it is what
+/// cmail uses without a domain, and existing setups have only that.
+fn own_file(default: &Path, domain: &str) -> Option<PathBuf> {
+    let own = domain_path(default, domain).filter(|path| exists_or_link(path))?;
+    (!saved_for(default, domain)).then_some(own)
+}
+
+/// Whether the file at `path` is readable and has this `DOMAIN`.
+pub fn saved_for(path: &Path, domain: &str) -> bool {
+    read_file(path).is_ok_and(|saved| value_of(&saved, "DOMAIN").eq_ignore_ascii_case(domain))
+}
+
+/// A configuration file, and the domain to use it for when that is given apart from it.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub path: PathBuf,
+    pub domain: Option<String>,
+}
+
+impl From<PathBuf> for Source {
+    fn from(path: PathBuf) -> Source {
+        Source { path, domain: None }
+    }
+}
+
+impl Source {
+    pub fn overrides(&self) -> Overrides {
+        Overrides { domain: self.domain.clone(), ..Overrides::default() }
+    }
+}
+
+/// The environment variables that change what a file says in a run with these overrides, by name.
+pub fn exported(path: &Path, overrides: &Overrides) -> Vec<&'static str> {
+    match (Config::read(path.into(), overrides), Config::merge(path.into(), unset(), overrides)) {
+        (Ok(used), Ok(saved)) => {
+            KEYS.into_iter().filter(|key| std::env::var_os(key).is_some() && used.get(key) != saved.get(key)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The value of `key` among a file's assignments; empty when it has none.
+pub fn value_of<'a>(saved: &'a [(String, String)], key: &str) -> &'a str {
+    saved.iter().find(|(k, _)| k == key).map(|(_, value)| value.as_str()).unwrap_or_default()
+}
+
+/// Values given on the command line (setup, list, forward), or typed into the desktop app.
 #[derive(Default, Clone, Debug)]
 pub struct Overrides {
     pub domain: Option<String>,
     pub destination: Option<String>,
     pub addresses: Option<String>,
     pub registrar: Option<String>,
+    /// A Cloudflare API token held only in memory until setup has checked and saved it.
+    pub token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +180,13 @@ pub struct Config {
     values: HashMap<&'static str, Option<String>>,
 }
 
-fn exists_or_link(path: &Path) -> bool {
+/// Every setting without a value.
+fn unset() -> HashMap<&'static str, Option<String>> {
+    KEYS.into_iter().map(|key| (key, None)).collect()
+}
+
+/// Whether anything has this name, a broken symlink included.
+pub fn exists_or_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
@@ -133,38 +244,52 @@ pub fn literal(raw: &[u8], number: usize) -> Result<String> {
                 }
             }
             b'$' | b'`' => {
-                return config_error(format!(
-                    "line {number}: expansions/commands are not allowed; use literal KEY=value assignments"
-                ))
+                return config_error(
+                    Problem::new(format!("line {number}: expansions/commands are not allowed"))
+                        .next("; ", "use literal KEY=value assignments"),
+                )
             }
             _ => {
                 if state == Quote::None && b" \t;&|<>()~*?[]{}".contains(&ch) {
-                    return config_error(format!(
-                        "line {number}: quote spaces and remove shell syntax; use literal KEY=value assignments"
-                    ));
+                    return config_error(
+                        Problem::new(format!("line {number}: quote spaces and remove shell syntax"))
+                            .next("; ", "use literal KEY=value assignments"),
+                    );
                 }
                 out.push(ch);
             }
         }
     }
     if state != Quote::None {
-        return config_error(format!("line {number}: invalid quoting; check shell assignment syntax"));
+        return config_error(
+            Problem::new(format!("line {number}: invalid quoting")).next("; ", "check shell assignment syntax"),
+        );
     }
     Ok(String::from_utf8(out).expect("printable ASCII"))
 }
 
 /// Check the file is private, then parse every assignment (no evaluation).
 pub fn read_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let (bytes, mode) = read_owned(path)?;
+    if mode != 0o600 {
+        return config_error("selected config must have mode 600 (chmod 600 on the selected file)");
+    }
+    parse(&bytes)
+}
+
+/// The content and the mode of a regular file the user owns, whatever its mode is.
+pub fn read_owned(path: &Path) -> Result<(Vec<u8>, u32)> {
     let meta = fs::symlink_metadata(path);
     let owned = meta.as_ref().is_ok_and(|m| m.file_type().is_file() && m.uid() == unsafe { libc::geteuid() });
     let bytes = if owned { fs::read(path).ok() } else { None };
     let Some(bytes) = bytes else {
         return config_error("selected config must be a readable user-owned regular file, not a symlink");
     };
-    let mode = meta.map(|m| m.mode() & 0o7777).unwrap_or(0);
-    if mode != 0o600 {
-        return config_error("selected config must have mode 600 (chmod 600 on the selected file)");
-    }
+    Ok((bytes, meta.map(|m| m.mode() & 0o7777).unwrap_or(0)))
+}
+
+/// Every assignment in the content of a configuration file.
+pub fn parse(bytes: &[u8]) -> Result<Vec<(String, String)>> {
     if bytes.len() > 65536 {
         return config_error("selected config exceeds 64 KiB");
     }
@@ -173,7 +298,7 @@ pub fn read_file(path: &Path) -> Result<Vec<(String, String)>> {
     }
     let mut seen = Vec::new();
     let mut assignments = Vec::new();
-    let text = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let text = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     if bytes.is_empty() {
         return Ok(assignments);
     }
@@ -331,10 +456,20 @@ impl Config {
     /// Merge environment > file > defaults, then apply CLI overrides. Only file
     /// problems fail here; field checks are in [`Config::validate`].
     pub fn read(path: PathBuf, overrides: &Overrides) -> Result<Config> {
-        let mut values: HashMap<&'static str, Option<String>> = HashMap::new();
-        for key in KEYS {
-            values.insert(key, std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()));
-        }
+        let exported = |key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned());
+        Config::merge(path, KEYS.into_iter().map(|key| (key, exported(key))).collect(), overrides)
+    }
+
+    /// What the file itself says, with defaults but without the environment.
+    pub fn saved(path: PathBuf) -> Result<Config> {
+        Config::merge(path, unset(), &Overrides::default())
+    }
+
+    fn merge(
+        path: PathBuf,
+        mut values: HashMap<&'static str, Option<String>>,
+        overrides: &Overrides,
+    ) -> Result<Config> {
         let mut file_domain = String::new();
         if exists_or_link(&path) {
             for (key, value) in read_file(&path)? {
@@ -363,6 +498,7 @@ impl Config {
             ("DOMAIN", &overrides.domain),
             ("DEST_EMAIL", &overrides.destination),
             ("ADDRESSES", &overrides.addresses),
+            ("CLOUDFLARE_API_TOKEN", &overrides.token),
         ] {
             if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
                 config.put(key, value);
@@ -443,52 +579,241 @@ impl Config {
         Ok(())
     }
 
-    /// Atomically replace one setting in the file, keeping comments and other
-    /// lines; values are never printed.
+    /// Change one setting in the file, keeping comments and other lines; values are never printed.
+    /// A new DOMAIN clears the zone ID saved for the old one.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
-        if !key_valid(key) || (!value.is_empty() && !field_valid(key, value)) {
+        if !setting_valid(key, value) {
             return config_error("invalid configuration update");
         }
-        if key == "DOMAIN" && self.get("DOMAIN") != value {
-            self.set("CF_ZONE_ID", "")?;
+        // Errors name the zone ID for a DOMAIN other than the one this has, as when it was saved first.
+        let named = if key == "DOMAIN" && self.get("DOMAIN") != value { "CF_ZONE_ID" } else { key };
+        let locked = match self.lock() {
+            Err(Error::Config(_)) => {
+                let problem = Problem::new(format!("could not save {named}"));
+                return config_error(problem.next("; ", "check file permissions"));
+            }
+            locked => locked?,
+        };
+        let new_domain = key == "DOMAIN" && locked.get("DOMAIN") != value;
+        let zone = new_domain.then_some(("CF_ZONE_ID", ""));
+        self.save_named(locked, &zone.into_iter().chain([(key, value)]).collect::<Vec<_>>(), named)
+    }
+
+    /// Check that the file can be saved, without changing it: create and remove a file beside it, as
+    /// a save does. Setup calls this before it changes anything outside cmail, which it must record.
+    /// It takes no lock, so another program may still change the file before the next save.
+    pub fn check_saveable(&self) -> Result<()> {
+        if try_write(&self.path).is_err() {
+            return die(Problem::new("could not save the configuration")
+                .next(" — ", "check file/directory permissions and disk space, then re-run ")
+                .step(Step::Setup)
+                .and("; nothing was changed at Cloudflare or your registrar"));
         }
-        if read_file(&self.path).is_err() {
-            return config_error(format!("could not save {key}; check file permissions"));
-        }
-        write_setting(&self.path, key, value).or_else(|_| {
-            die(format!(
-                "could not save {key} in config — check file/directory permissions and disk space, then re-run cmail setup; do not share secret values"
-            ))
-        })?;
-        self.put(key, value);
         Ok(())
     }
+
+    /// Read the file and keep other programs from writing to it until the result is saved or dropped.
+    pub fn lock(&self) -> Result<Locked> {
+        Locked::open(&self.path)
+    }
+
+    /// [`Config::lock`], calling `waiting` once, before it waits, if another program holds the lock.
+    pub fn lock_or_wait(&self, waiting: impl FnOnce()) -> Result<Locked> {
+        Locked::open_or_wait(&self.path, waiting)
+    }
+
+    /// Save settings chosen from what `locked` read, in one write.
+    pub fn save(&mut self, locked: Locked, changes: &[(&str, &str)]) -> Result<()> {
+        let key = changes.last().map_or("", |(key, _)| key); // what the user set, after what follows from it
+        self.save_named(locked, changes, key)
+    }
+
+    /// [`Config::save`], naming `named` if the write fails.
+    fn save_named(&mut self, locked: Locked, changes: &[(&str, &str)], named: &str) -> Result<()> {
+        if !changes.iter().all(|(key, value)| setting_valid(key, value)) {
+            return config_error("invalid configuration update");
+        }
+        if locked.write(changes).is_err() {
+            return die(Problem::new(format!("could not save {named} in config"))
+                .next(" — ", "check file/directory permissions and disk space, then re-run ")
+                .step(Step::Setup)
+                .and("; do not share secret values"));
+        }
+        for (key, value) in changes {
+            self.put(key, value);
+        }
+        Ok(())
+    }
+}
+
+/// Change one setting as `cmail config set` does: `value` must fit and be valid for `key`, then `read`
+/// reads the file the program's way. With `domain`, the file must be for that domain, or for none yet:
+/// it then becomes this domain's, so the setting is not taken for another domain's later.
+pub fn set_checked(read: impl FnOnce() -> Result<Config>, domain: Option<&str>, key: &str, value: &str) -> Result<()> {
+    check_value(key, value)?;
+    // Compare a new DOMAIN with the saved one, as errors name the zone ID it clears.
+    let mut config = read()?;
+    if let Ok(saved) = read_file(&config.path) {
+        config.put("DOMAIN", value_of(&saved, "DOMAIN"));
+        if let Some(domain) = domain {
+            return set_for(config, &domain.to_ascii_lowercase(), key, value);
+        }
+    }
+    config.set(key, value)
+}
+
+/// Whether `cmail config set` would take `value` for `key`; empty clears a setting.
+pub fn check_value(key: &str, value: &str) -> Result<()> {
+    if value.len() > 4096 {
+        return config_error("value exceeds 4096 bytes");
+    }
+    if !value.is_empty() && !field_valid(key, value) {
+        return config_error(format!("{key} has invalid input"));
+    }
+    Ok(())
+}
+
+/// [`set_checked`] for a file that must be for `domain`.
+fn set_for(mut config: Config, domain: &str, key: &str, value: &str) -> Result<()> {
+    let locked = config.lock()?;
+    let saved = locked.get("DOMAIN");
+    if !saved.is_empty() && !saved.eq_ignore_ascii_case(domain) {
+        let path = config.path.display();
+        return config_error(format!("{path} is for {saved}, not for {domain}; nothing was saved"));
+    }
+    if saved.is_empty() && key != "DOMAIN" {
+        let zone = (key != "CF_ZONE_ID").then_some(("CF_ZONE_ID", ""));
+        let changes: Vec<_> = zone.into_iter().chain([("DOMAIN", domain), (key, value)]).collect();
+        config.save(locked, &changes)
+    } else {
+        drop(locked); // set takes the lock itself
+        config.set(key, value)
+    }
+}
+
+fn setting_valid(key: &str, value: &str) -> bool {
+    key_valid(key) && (value.is_empty() || field_valid(key, value))
+}
+
+/// A configuration file as it is now, which no other cmail program changes while this lives. Change
+/// it at most once, from what this read, and never keep it during a question or a request.
+pub struct Locked {
+    path: PathBuf,
+    saved: Vec<(String, String)>,
+    _lock: Option<fs::File>,
+}
+
+impl Locked {
+    pub fn open(path: &Path) -> Result<Locked> {
+        Locked::open_or_wait(path, || {})
+    }
+
+    /// [`Locked::open`], calling `waiting` once, before it waits, if another program holds the lock.
+    pub fn open_or_wait(path: &Path, waiting: impl FnOnce()) -> Result<Locked> {
+        let lock = lock_file(path, "nothing was saved", waiting)?;
+        Ok(Locked { path: path.to_path_buf(), saved: read_file(path)?, _lock: lock })
+    }
+
+    /// The saved value of `key`, without the environment or defaults; empty when there is none.
+    pub fn get(&self, key: &str) -> &str {
+        value_of(&self.saved, key)
+    }
+
+    fn write(self, changes: &[(&str, &str)]) -> std::io::Result<()> {
+        write_settings(&self.path, changes)
+    }
+}
+
+/// How long to wait for another program's write, which takes milliseconds.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// [`lock_directory`], or an error that says what was left as it was.
+fn lock_file(path: &Path, unchanged: &str, waiting: impl FnOnce()) -> Result<Option<fs::File>> {
+    lock_directory_or_wait(path, LOCK_WAIT, waiting).or_else(|_| {
+        die(Problem::new(format!("another program keeps {} locked", path.display()))
+            .next(" — ", "close it or try again later")
+            .then(format!("; {unchanged}")))
+    })
+}
+
+/// Lock the files in the directory of `path` against other cmail programs and threads until the result
+/// is dropped. The lock is on the directory, because every write replaces the file itself.
+/// skills/cmail-setup/scripts/set_config.py takes the same lock.
+fn lock_directory(path: &Path, wait: Duration) -> std::io::Result<Option<fs::File>> {
+    lock_directory_or_wait(path, wait, || {})
+}
+
+/// [`lock_directory`], calling `waiting` once, the first time it finds the lock held.
+fn lock_directory_or_wait(path: &Path, wait: Duration, waiting: impl FnOnce()) -> std::io::Result<Option<fs::File>> {
+    // Without a lock, such as on some network file systems, write as cmail always did.
+    let Ok(directory) = fs::File::open(path.parent().unwrap_or(Path::new("/"))) else { return Ok(None) };
+    let deadline = Instant::now() + wait;
+    let mut waiting = Some(waiting);
+    while unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock if Instant::now() < deadline => {
+                if let Some(waiting) = waiting.take() {
+                    waiting();
+                }
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            std::io::ErrorKind::WouldBlock => return Err(error),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(directory))
 }
 
 fn temp_path(dir: &Path) -> PathBuf {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    dir.join(format!(".cmail-config.{:08x}{:x}", nanos ^ std::process::id().rotate_left(16), std::process::id()))
+    static COUNT: AtomicU32 = AtomicU32::new(0); // threads may write two files at the same instant
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        ".cmail-config.{:08x}{:x}.{count}",
+        nanos ^ std::process::id().rotate_left(16),
+        std::process::id()
+    ))
 }
 
-fn write_setting(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
-    let current = fs::read(path)?;
+/// The content of a file after these changes: its other lines, then each changed setting.
+pub fn with_settings(current: &[u8], changes: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let body = current.strip_suffix(b"\n").unwrap_or(current);
+    if !current.is_empty() {
+        for line in body.split(|&b| b == b'\n') {
+            let trimmed = line.iter().position(|&b| b != b' ' && b != b'\t').map_or(&line[..0], |p| &line[p..]);
+            let assigns = |key: &str| trimmed.starts_with(key.as_bytes()) && trimmed.get(key.len()) == Some(&b'=');
+            if !changes.iter().any(|(key, _)| assigns(key)) {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+        }
+    }
+    for (key, value) in changes {
+        out.extend_from_slice(format!("{key}='{}'\n", value.replace('\'', "'\\''")).as_bytes());
+    }
+    out
+}
+
+/// Create and remove the kind of file [`write_settings`] replaces `path` with. Its name is unique,
+/// so no lock is needed.
+fn try_write(path: &Path) -> std::io::Result<()> {
+    let tmp = temp_path(path.parent().unwrap_or(Path::new("/")));
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    fs::remove_file(&tmp)
+}
+
+/// Atomically replace settings, for the holder of the lock: the other lines are copied.
+fn write_settings(path: &Path, changes: &[(&str, &str)]) -> std::io::Result<()> {
+    let body = with_settings(&fs::read(path)?, changes);
     let dir = path.parent().unwrap_or(Path::new("/"));
     let tmp = temp_path(dir);
     let result = (|| {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        let body = current.strip_suffix(b"\n").unwrap_or(&current);
-        if !current.is_empty() {
-            for line in body.split(|&b| b == b'\n') {
-                let trimmed = line.iter().position(|&b| b != b' ' && b != b'\t').map_or(&line[..0], |p| &line[p..]);
-                let assigns = trimmed.starts_with(key.as_bytes()) && trimmed.get(key.len()) == Some(&b'=');
-                if !assigns {
-                    file.write_all(line)?;
-                    file.write_all(b"\n")?;
-                }
-            }
-        }
-        writeln!(file, "{key}='{}'", value.replace('\'', "'\\''"))?;
+        file.write_all(&body)?;
         file.sync_all()?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         fs::rename(&tmp, path)
@@ -504,50 +829,91 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn create_from_template(path: &Path) -> std::io::Result<()> {
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    file.write_all(TEMPLATE.as_bytes())
+    let _lock = lock_directory(path, LOCK_WAIT)?; // no program may change it before it is complete
+    write_new(path, TEMPLATE.as_bytes())
 }
 
-/// `cmail config init`: create a private template; keep an existing file.
-pub fn init(path: &Path) -> Result<String> {
-    if exists_or_link(path) {
-        read_file(path)?;
-        return Ok(format!("Configuration already exists: {}", path.display()));
-    }
-    let parent = path.parent().unwrap_or(Path::new("/"));
+/// A new private file, for the holder of the lock. It never replaces one, and leaves none if it fails.
+fn write_new(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    file.write_all(body).inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
+}
+
+/// Create private files that are all in the directory of the first, or none of them. No file is replaced.
+pub fn create_files(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    let Some((first, _)) = files.first() else { return Ok(()) };
+    let parent = first.parent().unwrap_or(Path::new("/"));
     if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
         return config_error("configuration parent must not be a symlink");
     }
     if create_private_dir(parent).is_err() {
-        return die("could not create configuration directory; check permissions");
+        return die(Problem::new("could not create configuration directory").next("; ", "check permissions"));
     }
-    if create_from_template(path).is_err() {
-        return die("could not create configuration; check the selected path and directory permissions");
+    let created = lock_directory(first, LOCK_WAIT).and_then(|_lock| {
+        for (done, (path, body)) in files.iter().enumerate() {
+            write_new(path, body).inspect_err(|_| {
+                for (path, _) in &files[..done] {
+                    let _ = fs::remove_file(path);
+                }
+            })?;
+        }
+        Ok(())
+    });
+    if created.is_err() {
+        return die(Problem::new("could not create configuration")
+            .next("; ", "check the selected path and directory permissions"));
     }
-    Ok(format!("Created private configuration: {}\nNext: cmail setup", path.display()))
+    Ok(())
+}
+
+/// Delete a configuration file whatever it contains; a symlink goes, not what it points to.
+pub fn delete_file(path: &Path) -> Result<()> {
+    let _lock = lock_file(path, "nothing was deleted", || {})?;
+    if fs::remove_file(path).is_err() {
+        return die(Problem::new(format!("could not delete {}", path.display()))
+            .next(" — ", "check that it still exists and the directory permissions"));
+    }
+    Ok(())
+}
+
+/// Create a private template, for `domain` if given. False when there is a file already, which is kept.
+pub fn init(path: &Path, domain: Option<&str>) -> Result<bool> {
+    if exists_or_link(path) {
+        read_file(path)?;
+        return Ok(false);
+    }
+    let domain = domain.map(str::to_ascii_lowercase);
+    let settings: Vec<(&str, &str)> = domain.iter().map(|domain| ("DOMAIN", domain.as_str())).collect();
+    create_files(&[(path.to_path_buf(), with_settings(TEMPLATE.as_bytes(), &settings))])?;
+    Ok(true)
 }
 
 /// Setup-only creation and permission repair (the old `env_init`).
-pub fn ensure_file(path: &Path) -> Result<()> {
+pub fn ensure_file(ctx: &Context<'_>, path: &Path) -> Result<()> {
     if !exists_or_link(path) {
-        let created = path.parent().map_or(Ok(()), create_private_dir).and_then(|_| create_from_template(path));
-        if created.is_err() {
-            return die(format!(
-                "could not create config at {} — check the parent directory is writable, or create it with cmail config init, then re-run cmail setup",
-                path.display()
-            ));
+        let created = path.parent().map_or(Ok(()), create_private_dir).map(|_| create_from_template(path));
+        match created {
+            Ok(Ok(())) => ctx.info(&format!("created {}", path.display())),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {} // another program was faster
+            _ => {
+                return die(Problem::new(format!("could not create config at {}", path.display()))
+                    .next(" — ", "check the parent directory is writable, or create it with ")
+                    .step(Step::CreateSettings)
+                    .and(", then re-run ")
+                    .step(Step::Setup))
+            }
         }
-        ui::log(&format!("created {}", path.display()));
     }
     let meta = fs::symlink_metadata(path);
     if !meta.as_ref().is_ok_and(|m| m.file_type().is_file() && m.uid() == unsafe { libc::geteuid() }) {
         return die("config must be a user-owned regular file, not a symlink");
     }
     if fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_err() {
-        return die(format!(
-            "could not secure config at {} — check file ownership/permissions, set chmod 600, then re-run cmail setup",
-            path.display()
-        ));
+        return die(Problem::new(format!("could not secure config at {}", path.display()))
+            .next(" — ", "check file ownership/permissions, set chmod 600, then re-run ")
+            .step(Step::Setup));
     }
     Ok(())
 }
@@ -714,6 +1080,10 @@ mod tests {
         assert!(local_valid("first.last") && local_valid("a.b.c") && local_valid("a"), "single dots between atoms");
     }
 
+    fn write_setting(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+        Locked::open(path).unwrap().write(&[(key, value)])
+    }
+
     fn private(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("config");
         fs::write(&path, body).unwrap();
@@ -761,6 +1131,160 @@ mod tests {
     }
 
     #[test]
+    fn set_checked_refuses_what_config_set_refuses_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n";
+        let path = private(dir.path(), body);
+        let message = |key: &str, value: &str| {
+            let read = || -> Result<Config> { panic!("{key} was read before its value was checked") };
+            match set_checked(read, None, key, value) {
+                Err(Error::Config(problem)) => problem.message,
+                other => panic!("{key}={value:?}: {other:?}"),
+            }
+        };
+        assert_eq!(message("DOMAIN", "bad..example"), "DOMAIN has invalid input");
+        assert_eq!(message("DEST_EMAIL", "nope"), "DEST_EMAIL has invalid input");
+        assert_eq!(message("GDDY_PAT", "tab\there"), "GDDY_PAT has invalid input");
+        assert_eq!(message("CF_ZONE_ID", "zone"), "CF_ZONE_ID has invalid input");
+        let long = format!("{}@example.net", "a".repeat(4085));
+        assert_eq!(message("DEST_EMAIL", &long), "value exceeds 4096 bytes");
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+    }
+
+    #[test]
+    fn set_checked_takes_a_value_of_4096_bytes_and_clears_with_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "DOMAIN=example.com\nGDDY_PAT=old\n");
+        let token = "t".repeat(4096);
+        set_checked(|| Config::saved(path.clone()), None, "GDDY_PAT", &token).unwrap();
+        assert!(read_file(&path).unwrap().contains(&("GDDY_PAT".into(), token)));
+        set_checked(|| Config::saved(path.clone()), None, "GDDY_PAT", "").unwrap();
+        assert!(read_file(&path).unwrap().contains(&("GDDY_PAT".into(), String::new())));
+    }
+
+    #[test]
+    fn set_checked_for_a_domain_refuses_another_domains_file_and_claims_one_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n";
+        let path = private(dir.path(), body);
+        let refused = set_checked(|| Config::saved(path.clone()), Some("Other.Example"), "DEST_EMAIL", "a@example.org");
+        let Err(Error::Config(problem)) = refused else { panic!("expected a refusal, got {refused:?}") };
+        let expected = format!("{} is for example.com, not for other.example; nothing was saved", path.display());
+        assert_eq!(problem.message, expected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        set_checked(|| Config::saved(path.clone()), Some("EXAMPLE.com"), "DEST_EMAIL", "a@example.org").unwrap();
+        assert!(read_file(&path).unwrap().contains(&("DEST_EMAIL".into(), "a@example.org".into())));
+
+        let path = private(dir.path(), "CF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        set_checked(|| Config::saved(path.clone()), Some("Example.NET"), "DEST_EMAIL", "a@example.org").unwrap();
+        let saved = read_file(&path).unwrap();
+        for (key, value) in [("DOMAIN", "example.net"), ("CF_ZONE_ID", ""), ("DEST_EMAIL", "a@example.org")] {
+            assert_eq!(value_of(&saved, key), value, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_save_check_leaves_the_directory_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "DOMAIN=example.com\n");
+        let config = Config { path: path.clone(), values: HashMap::new() };
+        config.check_saveable().unwrap();
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["config"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "DOMAIN=example.com\n");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let unsaveable = config.check_saveable();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let Err(Error::Fail(problem)) = unsaveable else { panic!("expected a failure, got {unsaveable:?}") };
+        assert!(problem.message.starts_with("could not save the configuration"), "{}", problem.message);
+    }
+
+    #[test]
+    fn concurrent_writes_to_one_file_all_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "# keep\n");
+        std::thread::scope(|scope| {
+            for key in ["DOMAIN", "ADDRESSES", "NOTIFY_FROM"] {
+                let path = &path;
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        let value = format!("{key}{round}");
+                        write_setting(path, key, &value).unwrap();
+                        // Only this thread changes this key, so no other write may bring back an old value.
+                        let saved = read_file(path).unwrap();
+                        assert!(saved.contains(&(key.into(), value)), "{key} {round}: {saved:?}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_domain_file_is_found_by_a_domain_name_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join(".env");
+        let own = dir.path().join("domains/example.org.env");
+        assert_eq!(domain_path(&default, "Example.ORG"), Some(own.clone()));
+        for bad in ["", "..", "../example.org", "a/b.com", "/etc/passwd.com", "example", "example.org/", "a.com\0.io"] {
+            assert_eq!(domain_path(&default, bad), None, "{bad:?}");
+        }
+
+        assert_eq!(own_file(&default, "example.org"), None); // no file of its own
+        fs::create_dir(dir.path().join("domains")).unwrap();
+        fs::write(&own, "").unwrap();
+        assert_eq!(own_file(&default, "Example.org"), Some(own.clone())); // and no default file either
+        let write_default = |body: &str| fs::rename(private(dir.path(), body), &default).unwrap();
+        write_default("DOMAIN=example.com\n");
+        assert_eq!(own_file(&default, "example.org"), Some(own));
+        write_default("DOMAIN=Example.org\n");
+        assert_eq!(own_file(&default, "example.org"), None); // the default file has this domain
+    }
+
+    #[test]
+    fn the_lock_is_waited_for_and_then_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "DOMAIN=example.com\n");
+        let held = Locked::open(&path).unwrap();
+        let started = Instant::now();
+        let wait = Duration::from_millis(50);
+        assert_eq!(lock_directory(&path, wait).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() >= wait);
+        drop(held);
+        assert!(lock_directory(&path, Duration::ZERO).unwrap().is_some());
+    }
+
+    #[test]
+    fn waiting_for_the_lock_is_reported_once_and_only_when_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "DOMAIN=example.com\n");
+        let reported = std::cell::Cell::new(0);
+        let held = Locked::open(&path).unwrap();
+        let wait = Duration::from_millis(50);
+        let report = || reported.set(reported.get() + 1);
+        assert_eq!(lock_directory_or_wait(&path, wait, report).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(reported.get(), 1);
+        drop(held);
+        drop(Locked::open_or_wait(&path, report).unwrap());
+        assert_eq!(reported.get(), 1);
+    }
+
+    #[test]
+    fn a_new_domain_drops_the_zone_saved_for_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let zone = "a".repeat(32);
+        let path = private(dir.path(), &format!("DOMAIN=example.com\nCF_ZONE_ID={zone}\n"));
+        let mut config = Config::read(path.clone(), &Overrides::default()).unwrap();
+        // Another program sets the new domain and its zone first: they belong together, so they stay.
+        let other = "b".repeat(32);
+        Locked::open(&path).unwrap().write(&[("DOMAIN", "example.org"), ("CF_ZONE_ID", &other)]).unwrap();
+        config.set("DOMAIN", "example.org").unwrap();
+        assert_eq!(value_of(&read_file(&path).unwrap(), "CF_ZONE_ID"), other);
+        config.set("DOMAIN", "example.net").unwrap();
+        let saved = read_file(&path).unwrap();
+        assert_eq!((value_of(&saved, "DOMAIN"), value_of(&saved, "CF_ZONE_ID")), ("example.net", ""));
+    }
+
+    #[test]
     fn redaction() {
         let mut config = Config { path: PathBuf::new(), values: HashMap::new() };
         for key in KEYS {
@@ -790,5 +1314,17 @@ mod tests {
         assert!(key_valid("CF_SENDING_TOKEN") && is_secret("CF_SENDING_TOKEN"));
         assert!(field_valid("CF_SENDING_TOKEN", "abc_DEF-123"));
         assert!(!field_valid("CF_SENDING_TOKEN", "a\tb"));
+    }
+
+    #[test]
+    fn files_are_created_together_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join("domains").join(name);
+        create_files(&[(at("b.env"), b"old".to_vec())]).unwrap();
+        // The second file appears after the checks, as another program could make it.
+        let files = [(at("a.env"), b"new".to_vec()), (at("b.env"), b"new".to_vec()), (at("c.env"), b"new".to_vec())];
+        assert!(create_files(&files).is_err());
+        assert!(!exists_or_link(&at("a.env")) && !exists_or_link(&at("c.env")));
+        assert_eq!(fs::read(at("b.env")).unwrap(), b"old");
     }
 }

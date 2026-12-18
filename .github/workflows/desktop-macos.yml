@@ -1,0 +1,45 @@
+name: Desktop on macOS
+
+# The desktop crate's tests, the parity tests with cmail included, on macOS. Never on pull
+# requests: a macOS runner GitHub does not hand out would hold up every pull request (#103), so
+# this runs after a merge to main or next, or by hand. The window check needs the Accessibility
+# permission, which hosted runners do not have, so it runs on Linux only (desktop.yml).
+on:
+  push:
+    branches: [main, next]
+    paths:
+      - 'desktop/**'
+      - 'src/**'
+      - 'tests/fixture_server.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/desktop-macos.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Show Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          cargo --version
+      - name: Build the CLI
+        run: cargo build --locked
+      - name: Lint and test the desktop crate
+        working-directory: desktop
+        env:
+          CMAIL_BIN: ${{ github.workspace }}/target/debug/cmail
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked

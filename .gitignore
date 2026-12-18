@@ -4,5 +4,6 @@
 /_site/
 __pycache__/
 /target/
+/desktop/target/
 .idd/cache/
 .DS_Store

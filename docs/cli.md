@@ -39,6 +39,7 @@ Configuration defaults to `~/.config/cmail/.env` (`$XDG_CONFIG_HOME/cmail/.env` 
 | Command | What it does |
 |---|---|
 | `cmail setup` | Guided receiving setup in a terminal |
+| `cmail setup --domain DOMAIN` | Set up a further domain in a configuration file of its own |
 | `cmail setup --dry-run` | Read-only provider inspection and plan with blockers |
 | `cmail status` | Zone, routing, destinations, and rules report |
 | `cmail` | With no command: same as `cmail list` for the configured domain; help until `DOMAIN` and the token are set |
@@ -58,6 +59,11 @@ Configuration defaults to `~/.config/cmail/.env` (`$XDG_CONFIG_HOME/cmail/.env` 
 | `cmail config set KEY VALUE` | Atomically update a public setting |
 | `cmail config set KEY --stdin` | Read one setting from stdin; required for secrets |
 | `cmail config path` | Print the resolved configuration path |
+| `cmail domains list` | Every domain's configuration file and whether it is ready |
+| `cmail domains add DOMAIN` | Create a mode-600 configuration file for a domain; preserve an existing one |
+| `cmail domains import FILE...` | Copy existing configuration files, each to the file for its `DOMAIN` |
+| `cmail domains remove DOMAIN [--yes]` | Delete a domain's local configuration file; changes nothing at Cloudflare |
+| `cmail app` | Open the desktop app, `cmail-app`, when it is installed next to `cmail` or on `PATH` |
 | `cmail completion bash\|zsh\|fish` | Print shell completions |
 | `cmail help config set` | Help for any command path |
 
@@ -181,6 +187,28 @@ Precedence: explicit command options → environment values → configuration fi
 
 Select a config with `--config PATH`; otherwise `CMAIL_CONFIG`, legacy `ENV_FILE`, and `${XDG_CONFIG_HOME:-~/.config}/cmail/.env` are tried in order. Global environment settings are `CMAIL_FORMAT`, `CMAIL_TIMEOUT`, `CMAIL_VERBOSE`, and `CMAIL_QUIET` (boolean settings use 0 or 1). Explicit global flags override those settings.
 
+A domain can have a file of its own, `domains/<domain>.env` in the directory of the default file (normally `~/.config/cmail/domains/example.org.env`, with the domain in lowercase). It has the same format and the same safety checks. Every command that works on a domain takes `--domain example.org` and then uses that file, unless you chose a file with `--config`, `CMAIL_CONFIG` or `ENV_FILE`, or the default file has that `DOMAIN`. `--domain` also goes before an exported `DOMAIN`. The commands that error messages suggest for a domain's own file include `--config` with its path.
+
+If the domain has no file of its own:
+
+- `setup` creates it, unless the default file is missing or has no `DOMAIN` yet: then the domain goes there. The other files are not changed, and setup asks for the inbox and the token again. Before this version, setup replaced the domain in the default file; `cmail setup --config ~/.config/cmail/.env --domain example.org` still does. A preview creates nothing and uses the settings in the default file.
+- `status`, `list` and `forward` use the default file, so they also work for another zone its token can read.
+- `config init` creates it with `DOMAIN` set, and so does `domains add`. `config path` prints where it would be, and `doctor` reports it as missing.
+- The other commands stop with exit 3 and say how to create it.
+
+`config set` refuses to change a file that is for another domain than `--domain`. If the file has no `DOMAIN` yet, it also saves this one. `domains` and `completion` do not accept the option.
+
+Environment values go before a domain's file as before any other, so a variable exported for one domain also applies to the next. When one replaces a value in a domain's file, cmail names the variable on stderr, never its value. It does not warn for the default file used without `--domain`.
+
+`cmail domains` manages these files. It never contacts a provider and works on the default location, whatever `CMAIL_CONFIG` or `ENV_FILE` says; `--config` is refused (exit 2).
+
+- `domains list` shows the default file and every file in `domains/`, as saved: exported variables are not counted. The state is `ready`; `incomplete`, when a required setting is empty; `invalid`, when commands would refuse the file or its `DOMAIN` is not the one in its name; or `unused`, when the default file is for the same domain. Piped, each record holds the domain, the state, `default` or `own`, the path and the reason. It exits 0 whatever the states are.
+- `domains add DOMAIN` creates the file from the template with `DOMAIN` set. If the domain is already configured, it changes nothing and exits 0 (`"created": false` in JSON).
+- `domains import FILE...` copies existing files, such as `.env-example.org` from a checkout. The domain comes from `DOMAIN` in the file, not from its name. The file must be a regular file you own with valid settings, but it can have any mode: the copy has mode 600, and cmail warns if other users may be able to read the original. The original is not changed. Every file is checked first, and nothing is imported if one is refused, for example because its domain is already configured.
+- `domains remove DOMAIN` deletes only the domain's own local file, including the tokens in it. Nothing changes at Cloudflare, so mail is still forwarded. It asks first; without terminal input it needs `--yes`. It never deletes the default file.
+
+Several programs can change one file at the same time, such as two terminals or the cmail-setup skill: each change waits for the one before it, so none is lost. If another program keeps the file locked for 10 seconds, the change stops with exit 1 and saves nothing. The exception is the `DEST_EMAIL` update after `cmail forward`, which says when it starts to wait: the rule at Cloudflare has already changed, so forward only warns `could not save DEST_EMAIL=…`, saves nothing and still exits 0. Set it later with `cmail config set DEST_EMAIL`. This needs a file system that supports locks, and every program must be this version or newer: cmail 0.7.0 and older do not wait.
+
 Explicit public setup options are saved after validation. Environment-only overrides remain temporary. Changing DOMAIN clears its saved CF_ZONE_ID so another domain's zone cannot be reused. IDs discovered by setup are saved for subsequent runs.
 
 For secret input, use a private source without a value in the command arguments:
@@ -206,15 +234,15 @@ A successfully generated preview exits 0 even when its `data.blockers` array is 
 
 ## Output and timing
 
-Results go to stdout. Progress, prompts, warnings, and errors go to stderr. `--quiet` retains results and errors; `--verbose` adds redacted request context. They are mutually exclusive. On a terminal, status, list, doctor, config show/check, setup previews and `sending enable --dry-run` draw boxes with status marks (`●` ok, `▲` attention, `✗` failed). Boxes fit the terminal width: tables get a header row and a bar that counts ok, attention and failed items (for example `4/5 enabled`), and below 60 columns, such as a phone in portrait, each record stacks onto its own lines so no field is cut; below 30 columns the frame is dropped. Check lists (doctor, config check and both previews) keep every message and `next:` hint and count each state in the footer; `config show` marks required settings `●` set or `✗ missing`. Setup steps are numbered (`step 3/9`). Long setup waits (zone activation, destination verification, the `_dmarc` record) show one progress line with elapsed time against `--wait-timeout` when stderr is a terminal, and the usual notes otherwise. When stdout is piped, they print plain tab-separated records, one per line with no header, so they work with `cut`, `grep` and `awk`. `--format json` remains the stable scripting contract. A non-empty `NO_COLOR` or `--no-color` disables color; `FORCE_COLOR=1` styles output that is not a terminal (never JSON). Outside a UTF-8 locale, boxes use ASCII characters. `--no-browser` prints manual links; with `REGISTRAR=godaddy`, setup also requires an existing PAT in this mode to prevent automatic GoDaddy OAuth.
+Results go to stdout. Progress, prompts, warnings, and errors go to stderr. `--quiet` retains results and errors; `--verbose` adds redacted request context. They are mutually exclusive. On a terminal, status, list, doctor, domains list, config show/check, setup previews and `sending enable --dry-run` draw boxes with status marks (`●` ok, `▲` attention, `✗` failed). Boxes fit the terminal width: tables get a header row and a bar that counts ok, attention and failed items (for example `4/5 enabled`), and below 60 columns, such as a phone in portrait, each record stacks onto its own lines so no field is cut; below 30 columns the frame is dropped. Check lists (doctor, config check and both previews) keep every message and `next:` hint and count each state in the footer; `config show` marks required settings `●` set or `✗ missing`. Setup steps are numbered (`step 3/9`). Long setup waits (zone activation, destination verification, the `_dmarc` record) show one progress line with elapsed time against `--wait-timeout` when stderr is a terminal, and the usual notes otherwise. When stdout is piped, they print plain tab-separated records, one per line with no header, so they work with `cut`, `grep` and `awk`. `--format json` remains the stable scripting contract. A non-empty `NO_COLOR` or `--no-color` disables color; `FORCE_COLOR=1` styles output that is not a terminal (never JSON). Outside a UTF-8 locale, boxes use ASCII characters. `--no-browser` prints manual links; with `REGISTRAR=godaddy`, setup also requires an existing PAT in this mode to prevent automatic GoDaddy OAuth.
 
-JSON is available for status, list, doctor, notify, config show/check, setup previews, and `sending enable --dry-run`:
+JSON is available for status, list, doctor, notify, domains, config show/check, setup previews, and `sending enable --dry-run`:
 
 ```json
 {"schema_version":1,"command":"status","data":{"zone":{},"routing":{},"destinations":[],"rules":[]}}
 ```
 
-`cmail list` answers "which addresses exist and where does each one forward?" for the configured domain, or for any other zone the token can read with `--domain`. Each forward destination is marked `verified`, `unverified` (Cloudflare will not deliver until the verification link is clicked) or `unregistered`. Each rule is shown as enabled or disabled, and the catch-all rule is listed separately:
+`cmail list` answers "which addresses exist and where does each one forward?" for the configured domain, or with `--domain` for a domain that has its own configuration file or any other zone the token can read. Each forward destination is marked `verified`, `unverified` (Cloudflare will not deliver until the verification link is clicked) or `unregistered`. Each rule is shown as enabled or disabled, and the catch-all rule is listed separately:
 
 ```text
 ╭─┐example.com addresses┌───────────────────────────────────────╮
@@ -261,6 +289,10 @@ This is an illustrative example, not a measured live setup. The timer starts whe
 | 3 | Invalid/incomplete input or configuration |
 | 130 | Interrupted with Ctrl+C |
 | 143 | Terminated (SIGTERM) |
+
+## Desktop app
+
+`cmail app` starts `cmail-app`: the one next to `cmail`, else the one on `PATH`. Without it, `cmail app` exits 1 and says so. On Linux it needs a graphical session (`DISPLAY` or `WAYLAND_DISPLAY`); without one it exits 1, and the other commands work as before. `cmail --config FILE app` opens that file; otherwise the app uses the default file. The app uses only its configuration files, never exported settings such as `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG` or `ENV_FILE`, and shows tokens only as set or not set. The Addresses screen shows the domain of that file, as `cmail list` does. A panel beside the list changes where an address forwards, as `cmail forward` does on that file: to a typed inbox, to an inbox saved for the address, or it saves an inbox to switch to later. Each change is shown and asked first. An inbox Cloudflare does not know is registered only after a yes, which sends Cloudflare's verification email; the panel then says to click its link and try again. An inbox that is registered but not verified changes nothing, and the panel says how to verify it. Unlike `cmail forward --save`, saving an inbox asks first. The catch-all is shown but not changed. The Inboxes screen shows the destination inboxes of every domain that `cmail domains list` shows, grouped by the Cloudflare account that owns the domain, because one verification covers every domain in that account. Each inbox is `verified`, `unverified` or `unregistered`, and lists the addresses that forward to it, the catch-all included. A domain that cannot be loaded is named with the reason. The screen only reads; it registers and verifies nothing. The Domains screen lists every file that `cmail domains list` shows with its setup state, its zone status and whether Email Routing is enabled, as `cmail status` reports them, and what needs attention: a file that is not ready, a zone that is not active, disabled routing, or a read that failed. A domain that cannot be read says why in its own row, and the others still show. That screen only reads too. The Health screen runs the checks of `cmail doctor` on the file and shows each result with its next step; with Offline on, Cloudflare and GoDaddy are not asked, as with `cmail doctor --offline`. The Settings screen shows every setting and changes one with the checks of `cmail config set`. A token shows only as set or not set; a new one is typed into an empty masked field and is never shown. The Settings screen also imports existing `.env-*` files, given by their full paths, as `cmail domains import` does, into `domains/` beside the file. Each change asks first; No changes nothing. The Sending screen first shows the read-only plan of `cmail sending enable --dry-run` for the DMARC choice picked there (`auto`, `none` or `reject`, as `--dmarc` offers them): the DNS records Cloudflare adds and what happens to DMARC. Enable sending then onboards the domain as `cmail sending enable` does, with the same questions, and the records and the DMARC outcome come again with the question that approves the write; it needs `CF_SENDING_TOKEN` set on the Settings screen first. Send test message sends as `cmail notify` does, then offers the crontab command that sends the same message, with cmail's full path when the app finds it on its `PATH`, the file and `%` escaped for cron. `--domain` and `--format json` are refused (exit 2). `cmail-app --version` prints the same version as `cmail --version`.
 
 ## Shell completions
 

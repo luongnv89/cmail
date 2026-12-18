@@ -2,6 +2,182 @@
 
 ## Unreleased
 
+- The desktop app has a new look, the website's: black text on white, one gray
+  for what is secondary, and green only beside the screen shown. A sidebar groups
+  the eight screens by task and names the configuration file and which tokens it
+  sets; each screen opens with its heading, its status and Reload on the right.
+  Statuses are coloured by what they need (red failed, amber waiting, gray off),
+  the main action of a screen is the one black button, and setup's nine steps show
+  as a strip while it runs. Commands in the Sending plan's next steps are set in
+  mono, and each box on the Send as checklist sits beside the first line of its
+  step.
+  Headings use Source Serif 4 Display and the rest IBM Plex Sans and Mono, built
+  into the app under the SIL Open Font License (0.9 MB). The window opens at
+  1040×680 and still works at 720×420. `CMAIL_CF_API=http://127.0.0.1:PORT
+  cmail-app --config FILE --screenshot FILE --screen NAME` saves any screen,
+  for checks; --config and the loopback CMAIL_CF_API are required, so a check
+  never reaches your real config or Cloudflare.
+
+- The desktop app's Setup screen sets up domains at GoDaddy (#96). Pick
+  GoDaddy as the registrar, then **Choose GoDaddy domain**: the app signs in
+  with `gddy`, shows the sign-in output on the screen, and lists the account's
+  domains. Pick one, or type another name: the app shows its quote and buys it
+  only once you type the name exactly. The name goes in the form, and Start
+  setup runs the nine steps with GoDaddy as the registrar, showing the current
+  and new nameservers before it asks to change them. A file that uses GoDaddy is
+  no longer refused. The app finds `gddy` in `~/.local/bin`,
+  `/opt/homebrew/bin` and `/usr/local/bin` when it is not on its `PATH`, as
+  when the app is opened from Finder. `cmail setup` and `cmail doctor` still
+  look on `PATH` only, and print what they printed before.
+
+- The Setup screen can use a Cloudflare API token already saved for another
+  domain (#92). When the domain has no token of its own, it offers one choice for
+  each different token in the other domains' files, named by those domains, beside
+  entering a new token, which stays the default. The token is never shown; setup
+  checks it with Cloudflare before saving it for the new domain. A token made for
+  specific zones may still fail at the zone step, where setup finds or adds the
+  new zone; a token typed then replaces it.
+
+- The desktop app has a Send as screen (#95). It shows the steps of
+  `cmail send-as` as a checklist to tick, for sending from your custom address
+  in Gmail, with the pages to open, what to do when a step is blocked and how
+  to check that sending works. Above them it shows Google's notice that it will
+  remove third-party "Send as" starting January 2027. The app and `cmail
+  send-as` take the steps from the same place in the core, and `cmail send-as`
+  prints exactly what it printed before. The screen changes nothing.
+
+- The desktop app has a Sending screen (#94). It first shows the read-only plan
+  of `cmail sending enable --dry-run`: the DNS records Cloudflare adds and what
+  happens to DMARC, for the DMARC choice picked there (`auto`, `none` or
+  `reject`, as `--dmarc` offers them). Nothing is written before that plan is
+  shown. **Enable sending** onboards the domain as `cmail sending enable` does,
+  with the same questions; the records and the DMARC outcome come again with the
+  question that approves the write. It needs `CF_SENDING_TOKEN` set on the
+  Settings screen first. **Send test message** sends as `cmail notify` does, then
+  offers the crontab command that sends the same message, with cmail's full path
+  when the app finds it on its `PATH`, the configuration file and `%` escaped for
+  cron. A next step to enable sending
+  again now names the Sending screen. Parity tests check that the app and
+  `cmail` send the same requests for each DMARC choice and for the test message.
+
+- The desktop app rechecks pending domains while it is open (#93). Every minute,
+  whichever screen is shown, it reads Cloudflare again for each zone that is
+  pending, initializing or not read yet, with reads only. When a pending zone
+  becomes active, a banner says so, read out by screen readers, with Continue
+  setup for that domain, which opens the Setup screen with it filled in. The
+  Domains screen shows the new status without loading again. `cmail setup` and
+  the app now share one rule for what a zone status means.
+
+- The desktop app has a Setup screen (#91). It sets up receiving for a domain at
+  any registrar in the nine steps of `cmail setup`, without a terminal. Preview
+  shows what setup would do and changes nothing. Start asks first, then shows each
+  step and what it reports as it comes, including the nameservers to set while it
+  waits for Cloudflare. Cancel stops before the next step, keeping what was saved,
+  and Continue goes on with a domain's saved file, also after the app was closed,
+  skipping what is done. The token stays in memory until Cloudflare accepts it.
+  Domains at GoDaddy are set up there too (#96). Messages in the app
+  that said to run `cmail setup` in a terminal now point to the Setup screen.
+
+- Tests check that the desktop app and `cmail` do the same thing (#90). Each
+  action, such as changing where an address forwards or saving a setting, is
+  taken by the app and by `cmail` against a loopback Cloudflare; both must send
+  the same requests and leave the same configuration file, and a change one
+  makes shows in the other when it reads the file again. `make test-app` runs
+  them with the other desktop tests. CI runs the desktop tests on Linux for
+  every pull request that changes the app or the core, and now also on macOS
+  after a merge to `main` or `next`.
+
+- The desktop app's Addresses screen can change where an address forwards
+  (#87). A panel beside the list shows where the chosen address forwards,
+  whether each inbox is verified, and the inboxes saved for it. It changes the
+  address to a typed inbox, saves an inbox, or switches to a saved one, as
+  `cmail forward` does, and keeps the result in view. An inbox Cloudflare does
+  not know is registered only after a yes, which sends Cloudflare's
+  verification email; the panel then says to click its link. Saving an inbox
+  asks first, so a closing app waits for a save that was approved (#142). The
+  catch-all is shown but not changed.
+
+- The desktop app has a Domains screen (#86). It lists every configured domain
+  with its setup state (`ready`, `incomplete`, `invalid` or `unused`, as
+  `cmail domains list` says), its zone status and its Email Routing, in the
+  words of `cmail status`, and what needs attention. A domain whose file cannot
+  be used or whose Cloudflare data cannot be read says why in its own row, and
+  the others still show. An unused file is listed but needs nothing. The screen
+  changes nothing.
+
+- The desktop app has Health and Settings screens (#89). Health shows each check
+  of `cmail doctor` with its result and next step, and an Offline switch leaves
+  out Cloudflare and GoDaddy. Settings shows every setting and changes one with
+  the checks of `cmail config set`. Tokens show only as set or not set; a new one
+  is typed into an empty masked field and never shown. Settings also imports
+  existing `.env-*` files, as `cmail domains import` does. Each change asks
+  first, and No changes nothing. Next steps in the app's errors now name the
+  Settings screen instead of the configuration file. `cmail doctor` and
+  `cmail config set` are unchanged.
+
+- The desktop app has an Inboxes screen (#88). It shows the destination inboxes of
+  every configured domain, grouped by the Cloudflare account that owns the
+  domain, because one verification covers every domain in that account. Each
+  inbox shows whether it is verified and which addresses forward to it. A domain
+  whose file cannot be used or whose Cloudflare data cannot be read is named
+  with the reason, and the others still show. The screen changes nothing.
+- Added `cmail app`, which opens the desktop app, `cmail-app`, from next to
+  `cmail` or from `PATH` (#85). On Linux without a display it says so and exits 1;
+  the other commands still work. The app now links the cmail core instead of
+  running `cmail list`, reads only its configuration file and never exported
+  settings such as `DOMAIN`, shows tokens only as set or not set, and asks in a
+  dialog that shows what a change replaces. `cmail-app --version` prints the
+  same version as `cmail --version`; its `--cmail` option is gone.
+- Added a trial desktop window in `desktop/` that shows the addresses of the
+  configured domain, as `cmail list` reports them (#75). It is a separate crate
+  for trying out egui and is not part of any release; the CLI is unchanged.
+- Added a trial Homebrew formula, `packaging/homebrew/cmail-trial.rb`, that
+  installs the CLI and the trial window together (#76). It is not published;
+  `desktop/README.md` has the install times, macOS behaviour and Linux libraries.
+- The trial formula signs `cmail` inside the app bundle before the bundle itself,
+  so the install no longer stops at its `codesign` step on Intel Macs, where the
+  linker leaves programs unsigned (#110). `brew test` now checks the signature.
+- The trial window works better with a keyboard and a screen reader (#106).
+  Reload keeps the focus through a reload, Left and Right scroll the list
+  sideways when the window is too narrow, a finished or failed load is
+  announced, the domain is a heading, the addresses are a table, and the window
+  has a name on Linux.
+- Each further domain can have a configuration file of its own,
+  `~/.config/cmail/domains/<domain>.env`, in the same format as the default one
+  (#82). An existing `.env` stays the default and needs no change.
+- Every command that works on a domain accepts `--domain` and uses that domain's
+  file (#84). Before, only `setup`, `list` and `forward` did. cmail names exported
+  variables that replace a value in a domain's file.
+- **Changed:** `cmail setup --domain` for a further domain creates a file for it
+  instead of replacing the domain in the default file (#84). To replace it, pass
+  that file with `--config`. The first domain still goes to the default file.
+- Added `cmail domains list|add|import|remove` to manage these files, each with
+  `--format json` (#83). `import` copies existing files such as
+  `.env-example.org`, also when their mode is not 600; the copy is private and
+  the original is unchanged. `remove` deletes only the local file, after asking
+  (or with `--yes`), and changes nothing at Cloudflare.
+- `cmail setup` checks that it can save the configuration before it contacts
+  Cloudflare or GoDaddy, and stops at step 2 with exit 1 when it cannot (#120).
+  Before, a complete configuration in a directory cmail could not write could
+  get as far as creating the Cloudflare zone and then fail to save its ID.
+- When the `DEST_EMAIL` update after `cmail forward` has to wait for another
+  program that is saving the configuration, cmail now says so before it waits
+  (#118). The test of that update no longer depends on how fast the machine is.
+- Programs that change the same configuration file at the same time no longer
+  lose each other's changes (#82). For example, two `cmail forward --save` runs
+  could lose an inbox. The cmail-setup skill's `set_config.py` waits in the same
+  way; cmail 0.7.0 and older do not.
+- With `--domain` for a domain that has its own file, the hints `notify` and
+  `sending enable` print after a Cloudflare error, and in the `sending enable`
+  plan, name that file: `cmail --config FILE config set CF_SENDING_TOKEN --stdin`
+  and `cmail --config FILE sending enable` (#124). Before, they printed a bare
+  `cmail ...` command that changed the default file, which belongs to another
+  domain. Without `--domain` the hints are unchanged.
+- In the desktop app, Cancel now stops a GoDaddy sign-in that is still waiting
+  (#185): `gddy auth login` is ended within seconds instead of running until it
+  finishes or times out, and no further `gddy` call is made. A call that changes
+  something, such as a domain purchase, still runs to its end.
+
 ## v0.7.0 — 2026-12-16
 
 - `cmail forward` can switch an address back and forth between saved inboxes

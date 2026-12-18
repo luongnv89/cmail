@@ -78,6 +78,11 @@ bash install.sh --local      # or: cargo install --path .</code></pre>
             <tr><td><code>cmail config check</code></td><td>Validate settings</td><td>No</td></tr>
             <tr><td><code>cmail config set KEY VALUE</code></td><td>Update one setting</td><td>Local file</td></tr>
             <tr><td><code>cmail config path</code></td><td>Print the config path in use</td><td>No</td></tr>
+            <tr><td><code>cmail domains list</code></td><td>Show each domain’s config file and whether it is ready</td><td>No</td></tr>
+            <tr><td><code>cmail domains add DOMAIN</code></td><td>Create a config file for a domain</td><td>Local file</td></tr>
+            <tr><td><code>cmail domains import FILE...</code></td><td>Copy existing config files, such as <code>.env-example.org</code></td><td>Local file</td></tr>
+            <tr><td><code>cmail domains remove DOMAIN</code></td><td>Delete a domain’s config file; nothing changes at Cloudflare</td><td>Local file, asks first</td></tr>
+            <tr><td><code>cmail app</code></td><td>Open the desktop app when <code>cmail-app</code> is installed; it uses only the config files and asks before it changes one</td><td>No</td></tr>
             <tr><td><code>cmail completion SHELL</code></td><td>Print bash, zsh or fish completions</td><td>No</td></tr>
             <tr><td><code>cmail help [COMMAND]</code></td><td>Help for any command</td><td>No</td></tr>
           </tbody>
@@ -133,6 +138,7 @@ cmail config check</code></pre>
           </tbody>
         </table></div>
         <p><strong>Precedence:</strong> command option → environment variable → config file → default. Pick another file with <code>--config PATH</code> or <code>CMAIL_CONFIG</code>.</p>
+        <p><strong>More than one domain:</strong> give each further domain its own file, <code>~/.config/cmail/domains/&lt;domain&gt;.env</code>, with <code>cmail domains add DOMAIN</code> or <code>cmail domains import FILE</code>. <code>cmail setup --domain DOMAIN</code> creates it too. Every command uses it with <code>--domain</code>, and cmail names exported variables that replace a value in it.</p>
         <p class="callout">Values are plain literals. Shell commands and <code>$(…)</code> expansions are rejected. Secrets never go on the command line.</p>
       </section>
 
@@ -153,7 +159,7 @@ cmail config set REGISTRAR godaddy    # opt in permanently</code></pre>
         <pre><code>cmail setup --dry-run --format json
 cmail status --format json | jq '.data.rules'
 cmail doctor --offline --format json</code></pre>
-        <p>JSON is available for <code>status</code>, <code>list</code>, <code>doctor</code>, <code>notify</code>, <code>config show/check</code> and previews (<code>setup --dry-run</code>, <code>sending enable --dry-run</code>):</p>
+        <p>JSON is available for <code>status</code>, <code>list</code>, <code>doctor</code>, <code>notify</code>, <code>domains</code>, <code>config show/check</code> and previews (<code>setup --dry-run</code>, <code>sending enable --dry-run</code>):</p>
         <pre><code>{"schema_version":1,"command":"status","data":{"zone":{},"routing":{},"destinations":[],"rules":[]}}</code></pre>
         <p class="meta">Setup, forward, send-as and sending enable need a real terminal. In scripts, use <code>--dry-run</code>.</p>
       </section>
@@ -162,6 +168,7 @@ cmail doctor --offline --format json</code></pre>
         <h2 id="options-h">Global options</h2>
         <div class="table-wrap"><table class="cmd-table">
           <tbody>
+            <tr><td><code>--domain DOMAIN</code></td><td>Domain to use, with its own config file if it has one</td></tr>
             <tr><td><code>-c, --config PATH</code></td><td>Use a specific config file</td></tr>
             <tr><td><code>-f, --format text|json</code></td><td>Report format</td></tr>
             <tr><td><code>-v, --verbose</code> / <code>-q, --quiet</code></td><td>More (redacted) detail / less progress</td></tr>

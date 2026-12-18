@@ -1,29 +1,26 @@
 //! cmail — free custom-domain email with Cloudflare Email Routing.
 
 mod cli;
-mod cloudflare;
 mod commands;
-mod config;
-mod error;
-mod godaddy;
-mod output;
-mod style;
 mod term;
+mod terminal;
 mod ui;
+mod wording;
 
-use std::path::PathBuf;
+#[cfg(test)]
+#[path = "../tests/support/probe.rs"]
+mod probe;
+#[cfg(test)]
+#[allow(dead_code)] // the unit tests need only part of it
+#[path = "../tests/support/mod.rs"]
+mod support;
+
+// Modules here reach the shared core as `crate::config`, `crate::context` and so on.
+use cmail::{cloudflare, config, context, error, find_in_path, output, style};
+use std::sync::Arc;
 
 fn env_value(key: &str) -> Option<String> {
     std::env::var(key).ok()
-}
-
-/// First executable named `tool` on PATH (the old `type -P`).
-pub fn find_in_path(tool: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()).map(|dir| dir.join(tool)).find(|candidate| {
-        std::fs::metadata(candidate).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
 }
 
 fn run() -> i32 {
@@ -37,46 +34,45 @@ fn run() -> i32 {
         cli::Parsed::Run(invocation) => invocation,
         cli::Parsed::Done(code, error) => {
             if let Some((message, command)) = error {
-                ui::init(ui::Ctx { command, err: err_mode, ..default_ctx() });
-                return ui::report(&error::Error::Usage(message));
+                let options = ui::Options {
+                    json: false,
+                    verbose: false,
+                    quiet: false,
+                    no_browser: false,
+                    command,
+                    program: "cmail".into(),
+                    err: err_mode,
+                    out: style::Mode::plain(),
+                };
+                return ui::Ui::new(options).report(&error::Error::Usage(message.into()));
             }
             return code;
         }
     };
-    let wait_timeout = match &invocation.cli.command {
-        Some(cli::Command::Setup(setup)) => setup.wait_timeout,
-        Some(cli::Command::Sending { command: Some(cli::SendingCommand::Enable(args)) }) => args.wait_timeout,
-        _ => 1200,
-    };
-    ui::init(ui::Ctx {
+    let (path, program) = commands::select(&invocation.cli);
+    let ui = Arc::new(ui::Ui::new(ui::Options {
         json: invocation.json,
-        timeout: invocation.timeout,
-        wait_timeout,
         verbose: invocation.verbose,
         quiet: invocation.quiet,
         no_browser: invocation.cli.global.no_browser,
         command: invocation.command_path.clone(),
+        program,
         err: err_mode,
         out: style::Mode::detect(&env, term::fd_is_tty(1), invocation.json, no_color, term::fd_columns(1)),
-    });
-    term::install_signal_handlers();
-    match commands::dispatch(&invocation) {
-        Ok(()) => 0,
-        Err(error) => ui::report(&error),
+    }));
+    term::install_signal_handlers(Arc::clone(&ui));
+    let mut ctx = context::Context::new(&*ui);
+    ctx.timeout = invocation.timeout;
+    match &invocation.cli.command {
+        Some(cli::Command::Setup(setup)) => ctx.wait_timeout = setup.wait_timeout,
+        Some(cli::Command::Sending { command: Some(cli::SendingCommand::Enable(args)) }) => {
+            ctx.wait_timeout = args.wait_timeout
+        }
+        _ => {}
     }
-}
-
-fn default_ctx() -> ui::Ctx {
-    ui::Ctx {
-        json: false,
-        timeout: 30,
-        wait_timeout: 1200,
-        verbose: false,
-        quiet: false,
-        no_browser: false,
-        command: String::new(),
-        err: style::Mode::plain(),
-        out: style::Mode::plain(),
+    match commands::dispatch(&ctx, &ui, &invocation, path) {
+        Ok(()) => 0,
+        Err(error) => ui.report(&error),
     }
 }
 

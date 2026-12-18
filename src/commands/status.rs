@@ -1,18 +1,19 @@
 //! `cmail status` and `cmail list`: read-only reports of Cloudflare state.
 
 use crate::cloudflare::{describe_targets, Cf};
-use crate::config::{Config, Overrides};
+use crate::config::{Config, Source};
+use crate::context::Context;
 use crate::error::{config_error, Result};
-use crate::output::{self, envelope, record};
+use crate::output::{envelope, record};
 use crate::style::{
     self, boxed, clean, col, grid, span, stack, status as mark, wrap_col, Level, Line, Mode, Record, Role,
 };
-use crate::ui;
+use crate::ui::Ui;
 use serde_json::Value;
-use std::path::PathBuf;
 
-fn load(path: PathBuf, overrides: &Overrides, missing: &str) -> Result<(Config, Cf)> {
-    let config = Config::load(path, overrides)?;
+fn load(source: Source, missing: &str) -> Result<(Config, Cf)> {
+    let overrides = source.overrides();
+    let config = Config::load(source.path, &overrides)?;
     if config.get("DOMAIN").is_empty() || config.get("CLOUDFLARE_API_TOKEN").is_empty() {
         return config_error(missing);
     }
@@ -41,15 +42,15 @@ fn cell(role: Role, value: &str) -> Line {
     vec![span(role, clean(value, false))]
 }
 
-pub fn status(path: PathBuf) -> Result<()> {
-    let (config, cf) =
-        load(path, &Overrides::default(), "DOMAIN and CLOUDFLARE_API_TOKEN are required; run cmail setup")?;
-    let zone = cf.zone_id_for_domain(&config)?;
-    let data = cf.status_data(&zone, config.get("DOMAIN"))?;
-    if ui::ctx().json {
-        output::print(&envelope("status", data));
+pub fn status(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
+    let missing = format!("DOMAIN and CLOUDFLARE_API_TOKEN are required; run {} setup", ui.options.program);
+    let (config, cf) = load(source, &missing)?;
+    let zone = cf.zone_id_for_domain(ctx, &config)?;
+    let data = cf.status_data(ctx, &zone, config.get("DOMAIN"))?;
+    if ui.options.json {
+        ui.print(&envelope("status", data));
     } else {
-        output::print(&render_status(&ui::ctx().out, &data));
+        ui.print(&render_status(&ui.options.out, &data));
     }
     Ok(())
 }
@@ -196,27 +197,26 @@ fn forwarding(rows: &[(Line, String, Line)], room: usize) -> Vec<Line> {
 /// Until DOMAIN and CLOUDFLARE_API_TOKEN are set, text mode shows the help
 /// (its "Start here" steps) instead; JSON always gets `list`'s result, and an
 /// unreadable configuration is reported by `list` itself.
-pub fn default_list(path: PathBuf) -> Result<()> {
-    if !ui::ctx().json {
-        let configured = Config::read(path.clone(), &Overrides::default())
+pub fn default_list(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
+    if !ui.options.json {
+        let configured = Config::read(source.path.clone(), &source.overrides())
             .map_or(true, |c| !c.get("DOMAIN").is_empty() && !c.get("CLOUDFLARE_API_TOKEN").is_empty());
         if !configured {
-            crate::cli::print_help(&ui::ctx().out);
+            crate::cli::print_help(&ui.options.out);
             return Ok(());
         }
     }
-    list(path, None)
+    list(ctx, ui, source)
 }
 
-pub fn list(path: PathBuf, domain: Option<String>) -> Result<()> {
-    let overrides = Overrides { domain, ..Overrides::default() };
-    let (config, cf) = load(path, &overrides, "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN are required")?;
-    let zone = cf.zone_id_for_domain(&config)?;
-    let data = cf.list_data(&zone, config.get("DOMAIN"))?;
-    if ui::ctx().json {
-        output::print(&envelope("list", data));
+pub fn list(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
+    let (config, cf) = load(source, "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN are required")?;
+    let zone = cf.zone_id_for_domain(ctx, &config)?;
+    let data = cf.list_data(ctx, &zone, config.get("DOMAIN"))?;
+    if ui.options.json {
+        ui.print(&envelope("list", data));
     } else {
-        output::print(&render_list(&ui::ctx().out, &data));
+        ui.print(&render_list(&ui.options.out, &data));
     }
     Ok(())
 }

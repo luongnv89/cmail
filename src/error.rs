@@ -1,14 +1,28 @@
-//! Failure categories map one-to-one onto the documented exit codes.
+//! What went wrong, in a form every program can show.
+//!
+//! An [`Error`] says which kind of failure it is (its exit code), what happened, and what the user
+//! can do next. The core never names a command, an option or a button: where the text needs one it
+//! holds a [`Step`] or an [`Input`], and each program puts in its own [`Words`].
 
+use crate::forward::Rerun;
+use std::fmt;
+
+/// Failure categories map one-to-one onto the documented exit codes.
 #[derive(Debug)]
 pub enum Error {
     /// Invalid arguments or a command used where it cannot run (exit 2).
-    Usage(String),
+    Usage(Problem),
     /// Invalid or incomplete configuration or input (exit 3).
-    Config(String),
+    Config(Problem),
     /// Provider, network, or runtime failure (exit 1).
-    Fail(String),
-    /// Diagnostics were already printed; exit with this code.
+    Fail(Problem),
+    /// The user stopped a wait (exit 130, as for an interrupt).
+    Cancelled(Problem),
+    /// Nothing is wrong, but the user has to do something outside cmail before the command can go
+    /// on: a warning rather than a failure. It ends with this exit code.
+    Pending(i32, Problem),
+    /// The program already printed its own diagnostics; exit with this code. Core code never
+    /// returns it.
     Exit(i32),
 }
 
@@ -20,20 +34,213 @@ impl Error {
             Error::Usage(_) => 2,
             Error::Config(_) => 3,
             Error::Fail(_) => 1,
-            Error::Exit(code) => *code,
+            Error::Cancelled(_) => 130,
+            Error::Pending(code, _) | Error::Exit(code) => *code,
+        }
+    }
+
+    /// What happened and what to do next; `None` when the program already said so.
+    pub fn problem(&self) -> Option<&Problem> {
+        match self {
+            Error::Usage(problem)
+            | Error::Config(problem)
+            | Error::Fail(problem)
+            | Error::Cancelled(problem)
+            | Error::Pending(_, problem) => Some(problem),
+            Error::Exit(_) => None,
         }
     }
 }
 
-/// Runtime failure with an actionable message (the old `die`).
-pub fn die<T>(message: impl Into<String>) -> Result<T> {
-    Err(Error::Fail(message.into()))
+/// What happened and what the user can do about it. It reads as its message wherever text is
+/// expected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// The input that is wrong, when it is one. The message then continues after its name:
+    /// `must be an email address`.
+    pub input: Option<Input>,
+    /// What happened, and what was left as it was.
+    pub message: String,
+    /// What to do next; empty when the message says it all.
+    pub next: Vec<Part>,
+    /// Where the next step stands in the message when both are one sentence, and what joins them.
+    place: usize,
+    joint: &'static str,
 }
 
-pub fn usage<T>(message: impl Into<String>) -> Result<T> {
-    Err(Error::Usage(message.into()))
+/// A piece of a next step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Text any program can show.
+    Text(String),
+    /// Something the program offers, named by the program.
+    Step(Step),
 }
 
-pub fn config_error<T>(message: impl Into<String>) -> Result<T> {
-    Err(Error::Config(message.into()))
+/// Something the user can do in the program itself. The text around it reads well when the program
+/// names it with a noun: `then re-run ` and `cmail setup`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Setup,
+    /// Setup, where its questions can be answered: this run got no answer.
+    AnswerSetup,
+    EnableSending,
+    /// Enabling sending, where its questions can be answered: this run got no answer.
+    AnswerSending,
+    /// Enabling sending, from a command that asks nothing and may run unattended.
+    StartSending,
+    /// The settings as a whole.
+    Settings,
+    /// Creating the configuration file.
+    CreateSettings,
+    /// Changing one setting, by its key.
+    Set(&'static str),
+    /// Changing where one address forwards.
+    Forward(Rerun),
+    /// Registering an inbox so that Cloudflare can verify it.
+    VerifyInbox,
+    /// Giving an input another value. Unlike the others it is a verb phrase: `pass --to EMAIL`.
+    Give(Input),
+}
+
+/// What a user gives a command. Each program has its own name for it, such as an option or a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// The address whose forwarding changes.
+    Address,
+    Domain,
+    /// The domain and CLOUDFLARE_API_TOKEN, when either is missing.
+    DomainAndToken,
+    /// The inbox to forward to.
+    Destination,
+    /// The inbox to save for later.
+    SavedInbox,
+    Message,
+    Subject,
+    Recipient,
+    Sender,
+}
+
+/// How one program names what it offers.
+pub trait Words {
+    fn step(&self, step: &Step) -> String;
+    fn input(&self, input: Input) -> String;
+}
+
+impl Problem {
+    pub fn new(message: impl Into<String>) -> Problem {
+        let message = message.into();
+        Problem { input: None, place: message.len(), message, next: Vec::new(), joint: "" }
+    }
+
+    /// `input` is wrong; `message` continues after its name.
+    pub fn with(input: Input, message: impl Into<String>) -> Problem {
+        Problem { input: Some(input), ..Problem::new(message) }
+    }
+
+    /// Begin the next step with `text`. `joint` joins it to the message so far.
+    pub fn next(mut self, joint: &'static str, text: impl Into<String>) -> Problem {
+        self.place = self.message.len();
+        self.joint = joint;
+        self.and(text)
+    }
+
+    /// Continue the next step with something the program offers.
+    pub fn step(mut self, step: Step) -> Problem {
+        self.next.push(Part::Step(step));
+        self
+    }
+
+    /// Continue the next step with `text`.
+    pub fn and(mut self, text: impl Into<String>) -> Problem {
+        let text = text.into();
+        if !text.is_empty() {
+            self.next.push(Part::Text(text));
+        }
+        self
+    }
+
+    /// Continue the message. In one sentence this comes after the next step.
+    pub fn then(mut self, text: impl AsRef<str>) -> Problem {
+        self.message.push_str(text.as_ref());
+        self
+    }
+
+    /// Say first what this is about, such as one of several files.
+    pub fn about(mut self, what: impl fmt::Display) -> Problem {
+        let what = format!("{what}: ");
+        self.place += what.len();
+        self.message.insert_str(0, &what);
+        self
+    }
+
+    /// The message, for a program that shows the next step apart from it.
+    pub fn message_in(&self, words: &dyn Words) -> String {
+        format!("{}{}", self.name_in(words), self.message)
+    }
+
+    /// The next step, for a program that shows it apart from the message.
+    pub fn next_in(&self, words: &dyn Words) -> Option<String> {
+        let text = |part: &Part| match part {
+            Part::Text(text) => text.clone(),
+            Part::Step(step) => words.step(step),
+        };
+        (!self.next.is_empty()).then(|| self.next.iter().map(text).collect())
+    }
+
+    /// The message and the next step as one text.
+    pub fn sentence(&self, words: &dyn Words) -> String {
+        let Some(next) = self.next_in(words) else { return self.message_in(words) };
+        let (before, after) = self.message.split_at(self.place);
+        format!("{}{before}{}{next}{after}", self.name_in(words), self.joint)
+    }
+
+    fn name_in(&self, words: &dyn Words) -> String {
+        self.input.map(|input| format!("{} ", words.input(input))).unwrap_or_default()
+    }
+}
+
+impl From<String> for Problem {
+    fn from(message: String) -> Problem {
+        Problem::new(message)
+    }
+}
+
+impl From<&str> for Problem {
+    fn from(message: &str) -> Problem {
+        Problem::new(message)
+    }
+}
+
+impl std::ops::Deref for Problem {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl PartialEq<str> for Problem {
+    fn eq(&self, message: &str) -> bool {
+        self.message == message
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Runtime failure (the old `die`).
+pub fn die<T>(problem: impl Into<Problem>) -> Result<T> {
+    Err(Error::Fail(problem.into()))
+}
+
+pub fn usage<T>(problem: impl Into<Problem>) -> Result<T> {
+    Err(Error::Usage(problem.into()))
+}
+
+pub fn config_error<T>(problem: impl Into<Problem>) -> Result<T> {
+    Err(Error::Config(problem.into()))
 }

@@ -86,7 +86,7 @@ esac''')
 
     def test_help_every_level(self):
         commands = [(), ('setup',), ('status',), ('list',), ('forward',), ('doctor',), ('send-as',), ('sending',),
-                    ('sending', 'enable'), ('notify',), ('config',), ('completion',), ('help',)] + [('config', name) for name in ('init','show','check','set','path')]
+                    ('sending', 'enable'), ('notify',), ('config',), ('app',), ('completion',), ('help',)] + [('config', name) for name in ('init','show','check','set','path')]
         for command in commands:
             with self.subTest(command=command):
                 result = self.invoke(*command, '--help')
@@ -117,6 +117,84 @@ esac''')
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, 'cmail ' + (ROOT / 'VERSION').read_text().strip() + '\n')
 
+    def app_stub(self, directory):
+        """A fake cmail-app in directory that records its arguments, one per line, and exits 0."""
+        stub, argv = directory / 'cmail-app', self.directory / 'app-argv'
+        stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$#" ${1+"$@"} > ' + shlex.quote(str(argv)) + '\n')
+        stub.chmod(0o700)
+        return argv
+
+    def copied_cmail(self):
+        """This cmail in a directory of its own, so that what lies beside it is up to the test."""
+        directory = self.directory / 'install'
+        directory.mkdir()
+        shutil.copy2(BIN, directory / 'cmail')
+        return directory
+
+    # Linux needs a display before cmail app starts anything; elsewhere these values are ignored.
+    DISPLAYED = {'DISPLAY': ':0'}
+
+    def test_app_starts_cmail_app_without_reading_exported_settings(self):
+        argv = self.app_stub(self.mock)
+        exported = dict(self.DISPLAYED, CMAIL_CONFIG=str(self.directory / 'exported.env'), DOMAIN='exported.example')
+        for env in (self.DISPLAYED, exported):
+            with self.subTest(env=env):
+                result = self.invoke('app', env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((result.stdout, result.stderr), ('', ''))
+                self.assertEqual(argv.read_text(), '0\n', 'exported CMAIL_CONFIG or ENV_FILE must not become --config')
+        chosen = str(self.directory / 'chosen config.env')
+        result = self.invoke('--config', chosen, 'app', env=exported)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(argv.read_text(), f'2\n--config\n{chosen}\n')
+
+    def test_app_prefers_the_cmail_app_beside_cmail(self):
+        install = self.copied_cmail()
+        beside, on_path = self.app_stub(install), self.directory / 'app-argv-path'
+        self.tool('cmail-app', 'printf "path\\n" > ' + shlex.quote(str(on_path)))
+        result = subprocess.run([str(install / 'cmail'), 'app'], text=True, capture_output=True,
+                                env=dict(self.env, **self.DISPLAYED), timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(beside.read_text(), '0\n')
+        self.assertFalse(on_path.exists(), 'the cmail-app on PATH must not run')
+
+    def test_app_without_cmail_app_says_how_to_get_it(self):
+        install = self.copied_cmail()
+        env = dict(self.env, PATH=str(self.mock), **self.DISPLAYED)
+        result = subprocess.run([str(install / 'cmail'), 'app'], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('cmail-app was not found next to cmail or on PATH', result.stderr)
+        self.assertIn('install cmail-app next to cmail', result.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'only Linux needs DISPLAY or WAYLAND_DISPLAY for a window')
+    def test_app_without_a_display_fails_and_the_cli_still_works(self):
+        argv = self.app_stub(self.mock)
+        headless = {'DISPLAY': '', 'WAYLAND_DISPLAY': ''}
+        result = self.invoke('app', env=headless)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('no display: cmail app needs a graphical session', result.stderr)
+        self.assertIn('the other cmail commands work without one', result.stderr)
+        self.assertFalse(argv.exists(), 'cmail-app must not start without a display')
+        for args in (('--version',), ('config', 'show')):
+            with self.subTest(args=args):
+                self.assertEqual(self.invoke(*args, env=headless).returncode, 0)
+        result = self.invoke('app', env={'DISPLAY': '', 'WAYLAND_DISPLAY': 'wayland-0'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_app_refuses_domain_and_json(self):
+        argv = self.app_stub(self.mock)
+        for args, env, message in ((('app', '--domain', 'example.org'), {}, 'app does not accept --domain'),
+                                   (('app', '--format', 'json'), {}, 'JSON is available for'),
+                                   (('app',), {'CMAIL_FORMAT': 'json'}, 'JSON is available for')):
+            with self.subTest(args=args, env=env):
+                result = self.invoke(*args, env=dict(self.DISPLAYED, **env))
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(message, result.stderr)
+        self.assertFalse(argv.exists())
+
     def test_help_never_loads_config(self):
         sentinel = self.directory / 'executed'
         self.config.write_text(f'touch {sentinel}\n')
@@ -130,7 +208,7 @@ esac''')
                  ('-v','-q','status'), ('--quiet=yes','status'), ('completion','powershell'),
                  ('config','wat'), ('config','set','DOMAIN'), ('setup','--registrar','namecheap'),
                  ('setup','--registrar='), ('setup','--registrar'), ('status','--registrar','manual'),
-                 ('doctor','--registrar=godaddy'), ('status','--domain','example.org'), ('list','extra'),
+                 ('doctor','--registrar=godaddy'), ('completion','bash','--domain','example.org'), ('list','extra'),
                  ('list','--registrar','manual'), ('list','--destination','a@example.net'), ('list','--dry-run'),
                  ('list','--domain='), ('status','--destination','a@example.net'),
                  ('forward','hello'), ('forward','--destination','a@example.net'),

@@ -1,0 +1,576 @@
+//! Rechecking pending domains while the app is open, and saying when one becomes active.
+//!
+//! A nameserver change can take 24–48 hours, longer than setup waits for it. While the window is
+//! open, a read in the background lists the configured domains every [`INTERVAL`], whichever screen
+//! is shown, and reads Cloudflare again only for the files whose zone is not settled yet: pending,
+//! initializing, or not read so far. An active zone, or one that needs attention, is not read again
+//! until setup runs in the app, which may change it.
+//! A domain set up later, on the Setup screen or in a terminal, is found by the next listing.
+//!
+//! A zone seen pending or initializing and then active is announced in a banner above every screen,
+//! which a screen reader reads out, and the Domains screen shows its new row without loading again.
+//! Every request is a read. What was seen is kept in memory only: a domain that became active while
+//! the app was closed shows as active, without a banner.
+
+use crate::domains::{self, Lookup, Overview, Routing, Row};
+use crate::runner::{Message, Operation, Workers};
+use crate::{setup::Wizard, Screen};
+use cmail::domains::State as Setup;
+use cmail::setup::Activation;
+use eframe::egui;
+use egui::accesskit::Live;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How often the pending domains are read again.
+pub const INTERVAL: Duration = Duration::from_secs(60);
+
+/// A domain whose zone became active while the app was open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub domain: String,
+    /// Setup has steps left for it: its file is not ready, or Email Routing is not on.
+    pub unfinished: bool,
+}
+
+/// The background read and what it has seen.
+pub struct Recheck {
+    /// When the next read starts; never once stopped.
+    next: Option<Instant>,
+    /// The last zone status read for each file, by its path.
+    seen: HashMap<PathBuf, String>,
+    running: Option<Operation<Vec<(PathBuf, Row)>>>,
+    /// Shown until dismissed, oldest first.
+    notices: Vec<Notice>,
+    /// Dismiss had the keyboard focus when pressed: the next frame gives it to the screen below.
+    refocus: bool,
+}
+
+impl Recheck {
+    /// The first read starts at once.
+    pub fn new() -> Recheck {
+        Recheck { next: Some(Instant::now()), seen: HashMap::new(), running: None, notices: Vec::new(), refocus: false }
+    }
+
+    /// Read again at the next frame, such as after setup changed a file. Settled zones are forgotten,
+    /// so they are read again as on first sight, without a notice; a zone still waiting is kept, so
+    /// it is announced when it becomes active.
+    pub fn due(&mut self) {
+        self.seen.retain(|_, status| Activation::of(status) == Activation::Waiting);
+        self.next = Some(Instant::now());
+    }
+
+    /// Stop: the read in progress is dropped, and no other starts until [`Recheck::due`].
+    pub fn stop(&mut self) {
+        (self.running, self.next) = (None, None);
+    }
+
+    /// Take the read that ended, and show its rows in `overview` when the Domains screen has loaded;
+    /// start the next read once it is due. The window is woken for it, so it runs while nothing else
+    /// happens on screen.
+    pub fn update(
+        &mut self,
+        workers: &Workers,
+        window: &egui::Context,
+        config: &Path,
+        overview: Option<&mut Overview>,
+    ) {
+        if let Some(running) = &self.running {
+            match running.poll() {
+                None => return, // its end wakes the window
+                // A read asks nothing; dropping a question answers no.
+                Some(Message::Ask(question)) => {
+                    drop(question);
+                    return;
+                }
+                Some(Message::Done(read, _)) => {
+                    self.running = None;
+                    // A listing that failed, such as a missing file, is tried again at the next read.
+                    if let Ok(read) = read {
+                        let rows = self.settle(read);
+                        overview.into_iter().for_each(|overview| overview.merge(&rows));
+                    }
+                }
+            }
+        }
+        let Some(next) = self.next else { return };
+        let now = Instant::now();
+        if now < next {
+            window.request_repaint_after(next - now);
+            return;
+        }
+        self.next = Some(now + INTERVAL);
+        let settled: HashSet<PathBuf> = self.settled().cloned().collect();
+        let path = config.to_path_buf();
+        self.running = Some(Operation::start(workers, window, move |ctx| {
+            domains::reread(ctx, path, |file| !settled.contains(file))
+        }));
+    }
+
+    /// The files whose zone is not read again: active, or needing attention.
+    fn settled(&self) -> impl Iterator<Item = &PathBuf> {
+        self.seen.iter().filter(|(_, status)| Activation::of(status) != Activation::Waiting).map(|(path, _)| path)
+    }
+
+    /// Note what a read found, with a notice for each zone that went from waiting to active; the rows.
+    /// A zone that could not be read keeps what was seen before, and is read again next time.
+    fn settle(&mut self, read: Vec<(PathBuf, Row)>) -> Vec<Row> {
+        for (path, row) in &read {
+            let Lookup::Found(status) = &row.zone else { continue };
+            let before = self.seen.insert(path.clone(), status.clone());
+            let waited = before.is_some_and(|before| Activation::of(&before) == Activation::Waiting);
+            if waited && Activation::of(status) == Activation::Active {
+                let routing = matches!(row.routing, Lookup::Found(Routing { enabled: true, .. }));
+                let unfinished = row.setup != Setup::Ready || !routing;
+                self.notices.retain(|notice| notice.domain != row.domain);
+                self.notices.push(Notice { domain: row.domain.clone(), unfinished });
+            }
+        }
+        read.into_iter().map(|(_, row)| row).collect()
+    }
+}
+
+/// The button that opens the Domains screen from the banner.
+pub const OPEN_DOMAINS: &str = "Open Domains";
+/// The button that clears the banner.
+pub const DISMISS: &str = "Dismiss";
+
+/// The button that continues the setup of `domain`.
+pub fn continue_setup(domain: &str) -> String {
+    format!("Continue setup for {domain}")
+}
+
+/// Draw the banner above every screen: each domain that became active, and what to do next. Continue
+/// setup puts the domain in the Setup screen's form and shows that screen; it starts nothing.
+///
+/// The banner takes the same place in the window whether it shows notices or not, and each notice
+/// keeps its own place, so the widgets after it keep their ids: a screen reader does not read the
+/// screen out again, and a field being typed in keeps the focus, when a notice comes or goes.
+pub fn banner(ui: &mut egui::Ui, recheck: &mut Recheck, screen: &mut Screen, wizard: &mut Wizard) {
+    ui.push_id("recheck banner", |ui| {
+        // Dismiss had the focus and is gone: the first widget after the banner takes it.
+        if std::mem::take(&mut recheck.refocus) && ui.memory(|memory| memory.focused().is_none()) {
+            ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::Next));
+        }
+        if !recheck.notices.is_empty() {
+            notices(ui, recheck, screen, wizard);
+            ui.add_space(crate::theme::GAP * 2.0);
+        }
+    });
+}
+
+fn notices(ui: &mut egui::Ui, recheck: &mut Recheck, screen: &mut Screen, wizard: &mut Wizard) {
+    let mut handled = None;
+    let (mut dismissed, mut refocus) = (false, false);
+    // The one inverted region: news about a domain, above whatever screen is shown.
+    crate::theme::banner_frame().show(ui, |ui| {
+        crate::theme::invert(ui);
+        ui.set_width(ui.available_width());
+        for (index, Notice { domain, unfinished }) in recheck.notices.iter().enumerate() {
+            let place = egui::UiBuilder::new().scope_id(ui.make_persistent_id(domain));
+            ui.scope_builder(place, |ui| {
+                let text = if *unfinished {
+                    format!("{domain} is now active on Cloudflare. Continue setup to receive its mail.")
+                } else {
+                    format!("{domain} is now active on Cloudflare.")
+                };
+                let label = ui.label(text);
+                ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
+                if !*unfinished {
+                    return;
+                }
+                let button = ui.button(continue_setup(domain));
+                if button.clicked() {
+                    *screen = Screen::Setup;
+                    // A setup in progress keeps its form, and the notice stays for later.
+                    if !wizard.busy() {
+                        // From the keyboard, the Setup screen's button takes the focus.
+                        wizard.prefill(domain, button.has_focus());
+                        handled = Some(index);
+                    }
+                }
+            });
+        }
+        let place = egui::UiBuilder::new().scope_id(ui.make_persistent_id("recheck actions"));
+        ui.scope_builder(place, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(OPEN_DOMAINS).clicked() {
+                    *screen = Screen::Domains;
+                }
+                let dismiss = ui.button(DISMISS);
+                if dismiss.clicked() {
+                    dismissed = true;
+                    // It moves on at the next frame, when this Enter cannot press the widget that takes it.
+                    if dismiss.has_focus() {
+                        dismiss.surrender_focus();
+                        refocus = true;
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+        });
+    });
+    if dismissed {
+        recheck.notices.clear();
+        recheck.refocus = refocus;
+    } else if let Some(index) = handled {
+        recheck.notices.remove(index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::tests::cloudflare;
+    use crate::tests::{environment, TempDir};
+    use egui::accesskit::Role;
+    use egui_kittest::{
+        kittest::{NodeT, Queryable},
+        Harness,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    fn row(domain: &str, setup: Setup, zone: Lookup<String>, routing: bool) -> Row {
+        let routing = Lookup::Found(Routing { enabled: routing, status: "ready".into() });
+        Row { domain: domain.into(), default: false, setup, problem: String::new(), zone, routing }
+    }
+
+    fn found(status: &str) -> Lookup<String> {
+        Lookup::Found(status.into())
+    }
+
+    fn read(rows: &[(&str, Row)]) -> Vec<(PathBuf, Row)> {
+        rows.iter().map(|(path, row)| (PathBuf::from(path), row.clone())).collect()
+    }
+
+    fn settled(recheck: &Recheck) -> Vec<String> {
+        let mut settled: Vec<_> = recheck.settled().map(|path| path.display().to_string()).collect();
+        settled.sort();
+        settled
+    }
+
+    #[test]
+    fn only_a_zone_seen_waiting_then_active_is_announced() {
+        let mut recheck = Recheck::new();
+        let ready = |domain, zone| row(domain, Setup::Ready, zone, true);
+        // First sight: nothing is announced, whatever the status.
+        recheck.settle(read(&[
+            ("a", ready("a.example", found("pending"))),
+            ("b", ready("b.example", found("active"))),
+            ("c", ready("c.example", found("initializing"))),
+            ("d", ready("d.example", Lookup::Failed("HTTP 500".into()))),
+        ]));
+        assert_eq!(recheck.notices, []);
+        assert_eq!(settled(&recheck), ["b"], "only an active zone is not read again");
+        // A failed read keeps what was seen; a zone that needs attention is not read again.
+        recheck.settle(read(&[
+            ("a", ready("a.example", Lookup::Failed("HTTP 500".into()))),
+            ("c", ready("c.example", found("moved"))),
+            ("d", ready("d.example", found("pending"))),
+        ]));
+        assert_eq!(recheck.notices, []);
+        assert_eq!(settled(&recheck), ["b", "c"]);
+        let rows = recheck.settle(read(&[
+            ("a", ready("a.example", found("active"))),
+            ("d", row("d.example", Setup::Incomplete, found("active"), false)),
+        ]));
+        assert_eq!(rows.len(), 2, "the rows come back to be shown");
+        assert_eq!(
+            recheck.notices,
+            [
+                Notice { domain: "a.example".into(), unfinished: false },
+                Notice { domain: "d.example".into(), unfinished: true }
+            ]
+        );
+        // Active again: no second notice.
+        recheck.settle(read(&[("a", ready("a.example", found("active")))]));
+        assert_eq!(recheck.notices.len(), 2);
+        assert_eq!(settled(&recheck), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn after_setup_settled_zones_are_read_again_as_on_first_sight() {
+        let mut recheck = Recheck::new();
+        let ready = |domain, status| row(domain, Setup::Ready, found(status), true);
+        recheck.settle(read(&[("a", ready("a.example", "active")), ("b", ready("b.example", "pending"))]));
+        recheck.due();
+        let seen: Vec<_> = recheck.seen.keys().map(|path| path.display().to_string()).collect();
+        assert_eq!(seen, ["b"], "only the waiting zone is remembered");
+        assert_eq!(settled(&recheck), Vec::<String>::new());
+        recheck.settle(read(&[("a", ready("a.example", "active")), ("b", ready("b.example", "active"))]));
+        assert_eq!(recheck.notices, [Notice { domain: "b.example".into(), unfinished: false }]);
+    }
+
+    #[test]
+    fn email_routing_that_is_off_leaves_setup_unfinished() {
+        let mut recheck = Recheck::new();
+        recheck.settle(read(&[("a", row("a.example", Setup::Ready, found("pending"), false))]));
+        recheck.settle(read(&[("a", row("a.example", Setup::Ready, found("active"), false))]));
+        assert_eq!(recheck.notices, [Notice { domain: "a.example".into(), unfinished: true }]);
+    }
+
+    const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER: &str = "cccccccccccccccccccccccccccccccc";
+
+    /// Cloudflare with example.com's zone `status`, Email Routing off, and example.dev active.
+    fn routes(status: &str) -> HashMap<String, Value> {
+        HashMap::from([
+            (format!("GET /zones/{ZONE}"), json!({"id": ZONE, "name": "example.com", "status": status})),
+            (format!("GET /zones/{ZONE}/email/routing"), json!({"enabled": false, "status": "unconfigured"})),
+            (format!("GET /zones/{OTHER}"), json!({"id": OTHER, "name": "example.dev", "status": "active"})),
+            (format!("GET /zones/{OTHER}/email/routing"), json!({"enabled": true, "status": "ready"})),
+        ])
+    }
+
+    /// Run one read to its end, as the window's frames would.
+    fn tick(recheck: &mut Recheck, config: &Path, mut overview: Option<&mut Overview>) {
+        let (workers, window) = (Workers::default(), egui::Context::default());
+        // Not due(), which would forget the settled zones.
+        recheck.next = Some(Instant::now());
+        recheck.update(&workers, &window, config, None);
+        assert!(recheck.running.is_some(), "a read that is due starts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while recheck.running.is_some() {
+            assert!(Instant::now() < deadline, "the read never ended");
+            std::thread::sleep(Duration::from_millis(5));
+            recheck.update(&workers, &window, config, overview.as_deref_mut());
+        }
+    }
+
+    fn requests(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_pending_domain_is_read_again_until_it_is_active_then_announced_and_shown() {
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let directory = TempDir::new();
+        let settings = |domain: &str, zone: &str| {
+            format!("DOMAIN={domain}\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={zone}\n")
+        };
+        let config = directory.config(&settings("example.com", ZONE));
+        std::fs::create_dir(directory.0.join("domains")).unwrap();
+        let own = directory.0.join("domains").join("example.dev.env");
+        std::fs::write(&own, settings("example.dev", OTHER)).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut recheck = Recheck::new();
+        // The Domains screen has not been shown: the read still runs.
+        let (url, pending) = cloudflare(routes("pending"));
+        std::env::set_var("CMAIL_CF_API", url);
+        tick(&mut recheck, &config, None);
+        assert_eq!(recheck.notices, []);
+        let first = requests(&pending);
+        assert!(
+            first.contains(&format!("GET /zones/{ZONE}")) && first.contains(&format!("GET /zones/{OTHER}")),
+            "{first:?}"
+        );
+        // Still pending: example.com is read again, and example.dev, already active, is not.
+        tick(&mut recheck, &config, None);
+        let second = requests(&pending)[first.len()..].to_vec();
+        assert_eq!(second, [format!("GET /zones/{ZONE}"), format!("GET /zones/{ZONE}/email/routing")]);
+        assert_eq!(recheck.notices, []);
+        // The nameservers changed. The Domains screen, loaded meanwhile, shows the new row without loading again.
+        let (url, active) = cloudflare(routes("active"));
+        std::env::set_var("CMAIL_CF_API", url);
+        let shown = |status: &str| row("example.com", Setup::Ready, found(status), false);
+        let mut overview = Overview { rows: vec![Row { default: true, ..shown("pending") }] };
+        tick(&mut recheck, &config, Some(&mut overview));
+        assert_eq!(recheck.notices, [Notice { domain: "example.com".into(), unfinished: true }]);
+        assert_eq!(overview.rows[0].zone, found("active"));
+        assert_eq!(overview.rows[0].routing_text(), "disabled (unconfigured)");
+        // Both are settled: a read sends nothing more.
+        let before = requests(&active).len();
+        tick(&mut recheck, &config, None);
+        assert_eq!(requests(&active).len(), before);
+        for request in requests(&pending).into_iter().chain(requests(&active)) {
+            assert!(request.starts_with("GET "), "{request}");
+        }
+    }
+
+    #[test]
+    fn pending_domains_are_read_again_without_the_domains_screen() {
+        let _environment = environment();
+        let zone = "a".repeat(32);
+        let routes = HashMap::from([(
+            format!("GET /zones/{zone}"),
+            json!({"id": zone, "name": "example.com", "status": "pending"}),
+        )]);
+        let (url, requests, _) = crate::runner::tests::recording(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config(&format!(
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={zone}\n"
+        ));
+        let ctx = egui::Context::default();
+        let mut app = crate::App::new(&ctx, config, Workers::default(), None, crate::Outcome::default());
+        // Only the Domains screen's read asks for Email Routing itself, and it does so last.
+        let routing = format!("GET /zones/{zone}/email/routing");
+        let read = |requests: &crate::runner::tests::Log<String>| requests.lock().unwrap().contains(&routing);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !read(&requests) {
+            assert!(Instant::now() < deadline, "the pending zone was never read");
+            app.recheck_domains(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.domains.is_none(), "the Domains screen was never shown");
+        eframe::App::on_exit(&mut app, None);
+    }
+
+    #[test]
+    fn a_stopped_recheck_starts_no_read_until_it_is_due() {
+        let (workers, window) = (Workers::default(), egui::Context::default());
+        let mut recheck = Recheck::new();
+        recheck.stop();
+        recheck.update(&workers, &window, Path::new("/does/not/exist/cmail.env"), None);
+        assert!(!recheck.running.is_some());
+    }
+
+    /// The banner over the Setup screen, as the app draws them, with notices for `notices`.
+    fn window(notices: Vec<Notice>, config: PathBuf) -> Harness<'static, (Recheck, Screen, Wizard)> {
+        let mut recheck = Recheck::new();
+        recheck.notices = notices;
+        let mut harness = crate::theme::harness().build_ui_state(
+            move |ui, (recheck, screen, wizard): &mut (Recheck, Screen, Wizard)| {
+                banner(ui, recheck, screen, wizard);
+                if *screen == Screen::Setup {
+                    crate::setup::view(ui, wizard, &config);
+                }
+            },
+            (recheck, Screen::Addresses, Wizard::default()),
+        );
+        harness.set_size(egui::vec2(720.0, 420.0));
+        harness.run();
+        harness
+    }
+
+    fn notice(domain: &str, unfinished: bool) -> Notice {
+        Notice { domain: domain.into(), unfinished }
+    }
+
+    #[test]
+    fn the_banner_says_which_domain_is_active_and_a_screen_reader_reads_it_out() {
+        let directory = TempDir::new();
+        let window = window(vec![notice("example.com", true), notice("example.dev", false)], directory.0.join("c.env"));
+        for text in [
+            "example.com is now active on Cloudflare. Continue setup to receive its mail.",
+            "example.dev is now active on Cloudflare.",
+        ] {
+            assert_eq!(window.get_by_label(text).accesskit_node().live(), Live::Polite, "{text}");
+        }
+        window.get_by_label(&continue_setup("example.com"));
+        assert_eq!(window.query_all_by_label(&continue_setup("example.dev")).count(), 0, "its setup is done");
+        window.get_by_label(OPEN_DOMAINS);
+        window.get_by_label(DISMISS);
+    }
+
+    #[test]
+    fn continue_setup_fills_in_the_setup_form_and_starts_nothing() {
+        let directory = TempDir::new();
+        let mut window = window(vec![notice("example.com", true)], directory.0.join("config.env"));
+        window.get_by_label(&continue_setup("example.com")).click();
+        window.run();
+        let (recheck, screen, wizard) = window.state();
+        assert_eq!((screen, recheck.notices.len(), wizard.busy()), (&Screen::Setup, 0, false));
+        let domain = window.get_by_role_and_label(Role::TextInput, "Domain").accesskit_node();
+        assert_eq!(domain.value().as_deref(), Some("example.com"));
+        assert!(!window.get_by_label(crate::setup::START).is_focused(), "a click leaves the focus alone");
+    }
+
+    #[test]
+    fn open_domains_shows_the_domains_and_dismiss_clears_the_banner() {
+        let directory = TempDir::new();
+        let mut window = window(vec![notice("example.com", false)], directory.0.join("config.env"));
+        window.get_by_label(OPEN_DOMAINS).click();
+        window.run();
+        assert_eq!((&window.state().1, window.state().0.notices.len()), (&Screen::Domains, 1));
+        window.get_by_label(DISMISS).click();
+        window.run();
+        assert_eq!(window.state().0.notices, []);
+        assert_eq!(window.query_all_by_label(OPEN_DOMAINS).count(), 0, "no banner once dismissed");
+    }
+
+    /// A button drawn after the banner and the screen's headline.
+    const BELOW: &str = "Below";
+
+    /// The banner, then a screen's headline and a button that counts its presses.
+    fn screen(notices: Vec<Notice>) -> Harness<'static, (Recheck, Screen, Wizard, u32)> {
+        let mut recheck = Recheck::new();
+        recheck.notices = notices;
+        let mut harness = crate::theme::harness().build_ui_state(
+            |ui, (recheck, screen, wizard, presses): &mut (Recheck, Screen, Wizard, u32)| {
+                banner(ui, recheck, screen, wizard);
+                crate::headline(ui, "Domains", "Nothing to show.");
+                if ui.button(BELOW).clicked() {
+                    *presses += 1;
+                }
+            },
+            (recheck, Screen::Addresses, Wizard::default(), 0),
+        );
+        harness.set_size(egui::vec2(720.0, 420.0));
+        harness.run();
+        harness
+    }
+
+    #[test]
+    fn a_notice_that_comes_or_goes_leaves_the_screen_below_as_it_was() {
+        let mut window = screen(Vec::new());
+        let ids = |window: &Harness<'_, (Recheck, Screen, Wizard, u32)>| {
+            ["Domains", "Nothing to show.", BELOW].map(|text| window.get_by_label(text).accesskit_node().id())
+        };
+        let before = ids(&window);
+        window.get_by_label(BELOW).focus();
+        window.run();
+        window.state_mut().0.notices.push(notice("example.com", true));
+        window.state_mut().0.notices.push(notice("example.dev", true));
+        window.run();
+        assert_eq!(ids(&window), before, "a notice that comes");
+        assert!(window.get_by_label(BELOW).is_focused(), "the focus stays where it was");
+        let other = "example.dev is now active on Cloudflare. Continue setup to receive its mail.";
+        let other_id = window.get_by_label(other).accesskit_node().id();
+        window.get_by_label(&continue_setup("example.com")).click();
+        window.run();
+        assert_eq!(window.state().0.notices, [notice("example.dev", true)]);
+        assert_eq!(
+            window.get_by_label(other).accesskit_node().id(),
+            other_id,
+            "the other notice is not read out again"
+        );
+        assert_eq!(ids(&window), before, "a notice that goes");
+        window.get_by_label(DISMISS).click();
+        window.run();
+        assert_eq!(ids(&window), before, "a banner that is dismissed");
+    }
+
+    #[test]
+    fn dismiss_from_the_keyboard_gives_the_focus_to_the_screen_below() {
+        let mut window = screen(vec![notice("example.com", false)]);
+        window.get_by_label(DISMISS).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        window.run();
+        assert_eq!(window.state().0.notices, []);
+        assert_eq!(window.query_all_by_label(DISMISS).count(), 0, "no banner once dismissed");
+        assert!(window.get_by_label(BELOW).is_focused(), "the first widget below takes the focus");
+        assert_eq!(window.state().3, 0, "the Enter that pressed Dismiss presses nothing else");
+    }
+
+    #[test]
+    fn continue_setup_from_the_keyboard_gives_the_focus_to_the_setup_button() {
+        let directory = TempDir::new();
+        let mut window = window(vec![notice("example.com", true)], directory.0.join("config.env"));
+        window.get_by_label(&continue_setup("example.com")).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        window.run();
+        let (recheck, screen, wizard) = window.state();
+        assert_eq!((screen, recheck.notices.len(), wizard.busy()), (&Screen::Setup, 0, false), "nothing starts");
+        let run = window.query_by_label(crate::setup::START).or_else(|| window.query_by_label(crate::setup::CONTINUE));
+        assert!(run.expect("the button that runs setup").is_focused());
+    }
+}

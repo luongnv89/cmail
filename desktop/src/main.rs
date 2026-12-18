@@ -1,0 +1,1993 @@
+//! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them,
+//! the inboxes of every configured domain by Cloudflare account, an overview of every configured
+//! domain, the checks of `cmail doctor`, the settings, which it changes as `cmail config set`
+//! does, setup of a domain, as `cmail setup` does it, Cloudflare Email Sending, which it enables
+//! and tests as `cmail sending enable` and `cmail notify` do, and the steps of `cmail send-as` as a
+//! checklist.
+//!
+//! It links the cmail core and uses only its configuration file and the domain files beside it.
+//! Every core operation runs
+//! through [`runner`], whose dialogs show what a change does and ask first.
+
+mod addresses;
+mod domains;
+mod godaddy;
+mod health;
+mod inboxes;
+mod list;
+#[cfg(test)]
+mod parity;
+mod recheck;
+mod runner;
+mod send_as;
+mod sending;
+mod settings;
+mod setup;
+mod startup;
+mod theme;
+
+use cmail::config::{self, Config};
+use domains::Overview;
+use eframe::egui;
+use egui::accesskit::{Live, Role};
+use health::Health;
+use inboxes::Inboxes;
+use list::Listing;
+use runner::{Answer, Kind, Message, Operation, Question, Workers};
+use settings::Settings;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE [--screen NAME]]
+
+Shows the addresses of the domain in your cmail configuration file, the inboxes
+of every configured domain by Cloudflare account, every configured domain with
+its setup, zone and Email Routing, the checks of cmail doctor, and the settings,
+which you can change there. The Setup screen sets up receiving for a domain at
+any registrar, as cmail setup does. The Sending screen enables Cloudflare Email
+Sending and sends a test message, as cmail sending enable and cmail notify do.
+The Send as screen shows the steps of cmail send-as as a checklist. Settings
+exported in the environment, such as DOMAIN, are ignored: only the files count.
+
+  --config FILE      configuration file (default: ~/.config/cmail/.env)
+  --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
+                     needs --config and CMAIL_CF_API=http://127.0.0.1:PORT,
+                     so a check never reaches your real config or Cloudflare
+  --screen NAME      with --screenshot: the screen to save, one of addresses,
+                     inboxes, domains, health, settings, setup, sending, send-as
+  -V, --version      print the version and exit
+  -h, --help         print this help and exit";
+
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    config: Option<PathBuf>,
+    screenshot: Option<PathBuf>,
+    /// With --screenshot: the screen shown and saved instead of Addresses.
+    screen: Option<Screen>,
+    help: bool,
+    version: bool,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut parsed = Args::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let slot = match arg.as_str() {
+            "--config" => &mut parsed.config,
+            "--screenshot" => &mut parsed.screenshot,
+            "--screen" => {
+                let name = args.next().unwrap_or_default();
+                let screen =
+                    Screen::named(&name).ok_or(format!("--screen needs one of {}", Screen::NAMES.join(", ")))?;
+                parsed.screen = Some(screen);
+                continue;
+            }
+            "-h" | "--help" => {
+                parsed.help = true;
+                continue;
+            }
+            "-V" | "--version" => {
+                parsed.version = true;
+                continue;
+            }
+            _ => return Err(format!("unknown argument {arg}")),
+        };
+        *slot = Some(args.next().filter(|value| !value.is_empty()).ok_or(format!("{arg} needs a value"))?.into());
+    }
+    if parsed.screenshot.is_some() && parsed.config.is_none() {
+        return Err("--screenshot needs --config".into());
+    }
+    if parsed.screen.is_some() && parsed.screenshot.is_none() {
+        return Err("--screen needs --screenshot".into());
+    }
+    Ok(parsed)
+}
+
+/// Settings the environment could hold. The CLI lets them win over the file; the app ignores them,
+/// so what it shows and changes is always what the file says.
+fn drop_exported_settings() {
+    for key in config::KEYS.into_iter().chain(["CMAIL_CONFIG", "ENV_FILE"]) {
+        std::env::remove_var(key);
+    }
+}
+
+/// Where the app looks for a tool such as gddy after PATH, for the user whose home is `home`. Opened
+/// from Finder, the app gets the system's PATH, not the one a shell sets up.
+fn tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let local = home.map(|home| home.join(".local/bin"));
+    local.into_iter().chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)).collect()
+}
+
+/// The API a check may use: this machine only, never the CLI's live default.
+fn loopback(api: Option<String>) -> Result<String, String> {
+    api.filter(|url| {
+        let rest = url.strip_prefix("http://127.0.0.1:").unwrap_or_default();
+        rest.split('/').next().is_some_and(|port| port.parse::<u16>().is_ok())
+    })
+    .ok_or("--screenshot needs CMAIL_CF_API=http://127.0.0.1:PORT".into())
+}
+
+/// What a screen shows: the addresses, unless said otherwise.
+enum State<T = Listing> {
+    Loading,
+    Loaded(T),
+    Failed(String),
+}
+
+/// The screens, which the sidebar on the left of the window chooses between.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Screen {
+    Addresses,
+    Inboxes,
+    Domains,
+    Health,
+    Settings,
+    Setup,
+    Sending,
+    SendAs,
+}
+
+impl Screen {
+    /// The names --screen takes, in the order of [`Screen::named`].
+    const NAMES: [&'static str; 8] =
+        ["addresses", "inboxes", "domains", "health", "settings", "setup", "sending", "send-as"];
+
+    fn named(name: &str) -> Option<Screen> {
+        let screens = [
+            Screen::Addresses,
+            Screen::Inboxes,
+            Screen::Domains,
+            Screen::Health,
+            Screen::Settings,
+            Screen::Setup,
+            Screen::Sending,
+            Screen::SendAs,
+        ];
+        Screen::NAMES.iter().position(|known| *known == name).map(|index| screens[index])
+    }
+}
+
+/// How a --screenshot run ended; None until it has.
+type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
+
+struct App {
+    config: PathBuf,
+    header: Header,
+    screen: Screen,
+    state: State<Listing>,
+    /// The load in progress, if any.
+    loading: Option<Operation<Listing>>,
+    /// None until the Inboxes screen is first shown.
+    inboxes: Option<State<Inboxes>>,
+    loading_inboxes: Option<Operation<Inboxes>>,
+    /// Changing where an address forwards, on the Addresses screen.
+    panel: addresses::Panel,
+    /// None until the Domains screen is first shown.
+    domains: Option<State<Overview>>,
+    loading_domains: Option<Operation<Overview>>,
+    /// None until the Health screen is first shown.
+    health: Option<State<Health>>,
+    loading_health: Option<Operation<Health>>,
+    /// The Health screen leaves out the checks that ask Cloudflare and GoDaddy.
+    offline: health::Offline,
+    /// None until the Settings screen is first shown.
+    settings: Option<State<Settings>>,
+    /// Loading the settings, or a change to them, which loads them again when it ends.
+    loading_settings: Option<Operation<Settings>>,
+    /// What has been typed on the Settings screen.
+    form: settings::Form,
+    /// The Setup screen's form and the setup in progress.
+    setup: setup::Wizard,
+    /// The Sending screen: its plan, what has been typed into it, and what it is doing.
+    sending: sending::Page,
+    /// None until the Send as screen is first shown.
+    send_as: Option<State<cmail::send_as::Guide>>,
+    loading_send_as: Option<Operation<cmail::send_as::Guide>>,
+    /// The steps ticked on the Send as screen.
+    ticks: send_as::Ticks,
+    /// Pending domains read again in the background, and the banner of those that became active.
+    recheck: recheck::Recheck,
+    /// The question on screen and what has been typed into it.
+    dialog: Option<(Question, String)>,
+    workers: Workers,
+    /// Taken when the screenshot is requested.
+    screenshot: Option<PathBuf>,
+    outcome: Outcome,
+    /// Reload had the keyboard focus when pressed: give it back once Reload is drawn again.
+    refocus: bool,
+}
+
+impl App {
+    fn new(
+        ctx: &egui::Context,
+        config: PathBuf,
+        workers: Workers,
+        screenshot: Option<PathBuf>,
+        outcome: Outcome,
+    ) -> App {
+        theme::install(ctx);
+        let mut app = App {
+            header: Header::read(&config),
+            config,
+            screen: Screen::Addresses,
+            state: State::Loading,
+            loading: None,
+            inboxes: None,
+            loading_inboxes: None,
+            panel: addresses::Panel::default(),
+            domains: None,
+            loading_domains: None,
+            health: None,
+            loading_health: None,
+            offline: health::Offline::default(),
+            settings: None,
+            loading_settings: None,
+            form: settings::Form::default(),
+            setup: setup::Wizard::default(),
+            sending: sending::Page::default(),
+            send_as: None,
+            loading_send_as: None,
+            ticks: send_as::Ticks::default(),
+            recheck: recheck::Recheck::new(),
+            dialog: None,
+            workers,
+            screenshot,
+            outcome,
+            refocus: false,
+        };
+        app.load(ctx);
+        app
+    }
+
+    /// Load in the background, so the window stays responsive while Cloudflare answers.
+    fn load(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.state = State::Loading;
+        self.loading = Some(Operation::start(&self.workers, ctx, move |run| list::load(run, path)));
+    }
+
+    fn load_inboxes(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.inboxes = Some(State::Loading);
+        self.loading_inboxes = Some(Operation::start(&self.workers, ctx, move |run| inboxes::load(run, path)));
+    }
+
+    fn load_domains(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.domains = Some(State::Loading);
+        self.loading_domains = Some(Operation::start(&self.workers, ctx, move |run| domains::load(run, path)));
+    }
+
+    fn load_health(&mut self, ctx: &egui::Context) {
+        let (path, offline) = (self.config.clone(), self.offline.on);
+        self.header = Header::read(&path);
+        self.health = Some(State::Loading);
+        self.loading_health = Some(Operation::start(&self.workers, ctx, move |run| health::load(run, path, offline)));
+    }
+
+    fn load_settings(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.settings = Some(State::Loading);
+        self.loading_settings = Some(Operation::start(&self.workers, ctx, move |_| settings::load(&path)));
+    }
+
+    fn load_send_as(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.send_as = Some(State::Loading);
+        self.loading_send_as = Some(Operation::start(&self.workers, ctx, move |_| send_as::load(&path)));
+    }
+
+    /// Start the change the Settings screen asked for. It asks first, and the screen keeps showing
+    /// the settings until it ends.
+    fn change_settings(&mut self, ctx: &egui::Context, action: settings::Action) {
+        let path = self.config.clone();
+        self.loading_settings = Some(match action {
+            settings::Action::Save { key, value } => {
+                Operation::start(&self.workers, ctx, move |run| settings::save(run, path, key, value))
+            }
+            settings::Action::Import(sources) => {
+                Operation::start(&self.workers, ctx, move |run| settings::import(run, path, sources))
+            }
+        });
+    }
+
+    /// Setup changed a file and Cloudflare: the addresses load again now, the other screens when
+    /// next shown. A load in progress is left to end.
+    fn after_setup(&mut self, ctx: &egui::Context) {
+        if self.loading.is_none() && !self.panel.busy() {
+            self.load(ctx);
+        }
+        self.header = Header::read(&self.config);
+        if self.loading_settings.is_none() {
+            self.settings = None;
+        }
+        if self.loading_inboxes.is_none() {
+            self.inboxes = None;
+        }
+        if self.loading_domains.is_none() {
+            self.domains = None;
+        }
+        if self.loading_health.is_none() {
+            self.health = None;
+        }
+        if self.loading_send_as.is_none() {
+            self.send_as = None; // its steps name the settings
+        }
+        self.sending.forget_plan();
+        self.recheck.due();
+    }
+
+    /// Read pending domains again when due, whichever screen is shown; a Domains screen that has loaded
+    /// shows what was read.
+    fn recheck_domains(&mut self, ctx: &egui::Context) {
+        let overview = match &mut self.domains {
+            Some(State::Loaded(overview)) => Some(overview),
+            _ => None,
+        };
+        self.recheck.update(&self.workers, ctx, &self.config, overview);
+    }
+
+    /// Whether the screen on show is loading.
+    fn busy(&self) -> bool {
+        match self.screen {
+            Screen::Addresses => self.loading.is_some() || self.panel.busy(),
+            Screen::Inboxes => self.loading_inboxes.is_some(),
+            Screen::Domains => self.loading_domains.is_some(),
+            Screen::Health => self.loading_health.is_some(),
+            Screen::Settings => self.loading_settings.is_some(),
+            Screen::Setup => self.setup.busy(),
+            Screen::Sending => self.sending.busy(),
+            Screen::SendAs => self.loading_send_as.is_some(),
+        }
+    }
+}
+
+/// How `operation` ended, once it has: its value, or the error and the lines it reported. A question
+/// it asks goes to the dialog.
+fn finished<T>(
+    operation: &mut Option<Operation<T>>,
+    dialog: &mut Option<(Question, String)>,
+) -> Option<Result<T, String>> {
+    let (answer, lines) = ended(operation, dialog)?;
+    Some(answer.map_err(|error| std::iter::once(runner::describe(&error)).chain(lines).collect::<Vec<_>>().join("\n")))
+}
+
+/// How `operation` ended, once it has, and the lines it reported after its last question, kept
+/// whether it failed or not. A question it asks goes to the dialog.
+fn ended<T>(
+    operation: &mut Option<Operation<T>>,
+    dialog: &mut Option<(Question, String)>,
+) -> Option<(cmail::error::Result<T>, Vec<String>)> {
+    let ended = match operation.as_ref().and_then(Operation::poll)? {
+        Message::Ask(question) => {
+            *dialog = Some((question, String::new()));
+            return None;
+        }
+        Message::Done(answer, lines) => (answer, lines),
+    };
+    *operation = None;
+    Some(ended)
+}
+
+impl App {
+    /// For --screenshot: once the addresses and the screen shown have loaded, save the window and
+    /// close it. The summary printed is always the addresses', which the checks compare.
+    fn take_screenshot(&mut self, ctx: &egui::Context) {
+        if self.screenshot.is_none() {
+            return;
+        }
+        let summary = match &self.state {
+            State::Loading => return,
+            State::Loaded(listing) => Ok(summary(listing)),
+            State::Failed(error) => Err(error.clone()),
+        };
+        let shown = match self.screen {
+            Screen::Addresses | Screen::Setup => true,
+            Screen::Inboxes => self.inboxes.is_some(),
+            Screen::Domains => self.domains.is_some(),
+            Screen::Health => self.health.is_some(),
+            Screen::Settings => self.settings.is_some(),
+            Screen::Sending => !self.sending.unread(),
+            Screen::SendAs => self.send_as.is_some(),
+        };
+        if !shown || self.busy() {
+            return;
+        }
+        let Some(path) = self.screenshot.take() else { return };
+        let (outcome, window) = (self.outcome.clone(), ctx.clone());
+        ctx.request_screenshot(move |image| {
+            let saved = save_png(&path, &image).map_err(|error| format!("could not save {}: {error}", path.display()));
+            *outcome.lock().unwrap() = Some(saved.and(summary));
+            window.send_viewport_cmd(egui::ViewportCommand::Close);
+            window.request_repaint();
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(answer) = finished(&mut self.loading_inboxes, &mut self.dialog) {
+            self.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if let Some(listing) = self.panel.finished(&mut self.dialog) {
+            self.state = State::Loaded(listing);
+        }
+        if let Some(answer) = finished(&mut self.loading_domains, &mut self.dialog) {
+            self.domains = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if let Some(answer) = finished(&mut self.loading_health, &mut self.dialog) {
+            self.health = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if self.setup.finished(&mut self.dialog) {
+            self.after_setup(ctx);
+        }
+        self.sending.finished(&mut self.dialog);
+        self.recheck_domains(ctx);
+        if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
+            self.header = Header::read(&self.config);
+            if let Ok(settings) = &answer {
+                self.form.finished(settings);
+            }
+            if answer.as_ref().is_ok_and(Settings::changed) && self.loading_health.is_none() {
+                self.health = None; // checked again when next shown
+            }
+            if answer.as_ref().is_ok_and(Settings::changed) && self.loading_send_as.is_none() {
+                self.send_as = None; // its steps name the settings
+            }
+            if answer.as_ref().is_ok_and(Settings::changed) {
+                self.sending.forget_plan(); // read again when next shown
+            }
+            self.settings = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if let Some(answer) = finished(&mut self.loading_send_as, &mut self.dialog) {
+            self.send_as = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if let Some(answer) = finished(&mut self.loading, &mut self.dialog) {
+            self.state = answer.map_or_else(State::Failed, State::Loaded);
+        }
+        self.take_screenshot(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let waiting = match self.screen {
+            Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting).or_else(|| self.panel.waiting()),
+            Screen::Inboxes => self.loading_inboxes.as_ref().and_then(Operation::waiting),
+            Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
+            Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
+            Screen::Settings => self.loading_settings.as_ref().and_then(Operation::waiting),
+            Screen::Setup => None, // shown beside its own Cancel setup
+            Screen::Sending => self.sending.waiting(),
+            Screen::SendAs => self.loading_send_as.as_ref().and_then(Operation::waiting),
+        };
+        let mut screen = self.screen;
+        let mut change = None;
+        let navigation = egui::Frame::NONE.fill(theme::SURFACE).inner_margin(egui::Margin {
+            left: 20,
+            right: 16,
+            top: 24,
+            bottom: 20,
+        });
+        // A window under 900 points wide keeps more of its width for the screen itself.
+        let narrow = ui.available_width() < 900.0;
+        egui::Panel::left("navigation")
+            .resizable(false)
+            .exact_size(if narrow { 172.0 } else { 208.0 })
+            .frame(navigation)
+            .show(ui, |ui| {
+                // A short window scrolls the sidebar rather than cutting off its last screens.
+                egui::ScrollArea::vertical()
+                    .id_salt("navigation")
+                    .show(ui, |ui| sidebar(ui, &mut screen, &self.header));
+            });
+        let page = egui::Frame::NONE
+            .fill(theme::SURFACE)
+            .inner_margin(egui::Margin::symmetric(if narrow { 20 } else { 32 }, 24));
+        let (reload, stop) = egui::CentralPanel::default()
+            .frame(page)
+            .show(ui, |ui| {
+                recheck::banner(ui, &mut self.recheck, &mut screen, &mut self.setup);
+                let refocus = &mut self.refocus;
+                let reload = match screen {
+                    Screen::Addresses => {
+                        let (reload, change) = addresses::screen(ui, &self.state, refocus, &mut self.panel);
+                        if let Some(change) = change {
+                            self.panel.start(&self.workers, ui.ctx(), self.config.clone(), change);
+                        }
+                        reload
+                    }
+                    Screen::Inboxes => inboxes_view(ui, self.inboxes.as_ref().unwrap_or(&State::Loading), refocus),
+                    Screen::Domains => domains_view(ui, self.domains.as_ref().unwrap_or(&State::Loading), refocus),
+                    Screen::Health => {
+                        let state = self.health.as_ref().unwrap_or(&State::Loading);
+                        health_view(ui, state, refocus, &mut self.offline)
+                    }
+                    Screen::Settings => {
+                        let state = self.settings.as_ref().unwrap_or(&State::Loading);
+                        let (reload, asked) = settings_view(ui, state, refocus, &mut self.form);
+                        change = asked;
+                        reload
+                    }
+                    Screen::Setup => {
+                        if let Some(action) = setup::view(ui, &mut self.setup, &self.config) {
+                            self.setup.start(&self.workers, ui.ctx(), action);
+                        }
+                        false // nothing to reload
+                    }
+                    Screen::Sending => self.sending.view(ui, refocus, &self.workers, &self.config),
+                    Screen::SendAs => {
+                        let state = self.send_as.as_ref().unwrap_or(&State::Loading);
+                        send_as_view(ui, state, refocus, &mut self.ticks)
+                    }
+                };
+                let stop = waiting.is_some_and(|text| {
+                    ui.label(text);
+                    ui.button("Stop waiting").clicked()
+                });
+                (reload, stop)
+            })
+            .inner;
+        if stop {
+            match self.screen {
+                Screen::Addresses => {
+                    self.loading.iter().for_each(Operation::stop_waiting);
+                    self.panel.stop_waiting();
+                }
+                Screen::Inboxes => self.loading_inboxes.iter().for_each(Operation::stop_waiting),
+                Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
+                Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
+                Screen::Settings => self.loading_settings.iter().for_each(Operation::stop_waiting),
+                Screen::Setup => self.setup.stop_waiting(),
+                Screen::Sending => self.sending.stop_waiting(),
+                Screen::SendAs => self.loading_send_as.iter().for_each(Operation::stop_waiting),
+            }
+        }
+        self.screen = screen;
+        if screen == Screen::Inboxes && self.inboxes.is_none() {
+            self.load_inboxes(ui.ctx());
+        } else if screen == Screen::Domains && self.domains.is_none() {
+            self.load_domains(ui.ctx());
+        } else if screen == Screen::Health && self.health.is_none() {
+            self.load_health(ui.ctx());
+        } else if screen == Screen::Settings && self.settings.is_none() {
+            self.load_settings(ui.ctx());
+        } else if screen == Screen::Sending && self.sending.unread() {
+            self.sending.load(&self.workers, ui.ctx(), self.config.clone(), false);
+        } else if screen == Screen::SendAs && self.send_as.is_none() {
+            self.load_send_as(ui.ctx());
+        } else if reload && !self.busy() {
+            match screen {
+                Screen::Addresses => self.load(ui.ctx()),
+                Screen::Inboxes => self.load_inboxes(ui.ctx()),
+                Screen::Domains => self.load_domains(ui.ctx()),
+                Screen::Health => self.load_health(ui.ctx()),
+                Screen::Settings => self.load_settings(ui.ctx()),
+                Screen::Setup => {}
+                Screen::Sending => self.sending.load(&self.workers, ui.ctx(), self.config.clone(), false),
+                Screen::SendAs => self.load_send_as(ui.ctx()),
+            }
+        }
+        // One change at a time: there is one dialog for its question.
+        if let Some(action) = change.filter(|_| self.loading_settings.is_none()) {
+            self.change_settings(ui.ctx(), action);
+        }
+        let answer = match &mut self.dialog {
+            Some((question, typed)) => dialog(ui.ctx(), &question.shown, &question.kind, typed),
+            None => None,
+        };
+        if let Some(answer) = answer {
+            if let Some((question, _)) = self.dialog.take() {
+                question.answer(answer);
+            }
+        }
+    }
+
+    /// Answer an open question no and stop the waits, before `main` waits for approved writes.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.dialog = None;
+        self.loading = None;
+        self.loading_inboxes = None;
+        self.panel = addresses::Panel::default();
+        self.loading_domains = None;
+        self.loading_health = None;
+        self.loading_settings = None;
+        self.setup = setup::Wizard::default();
+        self.sending = sending::Page::default();
+        self.loading_send_as = None;
+        self.recheck.stop();
+    }
+}
+
+/// The configuration file and which tokens it holds, never their values.
+struct Header {
+    config: PathBuf,
+    /// Each secret setting by its name in the window, and whether the file sets it.
+    tokens: Vec<(&'static str, bool)>,
+}
+
+impl Header {
+    /// A file that cannot be read sets no token; the load then says why.
+    fn read(path: &Path) -> Header {
+        let saved = Config::saved(path.to_path_buf()).ok();
+        let tokens = config::KEYS
+            .into_iter()
+            .filter(|key| config::is_secret(key))
+            .map(|key| (token_name(key), saved.as_ref().is_some_and(|saved| !saved.get(key).is_empty())))
+            .collect();
+        Header { config: path.to_path_buf(), tokens }
+    }
+}
+
+fn token_name(key: &'static str) -> &'static str {
+    match key {
+        "CLOUDFLARE_API_TOKEN" => "Cloudflare token",
+        "CF_SENDING_TOKEN" => "Sending token",
+        "GDDY_PAT" => "GoDaddy token",
+        other => other,
+    }
+}
+
+/// Draw a question as a modal dialog over the window; the answer once the user gives one.
+/// Escape, a click beside the dialog, No and Cancel all answer no.
+fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String) -> Option<Answer> {
+    let modal = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
+        ui.set_max_width(520.0);
+        // What led to the question can be long, such as setup's token instructions: it scrolls, so
+        // the question and its buttons stay in the window.
+        let room = ui.ctx().content_rect().height() * 0.5;
+        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            for line in shown {
+                ui.label(line);
+            }
+        });
+        let mut answer = None;
+        let (question, field) = match kind {
+            Kind::Confirm(question) => (question.as_str(), None),
+            Kind::TypePhrase { question, phrase } => {
+                (question.as_str(), Some((format!("Type {phrase} to continue"), false)))
+            }
+            Kind::Choose { question, .. } => (question.as_str(), None),
+            Kind::Ask { question, secret } => (question.as_str(), Some((String::new(), *secret))),
+            Kind::Pause => ("Continue when you are ready.", None),
+        };
+        ui.add_space(4.0);
+        let question = ui.label(theme::strong(question)).id;
+        if let Some((hint, secret)) = field {
+            if !hint.is_empty() {
+                ui.label(hint);
+            }
+            let edit = ui.add(egui::TextEdit::singleline(typed).password(secret)).labelled_by(question);
+            if ui.memory(|memory| memory.focused().is_none()) {
+                edit.request_focus();
+            }
+            if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                answer = Some(Answer::Text(typed.clone()));
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| match kind {
+            Kind::Confirm(_) | Kind::Pause => {
+                let (no, yes) = if matches!(kind, Kind::Pause) { ("Cancel", "Continue") } else { ("No", "Yes") };
+                let no = ui.button(no);
+                if ui.memory(|memory| memory.focused().is_none()) {
+                    no.request_focus();
+                }
+                if no.clicked() {
+                    answer = Some(Answer::No);
+                }
+                if theme::primary(ui, yes).clicked() {
+                    answer = Some(Answer::Yes);
+                }
+            }
+            Kind::Choose { options, .. } => {
+                ui.vertical(|ui| {
+                    // One option per line, in a list that scrolls, so a long one such as the
+                    // domains of a GoDaddy account keeps Cancel in the window.
+                    let room = ui.ctx().content_rect().height() * 0.25;
+                    let mut first = None;
+                    egui::ScrollArea::vertical().id_salt("options").max_height(room).show(ui, |ui| {
+                        for (index, option) in options.iter().enumerate() {
+                            let button = ui.button(option);
+                            if button.clicked() {
+                                answer = Some(Answer::Pick(index));
+                            }
+                            first.get_or_insert(button);
+                        }
+                    });
+                    let cancel = ui.button("Cancel");
+                    // The first option takes the focus, as No does above, so the question is read
+                    // out and the keyboard starts on an option.
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        first.as_ref().unwrap_or(&cancel).request_focus();
+                    }
+                    if cancel.clicked() {
+                        answer = Some(Answer::No);
+                    }
+                });
+            }
+            Kind::TypePhrase { .. } | Kind::Ask { .. } => {
+                if theme::primary(ui, "OK").clicked() {
+                    answer = Some(Answer::Text(typed.clone()));
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(Answer::No);
+                }
+            }
+        });
+        answer
+    });
+    let closed = modal.should_close();
+    modal.inner.or(closed.then_some(Answer::No))
+}
+
+fn summary(listing: &Listing) -> String {
+    let noun = if listing.rows.len() == 1 { "address" } else { "addresses" };
+    format!("{} {noun}, {} enabled", listing.rows.len(), listing.enabled())
+}
+
+/// The window's name. The OS title alone leaves the window unnamed for AT-SPI on Linux.
+const TITLE: &str = "cmail";
+
+/// The column on the left of every screen: the app's name, the screens, then the file the app
+/// reads and which tokens it sets, never their values.
+fn sidebar(ui: &mut egui::Ui, screen: &mut Screen, header: &Header) {
+    ui.label(egui::RichText::new(TITLE).font(theme::display(28.0)));
+    ui.add_space(theme::GAP);
+    switcher(ui, screen);
+    ui.add_space(theme::GAP * 2.0);
+    let line = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), line, egui::Stroke::new(1.0, theme::LINE));
+    ui.add_space(theme::GAP * 2.0);
+    let small = |text: String| egui::Label::new(egui::RichText::new(text).small().color(theme::MUTED)).wrap();
+    ui.add(small(format!("Configuration file: {}", header.config.display())));
+    ui.add_space(theme::GAP / 2.0);
+    for (name, set) in &header.tokens {
+        ui.add(small(format!("{name}: {}", if *set { "set" } else { "not set" })));
+    }
+}
+
+/// Choose a screen, from four groups by task. Addresses comes first and is shown at start.
+fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
+    // The group names differ from every screen's, so each screen's name finds one button.
+    let groups: [(&str, [(Screen, &str); 2]); 4] = [
+        ("Receive mail", [(Screen::Addresses, "Addresses"), (Screen::Inboxes, "Inboxes")]),
+        ("Your domains", [(Screen::Domains, "Domains"), (Screen::Setup, "Setup")]),
+        ("Send mail", [(Screen::Sending, "Sending"), (Screen::SendAs, "Send as")]),
+        ("This app", [(Screen::Health, "Health"), (Screen::Settings, "Settings")]),
+    ];
+    for (index, (group, screens)) in groups.into_iter().enumerate() {
+        if index > 0 {
+            ui.add_space(theme::GAP);
+        }
+        ui.label(egui::RichText::new(group).small().color(theme::MUTED));
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (value, name) in screens {
+            if nav_item(ui, *screen == value, name).clicked() {
+                *screen = value;
+            }
+        }
+        ui.spacing_mut().item_spacing.y = theme::GAP;
+    }
+}
+
+/// One screen in the sidebar. The screen shown is in 600 weight with a green bar beside it: the
+/// weight carries the state, the bar repeats it. Hover underlines the name; keyboard focus
+/// draws the 2 px ring every control has.
+fn nav_item(ui: &mut egui::Ui, selected: bool, name: &str) -> egui::Response {
+    let font = if selected { theme::semibold(13.0) } else { egui::FontId::proportional(13.0) };
+    let galley = ui.painter().layout_no_wrap(name.to_owned(), font, theme::TEXT);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::selected(Role::Button, enabled, selected, name));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let text = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+        if selected {
+            let bar = egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(0.0, 6.0),
+                egui::vec2(3.0, rect.height() - 12.0),
+            );
+            painter.rect_filled(bar, 0.0, theme::ACCENT);
+        } else if response.hovered() {
+            let under = text.y + galley.size().y;
+            painter.hline(text.x..=text.x + galley.size().x, under, egui::Stroke::new(1.0, theme::TEXT));
+        }
+        if response.has_focus() {
+            let ring = egui::Stroke::new(2.0, theme::TEXT);
+            painter.rect_stroke(rect, theme::RADIUS, ring, egui::StrokeKind::Inside);
+        }
+        painter.galley(text, galley, theme::TEXT);
+    }
+    response
+}
+
+/// A heading below the window's own, such as an account on the Inboxes screen.
+fn subheading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(theme::GAP / 2.0);
+    let id = ui.label(egui::RichText::new(text).font(theme::semibold(15.0)).color(theme::TEXT)).id;
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(Role::Heading);
+        node.clear_value();
+        node.set_label(text);
+        node.set_level(2);
+    });
+}
+
+/// Draw the Addresses screen; true when the user asked to reload.
+fn view(ui: &mut egui::Ui, state: &State<Listing>, refocus: &mut bool) -> bool {
+    let words = Words { loading: (TITLE, "Loading addresses…"), failed: "Could not load addresses" };
+    screen(
+        ui,
+        state,
+        refocus,
+        words,
+        |listing| (listing.domain.clone(), summary(listing)),
+        |ui, listing| {
+            egui::ScrollArea::both().show(ui, |ui| {
+                table(ui, listing);
+                scroll_with_keys(ui);
+            });
+        },
+    )
+}
+
+/// Draw the Inboxes screen; true when the user asked to reload.
+fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, refocus: &mut bool) -> bool {
+    let words = Words { loading: ("Inboxes", "Loading inboxes…"), failed: "Could not load inboxes" };
+    screen(
+        ui,
+        state,
+        refocus,
+        words,
+        |loaded| ("Inboxes".into(), loaded.summary()),
+        |ui, loaded| {
+            egui::ScrollArea::both().show(ui, |ui| {
+                inboxes::view(ui, loaded);
+                scroll_with_keys(ui);
+            });
+        },
+    )
+}
+
+/// Draw the Health screen; true when the user asked to run the checks again, also by turning
+/// offline mode on or off.
+fn health_view(ui: &mut egui::Ui, state: &State<Health>, refocus: &mut bool, offline: &mut health::Offline) -> bool {
+    let words = Words { loading: ("Health", "Running the checks…"), failed: "Could not run the checks" };
+    let mut turned = false;
+    let reload = screen(
+        ui,
+        state,
+        refocus,
+        words,
+        |loaded| ("Health".into(), loaded.summary()),
+        |ui, loaded| {
+            egui::ScrollArea::both().show(ui, |ui| {
+                turned = health::view(ui, loaded, offline);
+                scroll_with_keys(ui);
+            });
+        },
+    );
+    reload || turned
+}
+
+/// Draw the Settings screen: true when the user asked to reload, and the change they asked for.
+fn settings_view(
+    ui: &mut egui::Ui,
+    state: &State<Settings>,
+    refocus: &mut bool,
+    form: &mut settings::Form,
+) -> (bool, Option<settings::Action>) {
+    let words = Words { loading: ("Settings", "Loading settings…"), failed: "Could not load settings" };
+    let mut change = None;
+    let reload = screen(
+        ui,
+        state,
+        refocus,
+        words,
+        |loaded| ("Settings".into(), loaded.summary()),
+        |ui, loaded| {
+            egui::ScrollArea::both().show(ui, |ui| {
+                change = settings::view(ui, loaded, form);
+                // The keys move the text cursor while a field is being typed in.
+                if !ui.ctx().egui_wants_keyboard_input() {
+                    scroll_with_keys(ui);
+                }
+            });
+        },
+    );
+    (reload, change)
+}
+
+/// Draw the Send as screen; true when the user asked to reload.
+fn send_as_view(
+    ui: &mut egui::Ui,
+    state: &State<cmail::send_as::Guide>,
+    refocus: &mut bool,
+    ticks: &mut send_as::Ticks,
+) -> bool {
+    let words = Words { loading: ("Send as", "Loading the guide…"), failed: "Could not load the guide" };
+    screen(
+        ui,
+        state,
+        refocus,
+        words,
+        |loaded| ("Send as".into(), send_as::summary(loaded)),
+        |ui, loaded| {
+            egui::ScrollArea::both().show(ui, |ui| {
+                send_as::view(ui, loaded, ticks);
+                scroll_with_keys(ui);
+            });
+        },
+    )
+}
+
+/// Draw the Domains screen; true when the user asked to reload.
+fn domains_view(ui: &mut egui::Ui, state: &State<Overview>, refocus: &mut bool) -> bool {
+    let words = Words { loading: ("Domains", "Loading domains…"), failed: "Could not load domains" };
+    screen(
+        ui,
+        state,
+        refocus,
+        words,
+        |loaded| ("Domains".into(), loaded.summary()),
+        |ui, loaded| {
+            egui::ScrollArea::both().show(ui, |ui| {
+                domains::view(ui, loaded);
+                scroll_with_keys(ui);
+            });
+        },
+    )
+}
+
+/// A screen's heading and status while it loads, and its status when the load failed.
+struct Words {
+    loading: (&'static str, &'static str),
+    failed: &'static str,
+}
+
+/// Draw a screen: its heading and status, with Reload beside them once there is something to
+/// reload, then what it shows once loaded. True when the user asked to reload.
+///
+/// There is no Reload while loading, so egui drops its focus: `refocus` remembers a
+/// reload pressed from the keyboard and gives the focus back when Reload returns.
+fn screen<T>(
+    ui: &mut egui::Ui,
+    state: &State<T>,
+    refocus: &mut bool,
+    words: Words,
+    title: impl FnOnce(&T) -> (String, String),
+    body: impl FnOnce(&mut egui::Ui, &T),
+) -> bool {
+    let (heading, status) = match state {
+        State::Loading => (words.loading.0.to_owned(), words.loading.1.to_owned()),
+        State::Failed(message) => (words.failed.to_owned(), message.clone()),
+        State::Loaded(loaded) => title(loaded),
+    };
+    // Every state draws these two first, so they keep their ids, and a screen reader
+    // reads out their new text when a load starts, finishes or fails.
+    // The heading and status on the left, Reload on the right once there is something to reload.
+    let mut reload = None;
+    ui.horizontal_top(|ui| {
+        let room = (ui.available_width() - 104.0).max(160.0);
+        ui.allocate_ui_with_layout(egui::vec2(room, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            // A failed load says why in the error colour; any other status is secondary.
+            let tone = if matches!(state, State::Failed(_)) { theme::DANGER } else { theme::MUTED };
+            headline_in(ui, &heading, &status, tone);
+        });
+        if !matches!(state, State::Loading) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| reload = Some(ui.button("Reload")));
+        }
+    });
+    rule(ui);
+    if let State::Loaded(loaded) = state {
+        body(ui, loaded);
+    }
+    let Some(reload) = reload else { return false };
+    if std::mem::take(refocus) {
+        reload.request_focus();
+    }
+    let clicked = reload.clicked();
+    *refocus = clicked && reload.has_focus();
+    clicked
+}
+
+/// The 1 px black line under a screen's heading: the one firm line on a page, as on the website.
+fn rule(ui: &mut egui::Ui) {
+    ui.add_space(theme::GAP / 2.0);
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::TEXT));
+    ui.add_space(theme::GAP * 1.5);
+}
+
+/// A screen's heading and the status under it, both read out when their text changes. It also
+/// names the window.
+fn headline(ui: &mut egui::Ui, heading: &str, status: &str) {
+    headline_in(ui, heading, status, theme::MUTED);
+}
+
+/// [`headline`], with the status in `tone`.
+fn headline_in(ui: &mut egui::Ui, heading: &str, status: &str, tone: egui::Color32) {
+    ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |window| window.set_label(TITLE));
+    let heading_id = ui.heading(heading).id;
+    let status = ui.label(egui::RichText::new(status).color(tone)).id;
+    ui.ctx().accesskit_node_builder(heading_id, |node| {
+        // A label's text is its value; a heading is named by its label.
+        node.set_role(Role::Heading);
+        node.clear_value();
+        node.set_label(heading);
+        node.set_level(1);
+        node.set_live(Live::Polite);
+    });
+    ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
+}
+
+/// egui scrolls by wheel and drag only. A page keeps a little of the last one in view;
+/// Left and Right move a page sideways, for a window too narrow or zoomed for every column.
+fn scroll_with_keys(ui: &egui::Ui) {
+    // The keys move the text cursor while a field is being typed in.
+    if ui.ctx().text_edit_focused() {
+        return;
+    }
+    let (clip, all) = (ui.clip_rect(), ui.min_rect().height());
+    let (page, side) = (clip.height() * 0.8, clip.width() * 0.8);
+    let keys = [
+        (egui::Key::PageUp, egui::vec2(0.0, page)),
+        (egui::Key::PageDown, egui::vec2(0.0, -page)),
+        (egui::Key::Home, egui::vec2(0.0, all)),
+        (egui::Key::End, egui::vec2(0.0, -all)),
+        (egui::Key::ArrowLeft, egui::vec2(side, 0.0)),
+        (egui::Key::ArrowRight, egui::vec2(-side, 0.0)),
+    ];
+    for (key, delta) in keys {
+        if ui.input(|input| input.key_pressed(key)) {
+            ui.scroll_with_delta(delta);
+        }
+    }
+}
+
+fn table(ui: &mut egui::Ui, listing: &Listing) {
+    // Grid cells do not wrap; destinations get the width the other columns leave, so Status stays in view.
+    let wrapped = |ui: &egui::Ui, text: &str, width: f32| {
+        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
+    };
+    let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
+    // Addresses are set in Plex Mono, so they are measured in it too.
+    let mono = |text: &str| theme::width(ui, theme::mono(text));
+    let addresses = listing.rows.iter().map(|row| mono(&row.address)).fold(mono("catch-all"), f32::max);
+    let target_width = (ui.available_width() - addresses - width("not configured") - 2.0 * 24.0).max(120.0);
+    egui::Grid::new("addresses").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
+        // A title row, each address, then the catch-all, configured or not.
+        let rows = listing.rows.len() + 2;
+        ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+            node.set_role(Role::Table);
+            node.set_label("Addresses");
+            node.set_row_count(rows);
+            node.set_column_count(3);
+        });
+        let titles = ["Address", "Forwards to", "Status"].map(|title| crate::theme::strong(title).into());
+        table_row(ui, 0, Role::ColumnHeader, titles);
+        for (index, row) in listing.rows.iter().chain(&listing.catch_all).enumerate() {
+            let status = if row.enabled { "enabled" } else { "disabled" };
+            let target = wrapped(ui, &row.target, target_width).into();
+            let cells = [theme::mono(&row.address).into(), target, theme::toned(status).into()];
+            table_row(ui, index + 1, Role::Cell, cells);
+        }
+        if listing.catch_all.is_none() {
+            let cells = [theme::mono("catch-all").into(), "".into(), theme::toned("not configured").into()];
+            table_row(ui, rows - 1, Role::Cell, cells);
+        }
+    });
+}
+
+/// One grid row, also a table row for a screen reader: it can then say which address a
+/// status belongs to. egui::Grid itself adds no row or cell to the accessibility tree.
+fn table_row<const N: usize>(ui: &mut egui::Ui, index: usize, role: Role, cells: [egui::WidgetText; N]) {
+    // Takes no space: the row's node only groups the cells drawn into the grid below.
+    let row = ui.new_child(egui::UiBuilder::new().accessibility_role(Role::Row)).unique_id();
+    let mut bounds = egui::Rect::NOTHING;
+    for (column, text) in cells.into_iter().enumerate() {
+        let cell = egui::UiBuilder::new().accessibility_role(role).accessibility_parent(row);
+        let cell = ui.scope_builder(cell, |ui| ui.label(text)).response;
+        ui.ctx().accesskit_node_builder(cell.id, |node| {
+            node.set_row_index(index);
+            node.set_column_index(column);
+        });
+        bounds = bounds.union(cell.rect);
+    }
+    // Rows are told apart by a line under each, not by stripes; the titles' line is black.
+    let line = if role == Role::ColumnHeader { theme::TEXT } else { theme::LINE };
+    theme::row_line(ui, bounds.max.y, line);
+    ui.ctx().accesskit_node_builder(row, |node| {
+        node.set_row_index(index);
+        node.set_bounds(egui::accesskit::Rect::new(
+            bounds.min.x.into(),
+            bounds.min.y.into(),
+            bounds.max.x.into(),
+            bounds.max.y.into(),
+        ));
+    });
+    ui.end_row();
+}
+
+fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Box<dyn std::error::Error>> {
+    let [width, height] = image.resolution();
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(file, width.try_into()?, height.try_into()?);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let pixels: Vec<u8> = image.pixels().iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&pixels)?;
+    Ok(writer.finish()?)
+}
+
+fn main() {
+    // First, while this is the only thread: removing a variable races with any other thread
+    // that reads the environment.
+    drop_exported_settings();
+    let usage_error = |error: String| -> ! {
+        eprintln!("cmail-app: {error}\n\n{USAGE}");
+        std::process::exit(2);
+    };
+    let args = parse_args(std::env::args().skip(1)).unwrap_or_else(|error| usage_error(error));
+    if args.help {
+        println!("{USAGE}");
+        return;
+    }
+    if args.version {
+        println!("cmail-app {}", cmail::VERSION);
+        return;
+    }
+    let checking = args.screenshot.is_some();
+    if checking {
+        loopback(std::env::var("CMAIL_CF_API").ok()).unwrap_or_else(|error| usage_error(error));
+    }
+    let config = args.config.unwrap_or_else(config::default_path);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (outcome, workers) = (Outcome::default(), Workers::with_tool_dirs(tool_dirs(home.as_deref())));
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("cmail")
+            // Room for the sidebar beside a screen and its panel; 720×420 is the least that still fits.
+            .with_inner_size([1040.0, 680.0])
+            .with_min_inner_size([720.0, 420.0]),
+        ..Default::default()
+    };
+    let (for_app, workers_for_app) = (outcome.clone(), workers.clone());
+    let app = move |cc: &eframe::CreationContext<'_>| {
+        let mut app = App::new(&cc.egui_ctx, config, workers_for_app, args.screenshot, for_app);
+        app.screen = args.screen.unwrap_or(Screen::Addresses);
+        app
+    };
+    let ran = startup::catch_startup(|started| {
+        let app = move |cc: &eframe::CreationContext<'_>| {
+            started();
+            Ok(Box::new(app(cc)) as Box<dyn eframe::App>)
+        };
+        eframe::run_native("cmail", options, Box::new(app))
+    });
+    workers.finish();
+    let result = match ran {
+        Err(error) => Err(error),
+        Ok(Err(error)) => Err(format!("could not open the window: {error}")),
+        Ok(Ok(())) if !checking => return,
+        Ok(Ok(())) => outcome.lock().unwrap().take().unwrap_or(Err("closed before the screenshot".into())),
+    };
+    match result {
+        Ok(summary) => println!("{summary}"),
+        Err(error) => {
+            eprintln!("cmail-app: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{
+        kittest::{NodeT, Queryable},
+        Harness,
+    };
+
+    fn args(list: &[&str]) -> Result<Args, String> {
+        parse_args(list.iter().map(|arg| arg.to_string()))
+    }
+
+    /// The environment is one per process and tests run in threads: tests that change it take
+    /// turns, and leave no exported setting behind and PATH as it was.
+    pub fn environment() -> Environment {
+        static ENVIRONMENT: Mutex<()> = Mutex::new(());
+        let guard = ENVIRONMENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Environment { path: std::env::var_os("PATH"), _guard: guard }
+    }
+
+    pub struct Environment {
+        path: Option<std::ffi::OsString>,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            drop_exported_settings();
+            std::env::remove_var("CMAIL_CF_API");
+            std::env::remove_var("CMAIL_DOH_URL");
+            match self.path.take() {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    /// A directory of its own for one test, deleted after it.
+    pub struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        pub fn new() -> TempDir {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!("cmail-app-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+
+        /// A private configuration file with `text` in it.
+        pub fn config(&self, text: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.0.join("config.env");
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Prompts for an operation that must ask nothing.
+    pub struct Silent;
+
+    impl cmail::prompt::Prompts for Silent {
+        fn confirm(&self, question: &str) -> bool {
+            panic!("asked {question}")
+        }
+        fn type_phrase(&self, question: &str, _phrase: &str) -> Option<String> {
+            panic!("asked {question}")
+        }
+        fn choose(&self, question: &str, _options: &[String]) -> Option<usize> {
+            panic!("asked {question}")
+        }
+        fn ask(&self, question: &str, _secret: bool) -> Option<String> {
+            panic!("asked {question}")
+        }
+        fn pause(&self) -> bool {
+            panic!("paused")
+        }
+        fn wait(&self, wait: &cmail::prompt::Wait<'_>) -> cmail::prompt::Waited {
+            panic!("waited for {}", wait.label)
+        }
+        fn open_link(&self, url: &str) {
+            panic!("opened {url}")
+        }
+        fn progress(&self, _event: cmail::prompt::Progress<'_>) {}
+    }
+
+    /// Every name and value in the accessibility tree.
+    pub fn tree_text<State>(window: &Harness<'_, State>) -> Vec<String> {
+        let nodes = window.root().children_recursive().map(|node| node.accesskit_node());
+        nodes.flat_map(|node| [node.label(), node.value()]).flatten().map(|text| text.to_string()).collect()
+    }
+
+    /// The window's widgets are found by the names a screen reader gets from AccessKit.
+    fn window(state: State) -> Harness<'static> {
+        let mut harness = crate::theme::harness().build_ui(move |ui| {
+            view(ui, &state, &mut false);
+        });
+        harness.run();
+        harness
+    }
+
+    #[test]
+    fn the_window_shows_every_address_of_the_domain() {
+        let window = window(State::Loaded(list::tests::parse(list::tests::SAMPLE)));
+        for text in [
+            "example.com",
+            "4 addresses, 3 enabled",
+            "bot@example.com",
+            "worker parser",
+            "contact@example.com",
+            "pending@example.org (unverified), ghost@example.io (unregistered)",
+            "hello@example.com",
+            "owner@example.net (verified)",
+            "catch-all",
+            "Reload",
+        ] {
+            window.get_by_label(text);
+        }
+        assert_eq!(window.query_all_by_label("enabled").count(), 3);
+        assert_eq!(window.query_all_by_label("disabled").count(), 2);
+    }
+
+    fn sample_inboxes() -> Inboxes {
+        let inbox = |email: &str, state, used_by: &[&str]| inboxes::Inbox {
+            email: email.into(),
+            state,
+            used_by: used_by.iter().map(|address| address.to_string()).collect(),
+        };
+        let account = |id: &str, name: &str, domains: &[&str], inboxes| inboxes::Account {
+            id: id.into(),
+            name: name.into(),
+            domains: domains.iter().map(|domain| domain.to_string()).collect(),
+            inboxes,
+        };
+        Inboxes {
+            accounts: vec![
+                account(
+                    "1111",
+                    "Personal",
+                    &["example.com", "example.org"],
+                    vec![
+                        inbox("owner@example.net", "verified", &["hello@example.com", "team@example.org"]),
+                        inbox("pending@example.org", "unverified", &["old@example.com (disabled)"]),
+                        inbox("spare@example.net", "verified", &[]),
+                    ],
+                ),
+                account(
+                    "2222",
+                    "",
+                    &["example.dev"],
+                    vec![inbox("ghost@example.io", "unregistered", &["me@example.dev"])],
+                ),
+            ],
+            skipped: vec![("broken.example".into(), "DOMAIN is other.example".into())],
+        }
+    }
+
+    #[test]
+    fn the_inboxes_screen_groups_inboxes_by_account_with_their_state_and_users() {
+        let mut window = crate::theme::harness().build_ui(move |ui| {
+            inboxes_view(ui, &State::Loaded(sample_inboxes()), &mut false);
+        });
+        window.run();
+        for text in [
+            "Inboxes",
+            "4 inboxes in 2 accounts, 1 domain not loaded",
+            "Domains: example.com, example.org",
+            "Domains: example.dev",
+            "owner@example.net",
+            "hello@example.com, team@example.org",
+            "pending@example.org",
+            "old@example.com (disabled)",
+            "spare@example.net",
+            "no address",
+            "ghost@example.io",
+            "unregistered",
+            "me@example.dev",
+            "broken.example: DOMAIN is other.example",
+            "Reload",
+        ] {
+            window.get_by_label(text);
+        }
+        assert_eq!(window.query_all_by_label("verified").count(), 2);
+        assert_eq!(window.query_all_by_label("unverified").count(), 1);
+        for account in ["Cloudflare account Personal (1111)", "Cloudflare account 2222"] {
+            let heading = window.get_by_label(account);
+            assert_eq!(heading.accesskit_node().role(), Role::Heading, "{account}");
+            assert_eq!(heading.accesskit_node().level(), Some(2), "{account}");
+            let name = format!("Inboxes of {account}");
+            let table = window.get_by_label(&name);
+            assert_eq!(table.accesskit_node().role(), Role::Table, "{account}");
+        }
+        // Each status and its users are cells of the inbox's row, so a screen reader can name it.
+        let rows: Vec<_> = window.get_all_by_role(Role::Row).collect();
+        assert_eq!(rows.len(), 6, "a title row and the inboxes of each account");
+    }
+
+    #[test]
+    fn the_inboxes_screen_says_while_it_loads_and_when_it_fails() {
+        for (state, heading, status) in [
+            (State::Loading, "Inboxes", "Loading inboxes…"),
+            (State::Failed("no network".into()), "Could not load inboxes", "no network"),
+        ] {
+            let mut window = crate::theme::harness().build_ui(move |ui| {
+                inboxes_view(ui, &state, &mut false);
+            });
+            window.run();
+            assert_eq!(window.get_by_label(heading).accesskit_node().role(), Role::Heading);
+            window.get_by_label(status);
+        }
+    }
+
+    fn sample_overview() -> Overview {
+        use cmail::domains::State as Setup;
+        use domains::{Lookup, Routing, Row};
+        let row = |domain: &str, default, setup, problem: &str, zone, routing| Row {
+            domain: domain.into(),
+            default,
+            setup,
+            problem: problem.into(),
+            zone,
+            routing,
+        };
+        let routing = |enabled| Lookup::Found(Routing { enabled, status: "ready".into() });
+        Overview {
+            rows: vec![
+                row("example.com", true, Setup::Ready, "", Lookup::Found("active".into()), routing(true)),
+                row("example.org", false, Setup::Ready, "", Lookup::Failed("HTTP 500".into()), Lookup::Skipped),
+                row(
+                    "example.dev",
+                    false,
+                    Setup::Incomplete,
+                    "DEST_EMAIL is required",
+                    Lookup::Found("pending".into()),
+                    routing(false),
+                ),
+                row(
+                    "broken.example",
+                    false,
+                    Setup::Invalid,
+                    "DOMAIN is other.example",
+                    Lookup::Skipped,
+                    Lookup::Skipped,
+                ),
+            ],
+        }
+    }
+
+    /// The texts of the cells in the row that holds `text`, in column order.
+    fn row_of(window: &Harness<'_>, text: &str) -> Vec<String> {
+        let cell = window.get_by_label(text).accesskit_node().parent().unwrap();
+        let row = cell.parent().unwrap();
+        assert_eq!(row.role(), Role::Row, "{text}");
+        row.children()
+            .map(|cell| cell.children().filter_map(|node| node.label().or(node.value())).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn the_domains_screen_lists_every_domain_with_its_setup_zone_and_routing() {
+        let mut window = crate::theme::harness().build_ui(move |ui| {
+            domains_view(ui, &State::Loaded(sample_overview()), &mut false);
+        });
+        window.run();
+        for text in ["Domains", "4 domains, 3 need attention", "Reload"] {
+            window.get_by_label(text);
+        }
+        let table = window.get_by_label("Configured domains").accesskit_node();
+        assert_eq!(
+            (table.role(), table.data().row_count(), table.data().column_count()),
+            (Role::Table, Some(5), Some(5))
+        );
+        assert_eq!(row_of(&window, "Needs attention"), ["Domain", "Setup", "Zone", "Email Routing", "Needs attention"]);
+        assert_eq!(
+            row_of(&window, "example.com (default)"),
+            ["example.com (default)", "ready", "active", "enabled (ready)", "nothing"]
+        );
+        // The domain that could not be read says why in its own row, beside the others.
+        assert_eq!(row_of(&window, "example.org"), ["example.org", "ready", "could not read", "not read", "HTTP 500"]);
+        assert_eq!(
+            row_of(&window, "example.dev"),
+            [
+                "example.dev",
+                "incomplete",
+                "pending",
+                "disabled (ready)",
+                "DEST_EMAIL is required; the zone is pending; Email Routing is disabled"
+            ]
+        );
+        assert_eq!(
+            row_of(&window, "broken.example"),
+            ["broken.example", "invalid", "not read", "not read", "DOMAIN is other.example"]
+        );
+    }
+
+    #[test]
+    fn the_domains_screen_says_while_it_loads_and_when_it_fails() {
+        for (state, heading, status) in [
+            (State::Loading, "Domains", "Loading domains…"),
+            (State::Failed("no network".into()), "Could not load domains", "no network"),
+        ] {
+            let mut window = crate::theme::harness().build_ui(move |ui| {
+                domains_view(ui, &state, &mut false);
+            });
+            window.run();
+            assert_eq!(window.get_by_label(heading).accesskit_node().role(), Role::Heading);
+            window.get_by_label(status);
+        }
+    }
+
+    #[test]
+    fn the_switcher_starts_on_addresses_and_chooses_inboxes() {
+        let mut window =
+            crate::theme::harness().build_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
+        window.run();
+        window.get_by_label("Addresses");
+        window.get_by_label("Inboxes").click();
+        window.run();
+        assert_eq!(window.state(), &Screen::Inboxes);
+        window.get_by_label("Addresses").click();
+        window.run();
+        assert_eq!(window.state(), &Screen::Addresses);
+        window.get_by_label("Domains").click();
+        window.run();
+        assert_eq!(window.state(), &Screen::Domains);
+    }
+
+    #[test]
+    fn the_switcher_chooses_health_settings_setup_sending_and_send_as() {
+        let mut window =
+            crate::theme::harness().build_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
+        window.run();
+        for (name, screen) in [
+            ("Health", Screen::Health),
+            ("Settings", Screen::Settings),
+            ("Setup", Screen::Setup),
+            ("Sending", Screen::Sending),
+            ("Send as", Screen::SendAs),
+        ] {
+            window.get_by_label(name).click();
+            window.run();
+            assert_eq!(window.state(), &screen, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_long_list_scrolls_from_the_keyboard() {
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
+        let row = |n| list::Row { address: format!("a{n}@example.com"), target: "drop".into(), enabled: true };
+        listing.rows = (0..60).map(row).collect();
+        let mut window = window(State::Loaded(listing));
+        window.set_size(egui::vec2(720.0, 420.0)).run();
+        // Reload is above the list: the window's bottom edge is where the list stops showing.
+        let bottom = window.ctx.content_rect().bottom();
+        let mut press = |key| {
+            window.key_press(key);
+            window.run();
+            let top = |label| window.get_by_label(label).rect().top();
+            (top("a0@example.com"), top("catch-all"))
+        };
+        let (start, last) = press(egui::Key::Home);
+        assert!(last > bottom, "the list must not fit");
+        let (paged, _) = press(egui::Key::PageDown);
+        assert!(paged < start - 100.0 && paged > start - bottom, "Page Down moved {start} to {paged}");
+        assert_eq!(press(egui::Key::PageUp).0, start);
+        assert!(press(egui::Key::End).1 < bottom, "End must show the last row");
+        assert_eq!(press(egui::Key::Home).0, start);
+    }
+
+    #[test]
+    fn long_destinations_wrap_so_the_status_stays_in_the_window() {
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
+        let long = "firstname.lastname@example.net (unregistered), other.lastname@example.net (unregistered)";
+        listing.rows[0].target = long.into();
+        let mut window = window(State::Loaded(listing));
+        window.set_size(egui::vec2(720.0, 420.0)).run();
+        for (text, count) in [("Status", 1), ("enabled", 3), ("disabled", 2)] {
+            let cells: Vec<_> = window.query_all_by_label(text).map(|cell| cell.rect()).collect();
+            assert_eq!(cells.len(), count);
+            assert!(cells.iter().all(|cell| cell.right() <= 712.0), "{text} is cut off: {cells:?}");
+        }
+        let height = |text| window.get_by_label(text).rect().height();
+        assert!(height(long) > 1.5 * height("owner@example.net (verified)"), "the destinations must wrap");
+    }
+
+    #[test]
+    fn a_domain_without_a_catch_all_says_it_is_not_configured() {
+        let json = list::tests::SAMPLE
+            .replace(r#""catch_all":{"enabled":false,"actions":[{"type":"drop","value":[]}]}"#, r#""catch_all":null"#);
+        let listing = list::tests::parse(&json);
+        assert_eq!(listing.catch_all, None);
+        let window = window(State::Loaded(listing));
+        let row = |text| window.get_by_label(text).rect().center().y;
+        assert_eq!(row("catch-all"), row("not configured"), "the two cells must share a row");
+        assert_eq!(
+            window.query_all_by_label("disabled").count(),
+            1,
+            "no catch-all status beside the one disabled address"
+        );
+    }
+
+    #[test]
+    fn a_single_address_is_counted_in_the_singular() {
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
+        listing.rows.truncate(1);
+        let window = window(State::Loaded(listing));
+        window.get_by_label("1 address, 1 enabled");
+        assert_eq!(window.query_all_by_label("1 addresses, 1 enabled").count(), 0);
+    }
+
+    #[test]
+    fn a_forward_without_a_destination_says_so() {
+        let json = list::tests::SAMPLE.replace(r#"{"email":"owner@example.net","state":"verified"}"#, "");
+        let window = window(State::Loaded(list::tests::parse(&json)));
+        let row = |text| window.get_by_label(text).rect().center().y;
+        assert_eq!(row("hello@example.com"), row("forward (no destination)"));
+    }
+
+    #[test]
+    fn a_rule_name_with_quotes_markup_and_accents_is_shown_unchanged() {
+        // Only characters the bundled fonts can draw: the harness fails on a missing glyph.
+        let name = r#"Zoë's "sales" <b>&amp;</b> Ünïcødé"#;
+        let json = list::tests::SAMPLE.replace("odd rule", &name.replace('"', "\\\""));
+        let window = window(State::Loaded(list::tests::parse(&json)));
+        window.get_by_label(&format!("custom matcher ({name})"));
+    }
+
+    #[test]
+    fn a_failure_shows_the_message_and_offers_reload() {
+        let window = window(State::Failed("cmail: a domain is required".into()));
+        window.get_by_label("cmail: a domain is required");
+        window.get_by_label("Reload");
+    }
+
+    #[test]
+    fn reload_is_reported_once_per_click() {
+        let mut window = crate::theme::harness().build_ui_state(
+            |ui, clicks: &mut u32| *clicks += view(ui, &State::Failed("offline".into()), &mut false) as u32,
+            0,
+        );
+        window.get_by_label("Reload").click();
+        window.run();
+        assert_eq!(*window.state(), 1);
+    }
+
+    /// The window as the app drives it: Reload starts loading, a test ends it.
+    fn app(state: State) -> Harness<'static, (State, bool)> {
+        let mut harness = crate::theme::harness().build_ui_state(
+            |ui, (state, refocus): &mut (State, bool)| {
+                if view(ui, state, refocus) {
+                    *state = State::Loading;
+                }
+            },
+            (state, false),
+        );
+        harness.run();
+        harness
+    }
+
+    fn sample() -> Listing {
+        list::tests::parse(list::tests::SAMPLE)
+    }
+
+    #[test]
+    fn reload_keeps_the_keyboard_focus_through_the_load() {
+        for end in [State::Loaded(sample()), State::Failed("offline".into())] {
+            let mut window = app(State::Loaded(sample()));
+            window.get_by_label("Reload").focus();
+            window.run();
+            assert!(window.get_by_label("Reload").is_focused());
+            window.key_press(egui::Key::Enter);
+            window.run();
+            assert!(matches!(window.state().0, State::Loading), "Enter must reload");
+            assert_eq!(window.query_all_by_label("Reload").count(), 0, "no Reload while loading");
+            window.state_mut().0 = end;
+            window.run();
+            assert!(window.get_by_label("Reload").is_focused(), "Reload must get the focus back");
+        }
+    }
+
+    #[test]
+    fn after_setup_the_addresses_load_again_and_the_other_screens_when_next_shown() {
+        let _environment = environment();
+        let (url, _, _) = runner::tests::recording(std::collections::HashMap::new());
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config.clone(), Workers::default(), None, Outcome::default());
+        let token = (token_name("CLOUDFLARE_API_TOKEN"), true);
+        assert!(!app.header.tokens.contains(&token));
+        // Setup saved the token.
+        std::fs::write(
+            &config,
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\n",
+        )
+        .unwrap();
+        app.inboxes = Some(State::Failed("old".into()));
+        app.domains = Some(State::Failed("old".into()));
+        app.settings = Some(State::Failed("old".into()));
+        app.health = Some(State::Failed("old".into()));
+        // A load still in progress is left to end.
+        app.loading_health = Some(Operation::start(&app.workers, &ctx, |_| cmail::error::die("still loading")));
+        app.state = State::Failed("old".into());
+        // The Sending plan read before setup, such as an error that points to setup.
+        app.sending.load(&app.workers, &ctx, config.clone(), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.sending.busy() {
+            app.sending.finished(&mut app.dialog);
+            assert!(std::time::Instant::now() < deadline, "the plan was never read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.sending.unread());
+        app.after_setup(&ctx);
+        assert!(app.loading.is_some() && matches!(app.state, State::Failed(_)), "the load in progress goes on");
+        assert!(app.header.tokens.contains(&token), "the header is read again");
+        assert!(app.inboxes.is_none() && app.domains.is_none() && app.settings.is_none(), "loaded when next shown");
+        assert!(matches!(app.health, Some(State::Failed(_))), "the checks in progress keep their screen");
+        assert!(app.sending.unread(), "the Sending plan is read again when next shown");
+        app.loading = None;
+        app.after_setup(&ctx);
+        assert!(app.loading.is_some() && matches!(app.state, State::Loading), "the addresses load again");
+    }
+
+    #[test]
+    fn a_reload_by_mouse_does_not_take_the_focus() {
+        let mut window = app(State::Failed("offline".into()));
+        window.get_by_label("Reload").click();
+        window.run();
+        window.state_mut().0 = State::Failed("offline".into());
+        window.run();
+        assert!(!window.get_by_label("Reload").is_focused());
+    }
+
+    #[test]
+    fn every_column_can_be_scrolled_into_a_narrow_window_from_the_keyboard() {
+        // With Reload focused too, as after a reload: arrow keys must still scroll and leave the focus.
+        for focused in [false, true] {
+            let mut window = window(State::Loaded(sample()));
+            window.set_size(egui::vec2(360.0, 210.0)).run();
+            if focused {
+                window.get_by_label("Reload").focus();
+                window.run();
+            }
+            let right = |window: &Harness, text| {
+                window.query_all_by_label(text).map(|cell| cell.rect().right()).fold(0.0, f32::max)
+            };
+            let left = |window: &Harness, text| window.get_by_label(text).rect().left();
+            let start = left(&window, "Address");
+            assert!(right(&window, "Status") > 352.0, "the window must be too narrow for every column");
+            window.key_press(egui::Key::ArrowRight);
+            window.run();
+            for text in ["Status", "enabled", "disabled"] {
+                assert!(right(&window, text) <= 352.0, "Right must bring {text} into view");
+            }
+            assert!(left(&window, "Address") < start, "Right must scroll sideways");
+            window.key_press(egui::Key::ArrowLeft);
+            window.run();
+            assert_eq!(left(&window, "Address"), start, "Left must scroll back to the first column");
+            assert_eq!(window.get_by_label("Reload").is_focused(), focused);
+        }
+    }
+
+    #[test]
+    fn a_screen_reader_is_told_when_a_load_finishes_or_fails() {
+        let mut window = app(State::Loading);
+        let live = |window: &Harness<'_, (State, bool)>, text: &str| {
+            let node = window.get_by_label(text).accesskit_node();
+            assert_eq!(node.live(), Live::Polite, "{text} must be live");
+            node.id()
+        };
+        let (heading, status) = (live(&window, "cmail"), live(&window, "Loading addresses…"));
+        window.state_mut().0 = State::Loaded(sample());
+        window.run();
+        assert_eq!((live(&window, "example.com"), live(&window, "4 addresses, 3 enabled")), (heading, status));
+        window.state_mut().0 = State::Failed("cmail: a domain is required".into());
+        window.run();
+        let failed = (live(&window, "Could not load addresses"), live(&window, "cmail: a domain is required"));
+        assert_eq!(failed, (heading, status), "the same nodes must change, so the change is read out");
+    }
+
+    #[test]
+    fn the_domain_is_a_heading_the_addresses_a_table_and_the_window_is_named() {
+        let window = window(State::Loaded(sample()));
+        assert_eq!(window.root().accesskit_node().label().as_deref(), Some("cmail"));
+        let domain = window.get_by_label("example.com").accesskit_node();
+        assert_eq!((domain.role(), domain.level()), (Role::Heading, Some(1)));
+        let table = window.get_by_label("Addresses").accesskit_node();
+        assert_eq!(
+            (table.role(), table.data().row_count(), table.data().column_count()),
+            (Role::Table, Some(6), Some(3))
+        );
+        // Each text sits in a cell of its row, so a status is read with its address.
+        let place = |text: &str| {
+            let cell = window.get_by_label(text).accesskit_node().parent().unwrap();
+            let row = cell.parent().unwrap();
+            assert_eq!(row.role(), Role::Row, "{text}");
+            assert_eq!(row.parent().map(|table| table.id()), Some(table.id()), "{text}");
+            (cell.role(), row.data().row_index(), cell.data().column_index())
+        };
+        assert_eq!(place("Status"), (Role::ColumnHeader, Some(0), Some(2)));
+        assert_eq!(place("bot@example.com"), (Role::Cell, Some(1), Some(0)));
+        let row = |text| place(text).1;
+        assert_eq!(row("hello@example.com"), row("owner@example.net (verified)"));
+        assert_eq!(place("catch-all"), (Role::Cell, Some(5), Some(0)));
+    }
+
+    #[test]
+    fn a_check_never_falls_back_to_the_real_config_or_cloudflare() {
+        assert!(args(&["--screenshot", "x.png"]).is_err());
+        assert!(args(&["--screenshot", "x.png", "--config", "f"]).is_ok());
+        let screen = args(&["--screenshot", "x.png", "--config", "f", "--screen", "send-as"]);
+        assert_eq!(screen.map(|parsed| parsed.screen), Ok(Some(Screen::SendAs)));
+        assert!(args(&["--screen", "inboxes"]).is_err(), "--screen needs --screenshot");
+        assert!(args(&["--screenshot", "x.png", "--config", "f", "--screen", "wat"]).is_err());
+        for api in ["", "https://api.cloudflare.com/client/v4", "http://127.0.0.1:9@example.com/", "http://10.0.0.1:9"]
+        {
+            assert!(loopback(Some(api.into())).is_err(), "{api}");
+        }
+        assert!(loopback(None).is_err());
+        assert!(loopback(Some("http://127.0.0.1:9/client/v4".into())).is_ok());
+    }
+
+    #[test]
+    fn arguments() {
+        assert!(args(&["--config"]).is_err());
+        assert!(args(&["--wat"]).is_err());
+        assert!(args(&["--cmail", "cmail"]).is_err(), "the app runs no cmail program");
+        assert_eq!(args(&[]), Ok(Args::default()));
+        for version in ["--version", "-V"] {
+            assert_eq!(args(&[version]), Ok(Args { version: true, ..Args::default() }));
+        }
+    }
+
+    #[test]
+    fn exported_settings_are_dropped_and_other_variables_kept() {
+        let _environment = environment();
+        for key in ["DOMAIN", "CLOUDFLARE_API_TOKEN", "SAVED_INBOXES", "CMAIL_CONFIG", "ENV_FILE"] {
+            std::env::set_var(key, "exported");
+        }
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        drop_exported_settings();
+        for key in config::KEYS.into_iter().chain(["CMAIL_CONFIG", "ENV_FILE"]) {
+            assert_eq!(std::env::var_os(key), None, "{key}");
+        }
+        assert_eq!(std::env::var("CMAIL_CF_API").as_deref(), Ok("http://127.0.0.1:9"));
+    }
+
+    #[test]
+    fn the_header_says_which_tokens_are_set_and_never_shows_one() {
+        let directory = TempDir::new();
+        let token = "synthetic-token-7f3a";
+        let path = directory.config(&format!("DOMAIN=example.com\nCLOUDFLARE_API_TOKEN={token}\nGDDY_PAT=\n"));
+        let header = Header::read(&path);
+        let mut window = crate::theme::harness().build_ui(move |ui| sidebar(ui, &mut Screen::Addresses, &header));
+        window.run();
+        window.get_by_label(&format!("Configuration file: {}", path.display()));
+        for text in ["Cloudflare token: set", "Sending token: not set", "GoDaddy token: not set"] {
+            window.get_by_label(text);
+        }
+        let texts = tree_text(&window);
+        assert!(texts.iter().all(|text| !text.contains(token)), "{texts:?}");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_sets_no_token() {
+        let header = Header::read(Path::new("/does/not/exist/cmail.env"));
+        assert_eq!(header.tokens, [("Cloudflare token", false), ("Sending token", false), ("GoDaddy token", false)]);
+    }
+
+    /// A question on screen, and the answer once one is given.
+    fn question(shown: &[&str], kind: Kind) -> Harness<'static, Option<Answer>> {
+        let shown: Vec<String> = shown.iter().map(|line| line.to_string()).collect();
+        let mut typed = String::new();
+        let mut harness = crate::theme::harness().build_ui_state(
+            move |ui, answer: &mut Option<Answer>| {
+                if let Some(given) = dialog(ui.ctx(), &shown, &kind, &mut typed) {
+                    *answer = Some(given);
+                }
+            },
+            None,
+        );
+        harness.run();
+        harness
+    }
+
+    #[test]
+    fn a_change_is_shown_with_its_question_and_no_is_the_default() {
+        let change = "hello@example.com: owner@example.net -> new@example.net";
+        let ask = || question(&[change], Kind::Confirm("Change where hello@example.com forwards?".into()));
+        let window = ask();
+        window.get_by_label(change);
+        window.get_by_label("Change where hello@example.com forwards?");
+        assert!(window.get_by_label("No").is_focused(), "No must be the default");
+        for (button, answer) in [("No", Answer::No), ("Yes", Answer::Yes)] {
+            let mut window = ask();
+            window.get_by_label(button).click();
+            window.run();
+            assert_eq!(window.state(), &Some(answer), "{button}");
+        }
+        let mut window = ask();
+        window.key_press(egui::Key::Enter);
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::No), "Enter must answer the default");
+        let mut window = ask();
+        window.key_press(egui::Key::Escape);
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::No), "Escape must answer no");
+    }
+
+    #[test]
+    fn a_long_text_before_a_question_scrolls_so_its_buttons_stay_in_the_window() {
+        let lines: Vec<String> =
+            (1..=40).map(|n| format!("Step {n}: Copy every DNS record you still need into Cloudflare.")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut window = question(&lines, Kind::Confirm("Set up example.com?".into()));
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        for button in ["No", "Yes"] {
+            let rect = window.get_by_label(button).rect();
+            assert!(rect.top() >= 0.0 && rect.bottom() <= 420.0, "{button} is out of the window: {rect:?}");
+        }
+    }
+
+    #[test]
+    fn a_secret_is_typed_into_a_masked_field() {
+        let secret = "typed-secret-9c2e";
+        let mut window = question(&[], Kind::Ask { question: "Cloudflare API token".into(), secret: true });
+        window.get_by_label("Cloudflare API token");
+        window.get_by_role(Role::PasswordInput).type_text(secret);
+        window.run();
+        let texts = tree_text(&window);
+        assert!(texts.iter().all(|text| !text.contains(secret)), "{texts:?}");
+        window.get_by_label("OK").click();
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::Text(secret.into())));
+    }
+
+    #[test]
+    fn a_long_choice_scrolls_so_cancel_stays_in_the_window() {
+        let lines: Vec<String> = (1..=40).map(|n| format!("Line {n} reported before the question.")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let options: Vec<String> = (1..=40).map(|n| format!("domain-{n}.example")).collect();
+        let kind = Kind::Choose { question: "Which domain should receive mail?".into(), options };
+        let mut window = question(&lines, kind);
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        let cancel = window.get_by_label("Cancel").rect();
+        assert!(cancel.top() >= 0.0 && cancel.bottom() <= 420.0, "Cancel is out of the window: {cancel:?}");
+        let (first, second) =
+            (window.get_by_label("domain-1.example").rect(), window.get_by_label("domain-2.example").rect());
+        assert!(second.top() >= first.bottom(), "the options are one per line: {first:?} {second:?}");
+        assert!(window.get_by_label("domain-1.example").is_focused(), "the keyboard starts on the first option");
+    }
+
+    #[test]
+    fn the_app_looks_for_tools_in_the_usual_install_places() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(
+            tool_dirs(Some(home)),
+            ["/Users/someone/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)
+        );
+        assert_eq!(tool_dirs(None), ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn a_choice_answers_with_its_index_and_cancel_with_no() {
+        let options = vec!["work@example.org (verified)".to_string(), "home@example.org (verified)".to_string()];
+        let kind = Kind::Choose { question: "Which inbox should hello@example.com forward to?".into(), options };
+        for (button, answer) in [("home@example.org (verified)", Answer::Pick(1)), ("Cancel", Answer::No)] {
+            let mut window = question(&[], kind.clone());
+            window.get_by_label(button).click();
+            window.run();
+            assert_eq!(window.state(), &Some(answer), "{button}");
+        }
+    }
+}

@@ -150,14 +150,16 @@ forwarding is separate.
 | `cmail sending enable [--dmarc auto\|none\|reject] [--dry-run]` | Onboard the domain to free Cloudflare Email Sending with a separate sending-only token; shows the DNS records and DMARC outcome and asks before writing. Never edits DNS: with `--dmarc none` you add `_dmarc` by hand first |
 | `cmail notify [MESSAGE] [--stdin] [--subject TEXT] [--to EMAIL] [--from LOCAL]` | Send a plain-text message to your own verified inbox (default `DEST_EMAIL`) with `CF_SENDING_TOKEN`; never prompts, so cron can run it. With `CLOUDFLARE_API_TOKEN` set, refuses an unverified or unregistered recipient before sending; without it, cmail warns and sends, and Cloudflare's Workers Free plan refuses an unverified recipient (HTTP 403, error code 10208) |
 | `cmail config init\|show\|check\|set\|path` | Manage the private configuration |
+| `cmail domains list\|add\|import\|remove` | Manage one configuration file per domain: list them, create one, copy existing files such as `.env-example.org`, or delete one. Never contacts Cloudflare |
+| `cmail app` | Open the desktop app, `cmail-app`, when it is installed next to `cmail` or on `PATH`. It uses only its configuration files, never exported settings, and asks before it changes one. On Linux it needs a graphical session; the other commands work without one |
 | `cmail completion bash\|zsh\|fish` | Print a shell completion script |
 
 Every command has `--help`. Global options work before or after the command:
-`-c/--config PATH`, `-f/--format text|json`, `-v/--verbose`, `-q/--quiet`,
+`--domain DOMAIN`, `-c/--config PATH`, `-f/--format text|json`, `-v/--verbose`, `-q/--quiet`,
 `--no-color`, `--no-browser`, `--timeout SECONDS`.
 
 **Output.** On a terminal, reports are drawn as boxes in a btop-inspired style.
-When piped, `status`, `list`, `doctor` and `config show` print tab-separated
+When piped, `status`, `list`, `doctor`, `domains list` and `config show` print tab-separated
 records (one per line, no header) for tools like `cut` and `awk`. For scripts,
 prefer `--format json` (`{schema_version, command, data}`), which is stable.
 `NO_COLOR` or `--no-color` turns color off; `FORCE_COLOR=1` forces styling.
@@ -179,6 +181,32 @@ The private configuration lives at `~/.config/cmail/.env` (or
 `$XDG_CONFIG_HOME/cmail/.env`). Select another file with `--config`,
 `CMAIL_CONFIG` or `ENV_FILE`; `cmail config path` prints the one in use.
 Environment variables override the file, and command-line options override both.
+
+Each further domain can have a file of its own in the same format,
+`~/.config/cmail/domains/<domain>.env`, with its own token and settings:
+
+```bash
+cmail setup --domain example.org              # creates the file and sets the domain up
+cmail list --domain example.org               # every command takes --domain
+cmail domains add example.net                 # or only create the file
+cmail domains import .env-example.edu         # or copy a file you already have
+cmail domains list                            # every file, and whether it is ready
+cmail domains remove example.net              # deletes the file; asks first
+```
+
+`import` accepts a file with any mode and makes a private copy; the original stays as
+it is. `remove` deletes only the local file: nothing changes at Cloudflare, and mail is
+still forwarded.
+
+Every command that works on a domain uses its file when you pass `--domain`. `setup`
+creates the file when the default one is for another domain, and leaves the other files
+as they are. `status`, `list` and `forward` work without a file too, with the token in
+the default file; the others stop and say how to create one. cmail names the exported
+variables, such as `CLOUDFLARE_API_TOKEN`, that replace a value in a domain's file.
+
+Without `--domain`, or when the default file is for the same domain, cmail uses the
+default file, so an existing `.env` keeps working as it is. A file chosen with
+`--config`, `CMAIL_CONFIG` or `ENV_FILE` always goes first.
 
 The file holds literal `NAME=value` lines. cmail parses it and never evaluates it:
 expansions, commands and unquoted shell syntax are rejected. It must be a regular
