@@ -242,6 +242,27 @@ impl App {
         });
     }
 
+    /// Setup changed a file and Cloudflare: the addresses load again now, the other screens when
+    /// next shown. A load in progress is left to end.
+    fn after_setup(&mut self, ctx: &egui::Context) {
+        if self.loading.is_none() && !self.panel.busy() {
+            self.load(ctx);
+        }
+        self.header = Header::read(&self.config);
+        if self.loading_settings.is_none() {
+            self.settings = None;
+        }
+        if self.loading_inboxes.is_none() {
+            self.inboxes = None;
+        }
+        if self.loading_domains.is_none() {
+            self.domains = None;
+        }
+        if self.loading_health.is_none() {
+            self.health = None;
+        }
+    }
+
     /// Whether the screen on show is loading.
     fn busy(&self) -> bool {
         match self.screen {
@@ -297,24 +318,7 @@ impl eframe::App for App {
             self.health = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
         if self.setup.finished(&mut self.dialog) {
-            // Setup changed a file and Cloudflare: the addresses load again now, the other screens
-            // when next shown.
-            if self.loading.is_none() && !self.panel.busy() {
-                self.load(ctx);
-            }
-            self.header = Header::read(&self.config);
-            if self.loading_settings.is_none() {
-                self.settings = None;
-            }
-            if self.loading_inboxes.is_none() {
-                self.inboxes = None;
-            }
-            if self.loading_domains.is_none() {
-                self.domains = None;
-            }
-            if self.loading_health.is_none() {
-                self.health = None;
-            }
+            self.after_setup(ctx);
         }
         if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
             self.header = Header::read(&self.config);
@@ -1406,6 +1410,40 @@ mod tests {
             window.run();
             assert!(window.get_by_label("Reload").is_focused(), "Reload must get the focus back");
         }
+    }
+
+    #[test]
+    fn after_setup_the_addresses_load_again_and_the_other_screens_when_next_shown() {
+        let _environment = environment();
+        let (url, _, _) = runner::tests::recording(std::collections::HashMap::new());
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config.clone(), Workers::default(), None, Outcome::default());
+        let token = (token_name("CLOUDFLARE_API_TOKEN"), true);
+        assert!(!app.header.tokens.contains(&token));
+        // Setup saved the token.
+        std::fs::write(
+            &config,
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\n",
+        )
+        .unwrap();
+        app.inboxes = Some(State::Failed("old".into()));
+        app.domains = Some(State::Failed("old".into()));
+        app.settings = Some(State::Failed("old".into()));
+        app.health = Some(State::Failed("old".into()));
+        // A load still in progress is left to end.
+        app.loading_health = Some(Operation::start(&app.workers, &ctx, |_| cmail::error::die("still loading")));
+        app.state = State::Failed("old".into());
+        app.after_setup(&ctx);
+        assert!(app.loading.is_some() && matches!(app.state, State::Failed(_)), "the load in progress goes on");
+        assert!(app.header.tokens.contains(&token), "the header is read again");
+        assert!(app.inboxes.is_none() && app.domains.is_none() && app.settings.is_none(), "loaded when next shown");
+        assert!(matches!(app.health, Some(State::Failed(_))), "the checks in progress keep their screen");
+        app.loading = None;
+        app.after_setup(&ctx);
+        assert!(app.loading.is_some() && matches!(app.state, State::Loading), "the addresses load again");
     }
 
     #[test]

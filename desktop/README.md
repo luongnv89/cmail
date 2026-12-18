@@ -76,7 +76,8 @@ form.
 - **Continue setup** replaces Start for a domain whose file exists, also after the
   app was closed: setup runs again on that file, with the inbox and addresses saved
   there, and skips every step that is already done. A token typed here is checked
-  and saved in place of the saved one.
+  and saved in place of the saved one; when the file holds no token, one must be
+  typed.
 
 Only domains whose nameservers you change yourself (`REGISTRAR=manual`) are set up
 here; a file that uses GoDaddy is refused before anything is sent, so use

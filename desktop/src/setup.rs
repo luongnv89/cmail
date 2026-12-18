@@ -26,6 +26,9 @@ pub const START: &str = "Start setup";
 pub const CONTINUE: &str = "Continue setup";
 pub const CANCEL: &str = "Cancel setup";
 
+/// Why the form cannot be used without a token.
+const TOKEN_NEEDED: &str = "Enter a Cloudflare API token; Preview and setup use it to reach your Cloudflare account.";
+
 /// The file setup uses, and what replaces what it holds.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -81,6 +84,11 @@ pub struct Wizard {
     outcome: Option<Outcome>,
     /// Why the form cannot be used as it is.
     problem: Option<String>,
+    /// Preview (true) or Start (false) had the keyboard focus when pressed. egui drops it once the
+    /// form is off: Cancel takes it while setup runs, and the button gets it back when setup ends.
+    refocus: Option<bool>,
+    /// A question is on screen: it keeps the keyboard focus.
+    asking: bool,
 }
 
 impl Default for Wizard {
@@ -95,6 +103,8 @@ impl Default for Wizard {
             log: Vec::new(),
             outcome: None,
             problem: None,
+            refocus: None,
+            asking: false,
         }
     }
 }
@@ -127,7 +137,9 @@ impl Wizard {
         if let Some(running) = &self.running {
             self.log = running.log();
         }
-        let Some((ended, _)) = crate::ended(&mut self.running, dialog) else { return false };
+        let ended = crate::ended(&mut self.running, dialog);
+        self.asking = dialog.is_some();
+        let Some((ended, _)) = ended else { return false };
         let outcome = ended.unwrap_or_else(|error| Outcome::Failed(describe(&error)));
         let ran = matches!(outcome, Outcome::Finished(_) | Outcome::Stopped { .. });
         if ran {
@@ -152,12 +164,15 @@ impl Wizard {
 
     /// What the form asks for, with the app's file at `config`; why not, when it cannot be used.
     fn request(&self, config: &Path, preview: bool) -> std::result::Result<Action, String> {
-        let Some((path, continuing)) = target(config, &self.domain) else {
+        let Some(Target { path, continuing, token_saved }) = target(config, &self.domain) else {
             return Err("Enter the domain as a name such as example.com, without https:// or a path.".into());
         };
         let typed = |value: &str| Some(value.trim().to_string()).filter(|value| !value.is_empty());
         let token = typed(&self.token);
         let overrides = if continuing {
+            if token.is_none() && !token_saved {
+                return Err(TOKEN_NEEDED.into());
+            }
             // The file as it was saved: a domain given again would clear its zone, and the registrar
             // stays the user's.
             Overrides { token, ..Overrides::default() }
@@ -169,9 +184,7 @@ impl Wizard {
                 return Err("Enter the addresses to create, separated by commas, such as hello,contact.".into());
             };
             if token.is_none() {
-                return Err(
-                    "Enter a Cloudflare API token; Preview and setup use it to reach your Cloudflare account.".into()
-                );
+                return Err(TOKEN_NEEDED.into());
             }
             Overrides {
                 domain: Some(self.domain.trim().to_ascii_lowercase()),
@@ -186,16 +199,26 @@ impl Wizard {
     }
 }
 
-/// The file setup uses for `domain` beside the app's file at `config`, and whether it is already that
-/// domain's, so setup continues on it. None when `domain` is not a domain name.
-fn target(config: &Path, domain: &str) -> Option<(PathBuf, bool)> {
+/// The file setup uses for a domain.
+struct Target {
+    path: PathBuf,
+    /// The file is already that domain's, so setup continues on it.
+    continuing: bool,
+    /// That file holds a Cloudflare API token, never shown.
+    token_saved: bool,
+}
+
+/// The file setup uses for `domain` beside the app's file at `config`. None when `domain` is not a
+/// domain name.
+fn target(config: &Path, domain: &str) -> Option<Target> {
     let domain = domain.trim();
     if !config::field_valid("DOMAIN", domain) {
         return None;
     }
     let path = config::home_path_in(config, domain);
-    let continuing = Config::saved(path.clone()).is_ok_and(|saved| saved.get("DOMAIN").eq_ignore_ascii_case(domain));
-    Some((path, continuing))
+    let saved = Config::saved(path.clone()).ok().filter(|saved| saved.get("DOMAIN").eq_ignore_ascii_case(domain));
+    let token_saved = saved.as_ref().is_some_and(|saved| !saved.get("CLOUDFLARE_API_TOKEN").is_empty());
+    Some(Target { path, continuing: saved.is_some(), token_saved })
 }
 
 /// Setup's read-only plan, as `cmail setup --dry-run` makes it: it asks nothing and sends only reads.
@@ -243,7 +266,7 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
         (None, None) => "Set up receiving for a domain at any registrar".into(),
     };
     crate::headline(ui, "Setup", &status);
-    let file = target.as_ref().map_or(config, |(path, _)| path.as_path());
+    let file = target.as_ref().map_or(config, |target| target.path.as_path());
     ui.label(format!("Configuration file: {}", file.display()));
     ui.separator();
     let mut asked = None;
@@ -251,45 +274,60 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
         asked = form(ui, wizard, config, target.as_ref());
         progress(ui, wizard);
         outcome(ui, wizard);
+        crate::scroll_with_keys(ui);
     });
     asked
 }
 
 /// The fields and the buttons; what the user asked for, if anything.
-fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&(PathBuf, bool)>) -> Option<Action> {
+fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&Target>) -> Option<Action> {
     let busy = wizard.busy();
-    let continuing = target.is_some_and(|(_, continuing)| *continuing);
+    let continuing = target.is_some_and(|target| target.continuing);
+    let token_saved = target.is_some_and(|target| target.token_saved);
     let mut pressed = None;
     ui.add_enabled_ui(!busy, |ui| {
         field(ui, "Domain", &mut wizard.domain, "example.com", false);
         if continuing {
-            let saved = target.and_then(|(path, _)| Config::saved(path.clone()).ok());
+            let saved = target.and_then(|target| Config::saved(target.path.clone()).ok());
             let saved = |key| saved.as_ref().map_or("", |saved| saved.get(key)).to_string();
             ui.label(format!(
                 "This domain has a configuration file. Setup goes on with the inbox ({}) and the addresses ({}) saved there, and skips every step that is already done.",
                 saved("DEST_EMAIL"),
                 saved("ADDRESSES")
             ));
-            field(ui, "Cloudflare API token (leave empty to use the saved one)", &mut wizard.token, "", true);
         } else {
             field(ui, "Inbox that receives the mail", &mut wizard.inbox, "you@example.net", false);
             field(ui, "Addresses to create, separated by commas", &mut wizard.addresses, "hello,contact", false);
+        }
+        if token_saved {
+            field(ui, "Cloudflare API token (leave empty to use the saved one)", &mut wizard.token, "", true);
+        } else {
             field(ui, "Cloudflare API token", &mut wizard.token, "", true);
             ui.label("The token is kept in memory until setup has checked it with Cloudflare and saved it.");
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button(PREVIEW).clicked() {
-                pressed = Some(true);
+            let preview = ui.button(PREVIEW);
+            let run = ui.button(if continuing { CONTINUE } else { START });
+            if let Some(back) = wizard.refocus.take_if(|_| !busy) {
+                let button = if back { &preview } else { &run };
+                button.request_focus();
             }
-            if ui.button(if continuing { CONTINUE } else { START }).clicked() {
-                pressed = Some(false);
+            for (button, is_preview) in [(&preview, true), (&run, false)] {
+                if button.clicked() {
+                    pressed = Some((is_preview, button.has_focus()));
+                }
             }
         });
     });
     if busy {
         ui.label("The form is off until setup ends.");
-        if ui.button(CANCEL).clicked() {
+        let cancel = ui.button(CANCEL);
+        // Not under a question: the dialog would lose its default answer.
+        if wizard.refocus.is_some() && !wizard.asking && ui.memory(|memory| memory.focused().is_none()) {
+            cancel.request_focus();
+        }
+        if cancel.clicked() {
             wizard.stop_waiting();
         }
     }
@@ -297,10 +335,11 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&(
         let label = ui.label(problem);
         ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
     }
-    let preview = pressed?;
+    let (preview, focused) = pressed?;
     match wizard.request(config, preview) {
         Ok(action) => {
             wizard.problem = None;
+            wizard.refocus = focused.then_some(preview);
             Some(action)
         }
         Err(problem) => {
@@ -631,28 +670,115 @@ pub mod tests {
         let directory = TempDir::new();
         let config = directory.0.join("config.env");
         let mut window = open(&config, "active");
-        for (domain, inbox, problem) in [
+        let domain_problem = "Enter the domain as a name such as example.com, without https:// or a path.";
+        let addresses_problem = "Enter the addresses to create, separated by commas, such as hello,contact.";
+        for (domain, inbox, addresses, problem) in [
+            ("https://example.com/", "owner@example.net", "hello", domain_problem),
+            ("../example.com", "owner@example.net", "hello", domain_problem),
             (
-                "https://example.com/",
-                "owner@example.net",
-                "Enter the domain as a name such as example.com, without https:// or a path.",
+                "example.com",
+                "not an inbox",
+                "hello",
+                "Enter the inbox that receives the mail, such as you@example.net.",
             ),
-            (
-                "../example.com",
-                "owner@example.net",
-                "Enter the domain as a name such as example.com, without https:// or a path.",
-            ),
-            ("example.com", "not an inbox", "Enter the inbox that receives the mail, such as you@example.net."),
+            ("example.com", "owner@example.net", "a,,b", addresses_problem),
+            ("example.com", "owner@example.net", "", addresses_problem),
+            ("example.com", "owner@example.net", "hello", TOKEN_NEEDED), // the token field is empty
         ] {
             window.state_mut().wizard.domain = domain.into();
             window.state_mut().wizard.inbox = inbox.into();
+            window.state_mut().wizard.addresses = addresses.into();
             window.run();
             press(&mut window, START);
             window.get_by_label(problem);
+            assert!(window.state().dialog.is_none(), "{problem}");
             assert_eq!(window.get_by_role_and_label(Role::TextInput, "Domain").value().as_deref(), Some(domain));
+            let typed = window.get_by_role_and_label(Role::TextInput, "Addresses to create, separated by commas");
+            assert_eq!(typed.value().as_deref(), Some(addresses));
         }
         assert_eq!(requests(&window), Vec::new());
         assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_saved_domain_without_a_token_asks_for_one() {
+        let directory = TempDir::new();
+        let text = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n";
+        let config = directory.config(text);
+        let mut window = open(&config, "active");
+        window.get_by_label(CONTINUE);
+        let saved = "Cloudflare API token (leave empty to use the saved one)";
+        assert_eq!(window.query_all_by_label(saved).count(), 0, "no token is saved");
+        for button in [PREVIEW, CONTINUE] {
+            press(&mut window, button);
+            window.get_by_label(TOKEN_NEEDED);
+            assert!(window.state().dialog.is_none(), "{button}");
+        }
+        assert_eq!(requests(&window), Vec::new());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text, "Preview saves nothing");
+
+        // Once a token is saved, the field may stay empty.
+        std::fs::write(&config, format!("{text}CLOUDFLARE_API_TOKEN=synthetic-token\n")).unwrap();
+        window.state_mut().wizard.token.clear();
+        window.run();
+        window.get_by_role_and_label(Role::PasswordInput, saved);
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert!(!shown(&window, "synthetic-token"), "the token is never shown");
+    }
+
+    #[test]
+    fn the_screen_scrolls_from_the_keyboard() {
+        let directory = TempDir::new();
+        let mut window = open(&directory.0.join("config.env"), "active");
+        window.set_size(egui::vec2(720.0, 200.0));
+        window.run();
+        let top = |window: &Harness<'_, Window>| window.get_by_label(PREVIEW).rect().top();
+        let start = top(&window);
+        window.key_press(egui::Key::End);
+        window.run();
+        assert!(top(&window) < start, "End must bring the buttons into view");
+        window.key_press(egui::Key::Home);
+        window.run();
+        assert_eq!(top(&window), start, "Home must scroll back to the top");
+    }
+
+    #[test]
+    fn preview_and_setup_started_from_the_keyboard_keep_the_focus_on_the_screen() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "pending");
+        fill(&mut window, "example.com");
+        // By mouse, no button takes the focus.
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert!(!window.get_by_label(PREVIEW).is_focused());
+
+        window.get_by_label(PREVIEW).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle_until(&mut window, |window| !window.wizard.busy() && window.wizard.outcome.is_some());
+        window.get_by_label("Preview ready: nothing was changed");
+        assert!(window.get_by_label(PREVIEW).is_focused(), "Preview must get the focus back");
+
+        window.get_by_label(START).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle_until(&mut window, |window| window.dialog.is_some());
+        window.run();
+        assert!(window.get_by_label("No").is_focused(), "the question keeps its default");
+        window.get_by_label("Yes").click();
+        settle_until(&mut window, |window| window.wizard.waiting().is_some());
+        window.run();
+        assert!(window.get_by_label(CANCEL).is_focused(), "Cancel takes the focus while setup runs");
+        window.key_press(egui::Key::Enter);
+        settle_until(&mut window, |window| !window.wizard.busy());
+        window.get_by_label("Setup stopped");
+        assert!(window.get_by_label(CONTINUE).is_focused(), "the button pressed gets the focus back");
     }
 
     #[test]
