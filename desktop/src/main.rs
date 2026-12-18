@@ -350,7 +350,7 @@ impl eframe::App for App {
             Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
             Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
             Screen::Settings => self.loading_settings.as_ref().and_then(Operation::waiting),
-            Screen::Setup => self.setup.waiting(),
+            Screen::Setup => None, // shown beside its own Cancel setup
         };
         let mut screen = self.screen;
         let mut change = None;

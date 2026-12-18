@@ -11,7 +11,7 @@
 //! The file is the one `cmail setup --domain` would use, beside the app's own file. Only the manual
 //! registrar is set up here: a file that uses GoDaddy is refused before anything is sent.
 
-use crate::runner::{describe, Operation, Question, Workers};
+use crate::runner::{describe, Message, Operation, Question, Workers};
 use cmail::config::{self, Config, Overrides};
 use cmail::context::Context;
 use cmail::error::{die, Error, Problem, Result};
@@ -133,13 +133,20 @@ impl Wizard {
     /// Take what the operation in progress did once it ended; true when setup ran, so other screens
     /// may show something old. A question it asks goes to the dialog.
     pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) -> bool {
-        // Taken before it ends: the operation goes with its last message.
-        if let Some(running) = &self.running {
-            self.log = running.log();
-        }
-        let ended = crate::ended(&mut self.running, dialog);
+        let ended = match self.running.as_ref().and_then(Operation::poll) {
+            Some(Message::Ask(question)) => {
+                *dialog = Some((question, String::new()));
+                None
+            }
+            // Read once Done has arrived: the worker reported every line before it sent Done.
+            Some(Message::Done(answer, _)) => {
+                self.log = self.running.take().map(|running| running.log()).unwrap_or_default();
+                Some(answer)
+            }
+            None => None,
+        };
         self.asking = dialog.is_some();
-        let Some((ended, _)) = ended else { return false };
+        let Some(ended) = ended else { return false };
         let outcome = ended.unwrap_or_else(|error| Outcome::Failed(describe(&error)));
         let ran = matches!(outcome, Outcome::Finished(_) | Outcome::Stopped { .. });
         if ran {
@@ -322,6 +329,10 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
     });
     if busy {
         ui.label("The form is off until setup ends.");
+        // Shown here, beside Cancel: the app's own Stop waiting is not drawn on this screen.
+        if let Some(waiting) = wizard.waiting() {
+            ui.label(waiting);
+        }
         let cancel = ui.button(CANCEL);
         // Not under a question: the dialog would lose its default answer.
         if wizard.refocus.is_some() && !wizard.asking && ui.memory(|memory| memory.focused().is_none()) {
@@ -626,6 +637,38 @@ pub mod tests {
         }
         assert_eq!(writes(&window), [format!("POST /zones/{ZONE}/email/routing/rules")]);
         assert!(requests(&window).iter().all(|(request, _)| request != "GET /accounts"), "no account was looked for");
+    }
+
+    #[test]
+    fn a_wait_is_said_beside_cancel_and_the_app_adds_no_stop_waiting() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "pending");
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        window.get_by_label("Yes").click();
+        settle_until(&mut window, |window| window.wizard.waiting().is_some());
+        window.run();
+        let waiting = window.state().wizard.waiting().unwrap();
+        assert!(waiting.starts_with("status: pending — retrying in"), "{waiting}");
+        window.get_by_label(&waiting);
+        window.get_by_label(CANCEL);
+
+        // The whole app on the Setup screen, during that wait: one control stops it.
+        let ctx = egui::Context::default();
+        let mut app = crate::App::new(&ctx, config.clone(), Workers::default(), None, crate::Outcome::default());
+        app.screen = crate::Screen::Setup;
+        std::mem::swap(&mut app.setup, &mut window.state_mut().wizard);
+        let mut shown_app = Harness::new_ui_state(
+            |ui, app: &mut crate::App| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()),
+            app,
+        );
+        shown_app.set_size(egui::vec2(720.0, 420.0));
+        shown_app.run();
+        assert!(shown_app.state().setup.waiting().is_some(), "still waiting");
+        shown_app.get_by_label(CANCEL);
+        shown_app.get_by_label(&waiting);
+        assert_eq!(shown_app.query_all_by_label("Stop waiting").count(), 0, "no second Stop waiting");
     }
 
     #[test]
