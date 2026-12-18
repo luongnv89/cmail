@@ -45,7 +45,7 @@ pub fn reflow(lines: &[String]) -> String {
 /// Draw the notice, then the guide in the order `cmail send-as` prints it, with a box to tick for
 /// each step in Gmail and each check.
 pub fn view(ui: &mut egui::Ui, guide: &Guide, ticks: &mut Ticks) {
-    ui.label(egui::RichText::new(NOTICE).strong());
+    ui.label(crate::theme::strong(NOTICE));
     ui.add_space(8.0);
     for paragraph in &guide.before {
         ui.label(reflow(paragraph));
@@ -89,10 +89,9 @@ mod tests {
     }
 
     fn window(state: State<Guide>) -> Harness<'static, Ticks> {
-        let header = crate::tests::header();
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             move |ui, ticks: &mut Ticks| {
-                send_as_view(ui, &state, &header, &mut false, ticks);
+                send_as_view(ui, &state, &mut false, ticks);
             },
             Ticks::default(),
         );

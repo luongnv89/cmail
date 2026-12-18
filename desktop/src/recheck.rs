@@ -155,6 +155,7 @@ pub fn banner(ui: &mut egui::Ui, recheck: &mut Recheck, screen: &mut Screen, wiz
         }
         if !recheck.notices.is_empty() {
             notices(ui, recheck, screen, wizard);
+            ui.add_space(crate::theme::GAP * 2.0);
         }
     });
 }
@@ -162,7 +163,10 @@ pub fn banner(ui: &mut egui::Ui, recheck: &mut Recheck, screen: &mut Screen, wiz
 fn notices(ui: &mut egui::Ui, recheck: &mut Recheck, screen: &mut Screen, wizard: &mut Wizard) {
     let mut handled = None;
     let (mut dismissed, mut refocus) = (false, false);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    // The one inverted region: news about a domain, above whatever screen is shown.
+    crate::theme::banner_frame().show(ui, |ui| {
+        crate::theme::invert(ui);
+        ui.set_width(ui.available_width());
         for (index, Notice { domain, unfinished }) in recheck.notices.iter().enumerate() {
             let place = egui::UiBuilder::new().scope_id(ui.make_persistent_id(domain));
             ui.scope_builder(place, |ui| {
@@ -431,7 +435,7 @@ mod tests {
     fn window(notices: Vec<Notice>, config: PathBuf) -> Harness<'static, (Recheck, Screen, Wizard)> {
         let mut recheck = Recheck::new();
         recheck.notices = notices;
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             move |ui, (recheck, screen, wizard): &mut (Recheck, Screen, Wizard)| {
                 banner(ui, recheck, screen, wizard);
                 if *screen == Screen::Setup {
@@ -498,7 +502,7 @@ mod tests {
     fn screen(notices: Vec<Notice>) -> Harness<'static, (Recheck, Screen, Wizard, u32)> {
         let mut recheck = Recheck::new();
         recheck.notices = notices;
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             |ui, (recheck, screen, wizard, presses): &mut (Recheck, Screen, Wizard, u32)| {
                 banner(ui, recheck, screen, wizard);
                 crate::headline(ui, "Domains", "Nothing to show.");

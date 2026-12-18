@@ -9,7 +9,7 @@
 
 use crate::list::{self, Listing};
 use crate::runner::{describe, Operation, Question, Workers};
-use crate::{Header, State};
+use crate::State;
 use cmail::config;
 use cmail::context::Context;
 use cmail::error::{die, Error, Result};
@@ -215,20 +215,35 @@ impl Panel {
 pub fn screen(
     ui: &mut egui::Ui,
     state: &State<Listing>,
-    header: &Header,
     refocus: &mut bool,
     panel: &mut Panel,
 ) -> (bool, Option<Change>) {
-    let State::Loaded(listing) = state else { return (crate::view(ui, state, header, refocus), None) };
+    let State::Loaded(listing) = state else { return (crate::view(ui, state, refocus), None) };
     let size = ui.available_size();
-    let side = (size.x * 0.35).clamp(200.0, 280.0);
     let layout = egui::Layout::top_down(egui::Align::Min);
+    if size.x < 600.0 {
+        // Too narrow for both side by side, as in a small window beside the sidebar: the panel goes
+        // under the table, so every column of the table stays in view.
+        let table = egui::vec2(size.x, (size.y * 0.55).max(160.0));
+        let reload = ui
+            .allocate_ui_with_layout(table, layout, |ui| {
+                ui.set_min_width(table.x);
+                ui.set_max_height(table.y);
+                crate::view(ui, state, refocus)
+            })
+            .inner;
+        ui.separator();
+        let change =
+            egui::ScrollArea::vertical().id_salt("change an address").show(ui, |ui| panel.view(ui, listing)).inner;
+        return (reload, change);
+    }
+    let side = (size.x * 0.35).clamp(200.0, 280.0);
     ui.horizontal_top(|ui| {
         let table = egui::vec2((size.x - side - 3.0 * ui.spacing().item_spacing.x).max(0.0), size.y);
         let reload = ui
             .allocate_ui_with_layout(table, layout, |ui| {
                 ui.set_min_width(table.x);
-                crate::view(ui, state, header, refocus)
+                crate::view(ui, state, refocus)
             })
             .inner;
         ui.separator();
@@ -284,7 +299,6 @@ mod tests {
     /// The Addresses screen as the app drives it, with its dialog, over a loopback Cloudflare.
     struct Window {
         state: State<Listing>,
-        header: Header,
         panel: Panel,
         dialog: Option<(Question, String)>,
         workers: Workers,
@@ -340,7 +354,6 @@ mod tests {
         requests.lock().unwrap().clear();
         let window = Window {
             state: State::Loaded(listing),
-            header: Header::read(&path),
             panel: Panel::default(),
             dialog: None,
             workers: Workers::default(),
@@ -349,12 +362,12 @@ mod tests {
             _directory: directory,
             _environment: environment,
         };
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
                 if let Some(listing) = window.panel.finished(&mut window.dialog) {
                     window.state = State::Loaded(listing);
                 }
-                let (_, change) = screen(ui, &window.state, &window.header, &mut false, &mut window.panel);
+                let (_, change) = screen(ui, &window.state, &mut false, &mut window.panel);
                 if let Some(change) = change {
                     window.panel.start(&window.workers, ui.ctx(), window.path.clone(), change);
                 }
@@ -636,10 +649,9 @@ mod tests {
     fn a_domain_without_an_address_to_change_says_so() {
         let mut listing = list::tests::parse(list::tests::SAMPLE);
         listing.addresses.clear();
-        let header = Header::read(Path::new("/does/not/exist/cmail.env"));
-        let mut window = Harness::new_ui_state(
+        let mut window = crate::theme::harness().build_ui_state(
             move |ui, panel: &mut Panel| {
-                screen(ui, &State::Loaded(listing.clone()), &header, &mut false, panel);
+                screen(ui, &State::Loaded(listing.clone()), &mut false, panel);
             },
             Panel::default(),
         );

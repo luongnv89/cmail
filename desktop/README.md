@@ -48,7 +48,7 @@ The app links the cmail core (the `cmail` library crate) and loads every screen 
 own process. It uses only its configuration files, the one given and the domain
 files in `domains/` beside it: settings exported in the
 environment, such as `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG` or
-`ENV_FILE`, are ignored. Above the list it names the file and says which tokens it
+`ENV_FILE`, are ignored. The sidebar names the file and says which tokens it
 sets, never their values. Every core operation runs on a worker thread; when it asks
 something, the window shows a dialog with what the change replaces and the question,
 and No, Escape or closing the window answers no. Saving an inbox asks first too,
@@ -59,6 +59,19 @@ and try again. An inbox that is registered but not verified changes nothing, and
 panel says how to verify it. The catch-all is shown but not changed. The crate has its own
 `Cargo.lock` and is not part of the CLI crate; the CLI's dependencies, minimum Rust
 version and static Linux builds do not change.
+
+## How it looks
+
+The window follows the cmail website: black text on white, one gray for what is
+secondary, and green only beside the screen shown. A sidebar groups the eight screens
+by task (Receive mail, Your domains, Send mail, This app); each screen opens with a
+serif heading, its status and **Reload** on the right, above a black line. Headings
+use Source Serif 4 Display, the rest IBM Plex Sans, and commands and records IBM Plex
+Mono. All three are under the SIL Open Font License and built into the app
+([`assets/fonts`](assets/fonts)), so it looks the same on every system; they add
+0.9 MB to it. The colours, type and spacing are in [`src/theme.rs`](src/theme.rs). The
+window opens at 1040×680 and can be made as small as 720×420: under 900 points wide
+the sidebar narrows, and in a narrow window the Addresses panel moves below the table.
 
 ## Run it
 
@@ -184,7 +197,9 @@ and other values exported for `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG`
 and `ENV_FILE`. It checks that the window opens,
 loads, saves a picture of itself and exits, then reads the operating system's
 accessibility tree while the window is open. `--screenshot FILE` and
-`--tree FILE` keep the results. On macOS the terminal needs the Accessibility
+`--tree FILE` keep the results. `cmail-app --screenshot FILE --screen NAME` saves
+another screen in the same way (`addresses`, `inboxes`, `domains`, `health`,
+`settings`, `setup`, `sending` or `send-as`), to look at each one. On macOS the terminal needs the Accessibility
 permission, and the window must stay on screen until the check ends. CI runs the
 same check on Linux only; the packages it needs are in
 [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml).
@@ -280,7 +295,8 @@ macOS (28 to 35 s, the CLI 31 to 34 s) and two thirds on Linux (76 to 99 s, the 
 
 ### What takes the space
 
-Not the app: the window is 7.7 MB and the CLI 3 MB. The 3.7 GB above is what Homebrew
+Not the app: the window was 7.7 MB before its fonts were built in, which add 0.9 MB,
+and the CLI is 3 MB. The 3.7 GB above is what Homebrew
 installs to build and run them. These are the installed sizes Homebrew publishes for
 its arm64 Linux packages (2026-12-17); they add up to the measured total:
 
@@ -345,7 +361,7 @@ starts; they were found by adding them one at a time to containers without any:
 Open; Luong decides. What there is to judge by:
 
 - **Look:** the window on macOS, with made-up addresses.
-  ![The trial window: a dark table with the columns Address, Forwards to and Status, and a Reload button](trial-window.png)
+  ![The window: a sidebar of screens beside the addresses of example.com in black on white, with a panel to change where an address forwards](trial-window.png)
 - **Install:** [time](#install-time), [disk space](#what-takes-the-space), [macOS](#does-macos-warn-about-or-block-it) and
   [Linux libraries](#linux-libraries) above.
 - **Screen readers:** [the text, a heading, a table and announcements are exposed](#screen-reader-support-checked-2026-12-17),

@@ -237,7 +237,7 @@ pub fn view(ui: &mut egui::Ui, overview: &Overview) {
         + widest("Zone", rows.iter().map(Row::zone_text).collect())
         + widest("Email Routing", rows.iter().map(Row::routing_text).collect());
     let attention_width = (ui.available_width() - fixed - 4.0 * 24.0).max(160.0);
-    let grid = egui::Grid::new("domains").num_columns(5).striped(true).spacing([24.0, 8.0]);
+    let grid = egui::Grid::new("domains").num_columns(5).spacing([24.0, 8.0]);
     grid.show(ui, |ui| {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::Table);
@@ -246,7 +246,7 @@ pub fn view(ui: &mut egui::Ui, overview: &Overview) {
             node.set_column_count(5);
         });
         let titles = ["Domain", "Setup", "Zone", "Email Routing", "Needs attention"]
-            .map(|title| egui::RichText::new(title).strong().into());
+            .map(|title| crate::theme::strong(title).into());
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, row) in rows.iter().enumerate() {
             let cells = [

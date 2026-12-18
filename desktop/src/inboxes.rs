@@ -229,7 +229,7 @@ fn table(ui: &mut egui::Ui, account: &Account) {
     let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
     let emails = account.inboxes.iter().map(|inbox| width(&inbox.email)).fold(width("Inbox"), f32::max);
     let used_width = (ui.available_width() - emails - width("unregistered") - 2.0 * 24.0).max(120.0);
-    let grid = egui::Grid::new(("inboxes", &account.id)).num_columns(3).striped(true).spacing([24.0, 8.0]);
+    let grid = egui::Grid::new(("inboxes", &account.id)).num_columns(3).spacing([24.0, 8.0]);
     grid.show(ui, |ui| {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::Table);
@@ -237,7 +237,7 @@ fn table(ui: &mut egui::Ui, account: &Account) {
             node.set_row_count(account.inboxes.len() + 1);
             node.set_column_count(3);
         });
-        let titles = ["Inbox", "Status", "Used by"].map(|title| egui::RichText::new(title).strong().into());
+        let titles = ["Inbox", "Status", "Used by"].map(|title| crate::theme::strong(title).into());
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, inbox) in account.inboxes.iter().enumerate() {
             let used = if inbox.used_by.is_empty() { "no address".to_string() } else { inbox.used_by.join(", ") };

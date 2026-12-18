@@ -1,0 +1,227 @@
+//! The look of the app in one place: its colours, type, spacing and the states of its widgets.
+//!
+//! It follows the cmail website (`docs/assets/styles.css`): black text on white, one gray for
+//! what is secondary, and green only for what is active or selected, never as a fill or as text
+//! on white. Regions are separated by space and 1 px lines; only dialogs and menus, which float
+//! above the window, have a shadow.
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Response, RichText, Shadow,
+    Stroke, TextStyle, Visuals,
+};
+use std::sync::Arc;
+
+// The website's four colours: --ink, --paper, --muted and --accent.
+pub const TEXT: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+pub const SURFACE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+/// Secondary text, 4.8:1 on white, and the border of a control.
+pub const MUTED: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
+/// Active or selected only: the screen shown, a choice made.
+pub const ACCENT: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
+/// Error text. The usual #EF4444 is 3.8:1 on white, below AA; this red is 6.5:1.
+pub const DANGER: Color32 = Color32::from_rgb(0xB9, 0x1C, 0x1C);
+/// Warning text: the website's --warn, 5.0:1 on white (#F59E0B would be 2.1:1).
+pub const WARNING: Color32 = Color32::from_rgb(0xB4, 0x53, 0x09);
+/// Lines between rows and regions: the gray at 35% on white. They carry no information of their
+/// own, so they stay quieter than a control's border.
+pub const LINE: Color32 = Color32::from_rgb(0xCB, 0xCE, 0xD2);
+/// The highlight behind selected text: the gray at 25% on white, under black text at 14:1.
+const SELECTION: Color32 = Color32::from_rgb(0xDA, 0xDC, 0xDF);
+
+/// One radius for buttons, fields, menus and dialogs.
+pub const RADIUS: u8 = 6;
+/// The spacing scale is multiples of 4: 4, 8, 12, 16, 24, 32.
+pub const GAP: f32 = 8.0;
+
+const DISPLAY: &str = "display";
+const SEMIBOLD: &str = "semibold";
+
+/// Source Serif 4 Display for headings echoes the website's Iowan Old Style; IBM Plex Sans
+/// (400 and 600) carries everything else, and IBM Plex Mono shows what one copies: addresses,
+/// DNS records, commands. All three are under the SIL Open Font License (assets/fonts).
+fn fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let faces: [(&str, &'static [u8]); 4] = [
+        ("plex-sans", include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf")),
+        ("plex-sans-semibold", include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+        ("plex-mono", include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")),
+        ("source-serif-display", include_bytes!("../assets/fonts/SourceSerif4Display-Regular.ttf")),
+    ];
+    for (name, bytes) in faces {
+        fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    }
+    // egui's own fonts stay behind each face, for the symbols and scripts Plex does not cover.
+    let fallback = |first: &str, family: FontFamily| {
+        let mut list = vec![first.to_owned()];
+        list.extend(FontDefinitions::default().families.get(&family).cloned().unwrap_or_default());
+        list
+    };
+    let sans = fallback("plex-sans", FontFamily::Proportional);
+    let semibold = fallback("plex-sans-semibold", FontFamily::Proportional);
+    let display = fallback("source-serif-display", FontFamily::Proportional);
+    let mono = fallback("plex-mono", FontFamily::Monospace);
+    fonts.families.insert(FontFamily::Proportional, sans);
+    fonts.families.insert(FontFamily::Monospace, mono);
+    fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), semibold);
+    fonts.families.insert(FontFamily::Name(DISPLAY.into()), display);
+    fonts
+}
+
+/// Plex Sans at 600: headings below the page's, column titles, the screen shown.
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
+}
+
+/// The serif of page headings.
+pub fn display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(DISPLAY.into()))
+}
+
+/// Text that stands out by weight, such as a column title. egui's `strong()` only darkens the
+/// colour, and body text is already black.
+pub fn strong(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(semibold(13.0)).color(TEXT)
+}
+
+/// Install the fonts and the light style. The app has one theme, as the website does.
+pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
+    ctx.set_theme(egui::ThemePreference::Light);
+    ctx.style_mut_of(egui::Theme::Light, style);
+}
+
+fn style(style: &mut egui::Style) {
+    // A type scale of 12 / 13 / 15 / 24 at macOS density (13 pt body text, 22 pt controls), so the
+    // whole Setup form still fits a 720×420 window; size alone shows the hierarchy.
+    style.text_styles = [
+        (TextStyle::Small, FontId::proportional(12.0)),
+        (TextStyle::Body, FontId::proportional(13.0)),
+        // Buttons stay at 400: checkboxes and radio buttons use this style for their labels too,
+        // and a checklist in 600 would shout. Buttons are told apart by their border instead.
+        (TextStyle::Button, FontId::proportional(13.0)),
+        (TextStyle::Monospace, FontId::monospace(12.0)),
+        (TextStyle::Heading, display(24.0)),
+    ]
+    .into();
+
+    let spacing = &mut style.spacing;
+    spacing.item_spacing = egui::vec2(GAP, 4.0);
+    spacing.button_padding = egui::vec2(10.0, 3.0);
+    spacing.interact_size.y = 22.0;
+    spacing.window_margin = Margin::same(24);
+    spacing.menu_margin = Margin::same(8);
+    spacing.indent = 16.0;
+    spacing.icon_width = 16.0;
+    spacing.icon_width_inner = 9.0;
+    spacing.icon_spacing = 8.0;
+    let mut scroll = egui::style::ScrollStyle::thin();
+    // The handle is drawn in the text colour, faded, so it shows on white without a tint.
+    scroll.foreground_color = true;
+    scroll.dormant_handle_opacity = 0.25;
+    scroll.active_handle_opacity = 0.45;
+    scroll.interact_handle_opacity = 0.7;
+    scroll.dormant_background_opacity = 0.0;
+    scroll.active_background_opacity = 0.0;
+    scroll.interact_background_opacity = 0.0;
+    spacing.scroll = scroll;
+
+    // State changes only, and short: egui cannot read the system's reduce-motion setting, so
+    // what moves (a menu opening, a panel collapsing) is kept to 120 ms.
+    style.animation_time = 0.12;
+    style.visuals = visuals();
+}
+
+fn visuals() -> Visuals {
+    let mut visuals = Visuals::light();
+    let radius = CornerRadius::same(RADIUS);
+    let widget = |stroke: Stroke, expansion: f32| egui::style::WidgetVisuals {
+        bg_fill: SURFACE,
+        weak_bg_fill: SURFACE,
+        bg_stroke: stroke,
+        corner_radius: radius,
+        fg_stroke: Stroke::new(1.0, TEXT),
+        expansion,
+    };
+    // At rest a control has a 1 px black border on white; hover thickens it; focus and press
+    // thicken it and grow the control by 2 px, the ring a keyboard user follows. None of them
+    // changes the fill, so text keeps its 21:1 contrast in every state.
+    visuals.widgets.noninteractive = widget(Stroke::new(1.0, LINE), 0.0);
+    visuals.widgets.inactive = widget(Stroke::new(1.0, TEXT), 0.0);
+    visuals.widgets.hovered = widget(Stroke::new(2.0, TEXT), 0.0);
+    visuals.widgets.active = widget(Stroke::new(2.0, TEXT), 2.0);
+    visuals.widgets.open = widget(Stroke::new(2.0, TEXT), 0.0);
+
+    visuals.override_text_color = None;
+    visuals.weak_text_color = Some(MUTED);
+    visuals.hyperlink_color = TEXT;
+    visuals.warn_fg_color = WARNING;
+    visuals.error_fg_color = DANGER;
+    visuals.selection.bg_fill = SELECTION;
+    visuals.selection.stroke = Stroke::new(2.0, TEXT);
+    visuals.text_cursor.stroke = Stroke::new(2.0, TEXT);
+
+    visuals.panel_fill = SURFACE;
+    visuals.window_fill = SURFACE;
+    visuals.faint_bg_color = SURFACE;
+    visuals.extreme_bg_color = SURFACE;
+    visuals.text_edit_bg_color = Some(SURFACE);
+    visuals.grid.striped = false;
+
+    // Dialogs, menus and tooltips float, so they alone get a shadow, from one token.
+    let float = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(30) };
+    visuals.window_shadow = float;
+    visuals.popup_shadow = float;
+    visuals.window_stroke = Stroke::new(1.0, TEXT);
+    visuals.window_corner_radius = radius;
+    visuals.menu_corner_radius = radius;
+    visuals.window_highlight_topmost = false;
+    visuals
+}
+
+/// A test window that draws with this theme, as the app does, so tests see the fonts it ships.
+#[cfg(test)]
+pub fn harness<State>() -> egui_kittest::HarnessBuilder<State> {
+    egui_kittest::HarnessBuilder::default().with_theme(egui::Theme::Light).with_context_setup(install)
+}
+
+/// The main action of a screen or dialog: black, with white text. Everything else is outlined.
+pub fn primary(ui: &mut egui::Ui, text: &str) -> Response {
+    let response = ui.add(egui::Button::new(RichText::new(text).font(semibold(13.0)).color(SURFACE)).fill(TEXT));
+    // A border on a black fill does not show: hover, focus and press draw the 2 px ring 3 px outside.
+    if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
+        let ring = response.rect.expand(3.0);
+        ui.painter().rect_stroke(ring, RADIUS + 3, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
+    }
+    response
+}
+
+/// Make `ui` draw white on black, for the banner: text and borders turn white, and the
+/// focus ring with them, so every control keeps its contrast (21:1).
+pub fn invert(ui: &mut egui::Ui) {
+    let visuals = ui.visuals_mut();
+    visuals.override_text_color = Some(SURFACE);
+    for state in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        state.bg_fill = TEXT;
+        state.weak_bg_fill = TEXT;
+        state.bg_stroke.color = SURFACE;
+        state.fg_stroke.color = SURFACE;
+    }
+    visuals.selection.stroke.color = SURFACE;
+}
+
+/// The frame of the banner above every screen: a black band, the one inverted region.
+pub fn banner_frame() -> egui::Frame {
+    egui::Frame::NONE.fill(TEXT).corner_radius(CornerRadius::same(RADIUS)).inner_margin(Margin::symmetric(16, 12))
+}
+
+/// A 1 px line under a table row, across the width the table may use.
+pub fn row_line(ui: &egui::Ui, below: f32, color: Color32) {
+    let y = below + ui.spacing().item_spacing.y / 2.0;
+    let x = ui.max_rect().x_range();
+    ui.painter().hline(x, y, Stroke::new(1.0, color));
+}

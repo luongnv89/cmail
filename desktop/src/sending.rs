@@ -13,7 +13,7 @@
 
 use crate::addresses::program;
 use crate::runner::{describe, AppWords, Operation, Question, Workers};
-use crate::{Header, State};
+use crate::State;
 use cmail::context::Context;
 use cmail::error::{Error, Result, Step, Words};
 use cmail::forward::quoted;
@@ -329,14 +329,7 @@ impl Page {
     }
 
     /// Draw the Sending screen and start what the user asks for; true when the user asked to reload.
-    pub fn view(
-        &mut self,
-        ui: &mut egui::Ui,
-        header: &Header,
-        refocus: &mut bool,
-        workers: &Workers,
-        path: &Path,
-    ) -> bool {
+    pub fn view(&mut self, ui: &mut egui::Ui, refocus: &mut bool, workers: &Workers, path: &Path) -> bool {
         let words = crate::Words {
             loading: ("Sending", "Reading the Email Sending plan…"),
             failed: "Could not read the Email Sending plan",
@@ -348,12 +341,11 @@ impl Page {
         let reload = crate::screen(
             ui,
             plan.as_ref().unwrap_or(&State::Loading),
-            header,
             refocus,
             words,
             |plan| (heading(plan), summary(plan)),
             |ui, plan| {
-                egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                egui::ScrollArea::both().show(ui, |ui| {
                     let mut form =
                         Form { choice, planned: *planned, enabled, message, sent, cron, copied, busy, writing, ended };
                     asked = form.view(ui, plan);
@@ -519,14 +511,14 @@ fn table(ui: &mut egui::Ui, checks: &[Check]) {
     let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
     let names = checks.iter().map(|check| width(&check.name)).fold(width("Check"), f32::max);
     let rest = ((ui.available_width() - names - 2.0 * 24.0) / 2.0).max(160.0);
-    egui::Grid::new("sending plan").num_columns(3).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
+    egui::Grid::new("sending plan").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::Table);
             node.set_label("Email Sending plan");
             node.set_row_count(checks.len() + 1);
             node.set_column_count(3);
         });
-        let titles = ["Check", "Result", "Next step"].map(|title| egui::RichText::new(title).strong().into());
+        let titles = ["Check", "Result", "Next step"].map(|title| crate::theme::strong(title).into());
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, check) in checks.iter().enumerate() {
             let result = format!("{}: {}", check.state, check.message);
@@ -741,10 +733,10 @@ pub mod tests {
 
     /// `page›, drawn as the app draws it but starting nothing.
     fn shown(page: Page) -> Harness<'static, Page> {
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             |ui, page: &mut Page| {
                 let (workers, path) = (Workers::default(), PathBuf::from("/does/not/exist/cmail.env"));
-                page.view(ui, &crate::tests::header(), &mut false, &workers, &path);
+                page.view(ui, &mut false, &workers, &path);
             },
             page,
         );
@@ -898,14 +890,13 @@ pub mod tests {
             _directory: directory,
             _environment: environment,
         };
-        let mut harness = Harness::new_ui_state(
+        let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
                 window.page.finished(&mut window.dialog);
                 if window.page.unread() {
                     window.page.load(&window.workers, ui.ctx(), window.path.clone(), false);
                 }
-                let header = crate::tests::header();
-                window.page.view(ui, &header, &mut false, &window.workers, &window.path);
+                window.page.view(ui, &mut false, &window.workers, &window.path);
                 let answer = match &mut window.dialog {
                     Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
                     None => None,
@@ -949,9 +940,10 @@ pub mod tests {
     /// `text› is scrolled into view, above Reload.
     fn in_view(window: &Harness<'_, Window>, text: &str) {
         let (shown, reload) = (window.get_by_label(text).rect(), window.get_by_label("Reload").rect());
+        let bottom = window.ctx.content_rect().bottom();
         assert!(
-            shown.top() >= 0.0 && shown.bottom() <= reload.top(),
-            "{text} must be in view: {shown:?}, Reload {reload:?}"
+            shown.top() >= reload.bottom() && shown.bottom() <= bottom,
+            "{text} must be in view: {shown:?}, below Reload {reload:?} and above {bottom}"
         );
     }
 
