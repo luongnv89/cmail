@@ -814,6 +814,28 @@ pub mod tests {
     }
 
     #[test]
+    fn a_step_that_fails_shows_where_setup_stopped_and_how_to_go_on() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        // The zone needs attention in Cloudflare, so step 6 fails instead of waiting for it.
+        let mut window = open(&config, "moved");
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        press(&mut window, "Yes");
+        // A stop on a real error, not a Cancel: the screen names the step and shows its advice.
+        window.get_by_label("Setup stopped");
+        window.get_by_label("Setup stopped at: Waiting for zone activation (nameserver propagation)");
+        assert!(
+            shown(&window, "zone status 'moved' needs attention"),
+            "{}",
+            tree_text(&window).join("\n")
+        );
+        assert!(shown(&window, "Next: compare the nameservers at your domain registrar with those on Cloudflare Overview"));
+        assert!(shown(&window, "Wait for propagation (up to 24–48 hours)"));
+        assert_eq!(writes(&window), Vec::<String>::new(), "a failed step changes nothing at Cloudflare");
+    }
+
+    #[test]
     fn a_wait_is_said_beside_cancel_and_the_app_adds_no_stop_waiting() {
         let directory = TempDir::new();
         let config = directory.0.join("config.env");
