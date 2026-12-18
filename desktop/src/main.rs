@@ -1,7 +1,7 @@
 //! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them,
 //! the inboxes of every configured domain by Cloudflare account, an overview of every configured
-//! domain, the checks of `cmail doctor`, and the settings, which it changes as `cmail config set`
-//! does.
+//! domain, the checks of `cmail doctor`, the settings, which it changes as `cmail config set`
+//! does, and the steps of `cmail send-as` as a checklist.
 //!
 //! It links the cmail core and uses only its configuration file and the domain files beside it.
 //! Every core operation runs
@@ -15,6 +15,7 @@ mod list;
 #[cfg(test)]
 mod parity;
 mod runner;
+mod send_as;
 mod settings;
 mod startup;
 
@@ -34,8 +35,8 @@ const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
 
 Shows the addresses of the domain in your cmail configuration file, the inboxes
 of every configured domain by Cloudflare account, every configured domain with
-its setup, zone and Email Routing, the checks of cmail doctor, and the settings,
-which you can change there. Settings exported in the environment, such as
+its setup, zone and Email Routing, the checks of cmail doctor, the settings,
+which you can change there, and the steps of cmail send-as. Settings exported in the environment, such as
 DOMAIN, are ignored: only the files count.
 
   --config FILE      configuration file (default: ~/.config/cmail/.env)
@@ -110,6 +111,7 @@ enum Screen {
     Domains,
     Health,
     Settings,
+    SendAs,
 }
 
 /// How a --screenshot run ended; None until it has.
@@ -141,6 +143,11 @@ struct App {
     loading_settings: Option<Operation<Settings>>,
     /// What has been typed on the Settings screen.
     form: settings::Form,
+    /// None until the Send as screen is first shown.
+    send_as: Option<State<cmail::send_as::Guide>>,
+    loading_send_as: Option<Operation<cmail::send_as::Guide>>,
+    /// The steps ticked on the Send as screen.
+    ticks: send_as::Ticks,
     /// The question on screen and what has been typed into it.
     dialog: Option<(Question, String)>,
     workers: Workers,
@@ -176,6 +183,9 @@ impl App {
             settings: None,
             loading_settings: None,
             form: settings::Form::default(),
+            send_as: None,
+            loading_send_as: None,
+            ticks: send_as::Ticks::default(),
             dialog: None,
             workers,
             screenshot,
@@ -222,6 +232,13 @@ impl App {
         self.loading_settings = Some(Operation::start(&self.workers, ctx, move |_| settings::load(&path)));
     }
 
+    fn load_send_as(&mut self, ctx: &egui::Context) {
+        let path = self.config.clone();
+        self.header = Header::read(&path);
+        self.send_as = Some(State::Loading);
+        self.loading_send_as = Some(Operation::start(&self.workers, ctx, move |_| send_as::load(&path)));
+    }
+
     /// Start the change the Settings screen asked for. It asks first, and the screen keeps showing
     /// the settings until it ends.
     fn change_settings(&mut self, ctx: &egui::Context, action: settings::Action) {
@@ -244,6 +261,7 @@ impl App {
             Screen::Domains => self.loading_domains.is_some(),
             Screen::Health => self.loading_health.is_some(),
             Screen::Settings => self.loading_settings.is_some(),
+            Screen::SendAs => self.loading_send_as.is_some(),
         }
     }
 }
@@ -297,7 +315,13 @@ impl eframe::App for App {
             if answer.as_ref().is_ok_and(Settings::changed) && self.loading_health.is_none() {
                 self.health = None; // checked again when next shown
             }
+            if answer.as_ref().is_ok_and(Settings::changed) && self.loading_send_as.is_none() {
+                self.send_as = None; // its steps name the settings
+            }
             self.settings = Some(answer.map_or_else(State::Failed, State::Loaded));
+        }
+        if let Some(answer) = finished(&mut self.loading_send_as, &mut self.dialog) {
+            self.send_as = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
         let Some(answer) = finished(&mut self.loading, &mut self.dialog) else { return };
         let summary = answer.as_ref().map(summary).map_err(String::clone);
@@ -319,6 +343,7 @@ impl eframe::App for App {
             Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
             Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
             Screen::Settings => self.loading_settings.as_ref().and_then(Operation::waiting),
+            Screen::SendAs => self.loading_send_as.as_ref().and_then(Operation::waiting),
         };
         let mut screen = self.screen;
         let mut change = None;
@@ -350,6 +375,10 @@ impl eframe::App for App {
                         change = asked;
                         reload
                     }
+                    Screen::SendAs => {
+                        let state = self.send_as.as_ref().unwrap_or(&State::Loading);
+                        send_as_view(ui, state, header, refocus, &mut self.ticks)
+                    }
                 };
                 let stop = waiting.is_some_and(|text| {
                     ui.label(text);
@@ -368,6 +397,7 @@ impl eframe::App for App {
                 Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
                 Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
                 Screen::Settings => self.loading_settings.iter().for_each(Operation::stop_waiting),
+                Screen::SendAs => self.loading_send_as.iter().for_each(Operation::stop_waiting),
             }
         }
         self.screen = screen;
@@ -379,6 +409,8 @@ impl eframe::App for App {
             self.load_health(ui.ctx());
         } else if screen == Screen::Settings && self.settings.is_none() {
             self.load_settings(ui.ctx());
+        } else if screen == Screen::SendAs && self.send_as.is_none() {
+            self.load_send_as(ui.ctx());
         } else if reload && !self.busy() {
             match screen {
                 Screen::Addresses => self.load(ui.ctx()),
@@ -386,6 +418,7 @@ impl eframe::App for App {
                 Screen::Domains => self.load_domains(ui.ctx()),
                 Screen::Health => self.load_health(ui.ctx()),
                 Screen::Settings => self.load_settings(ui.ctx()),
+                Screen::SendAs => self.load_send_as(ui.ctx()),
             }
         }
         // One change at a time: there is one dialog for its question.
@@ -412,6 +445,7 @@ impl eframe::App for App {
         self.loading_domains = None;
         self.loading_health = None;
         self.loading_settings = None;
+        self.loading_send_as = None;
     }
 }
 
@@ -542,6 +576,7 @@ fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
             (Screen::Domains, "Domains"),
             (Screen::Health, "Health"),
             (Screen::Settings, "Settings"),
+            (Screen::SendAs, "Send as"),
         ];
         for (value, name) in screens {
             ui.selectable_value(screen, value, name);
@@ -655,6 +690,31 @@ fn settings_view(
         },
     );
     (reload, change)
+}
+
+/// Draw the Send as screen; true when the user asked to reload.
+fn send_as_view(
+    ui: &mut egui::Ui,
+    state: &State<cmail::send_as::Guide>,
+    header: &Header,
+    refocus: &mut bool,
+    ticks: &mut send_as::Ticks,
+) -> bool {
+    let words = Words { loading: ("Send as", "Loading the guide…"), failed: "Could not load the guide" };
+    screen(
+        ui,
+        state,
+        header,
+        refocus,
+        words,
+        |loaded| ("Send as".into(), send_as::summary(loaded)),
+        |ui, loaded| {
+            egui::ScrollArea::both().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                send_as::view(ui, loaded, ticks);
+                scroll_with_keys(ui);
+            });
+        },
+    )
 }
 
 /// Draw the Domains screen; true when the user asked to reload.
@@ -1217,10 +1277,11 @@ mod tests {
     }
 
     #[test]
-    fn the_switcher_chooses_health_and_settings() {
+    fn the_switcher_chooses_health_settings_and_send_as() {
         let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
         window.run();
-        for (name, screen) in [("Health", Screen::Health), ("Settings", Screen::Settings)] {
+        for (name, screen) in [("Health", Screen::Health), ("Settings", Screen::Settings), ("Send as", Screen::SendAs)]
+        {
             window.get_by_label(name).click();
             window.run();
             assert_eq!(window.state(), &screen, "{name}");

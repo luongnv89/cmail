@@ -1,6 +1,6 @@
 # cmail desktop trial
 
-A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with five screens.
+A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with six screens.
 **Addresses** shows what `cmail list` reports for the domain in your config: each
 address, where it forwards and whether it is enabled. A panel beside the list shows
 where the chosen address forwards, whether each inbox is verified, and the inboxes
@@ -20,7 +20,12 @@ the checks of `cmail config set`. A token shows only as set or not set: **Replac
 opens an empty masked field, which is emptied when you save, so a token is never
 shown or read back. **Import** copies existing `.env-*` files, given by their full
 paths, as `cmail domains import` does, into `domains/` beside your config. Each
-change asks first, and No changes nothing. It is part of v0.8.0 (#73) and is not
+change asks first, and No changes nothing. **Send as** shows the steps of
+`cmail send-as` as a checklist to tick, for sending from your custom address in
+Gmail, with the pages to open and what to do when a step is blocked. Above them it
+shows Google's notice that it will remove third-party "Send as" starting January
+2027. The steps come from the core, so they are the ones `cmail send-as` prints, and
+the screen changes nothing. It is part of v0.8.0 (#73) and is not
 released yet.
 
 The app links the cmail core (the `cmail` library crate) and loads every screen in its

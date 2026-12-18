@@ -39,3 +39,63 @@ fn receiving_must_be_set_up_first() {
     let result = SendAs::load(fixture.config_path());
     assert!(matches!(result.err(), Some(Error::Config(message)) if message.starts_with("no DEST_EMAIL in config")));
 }
+
+/// Every byte the guide says, so building it another way cannot change what `cmail send-as` prints.
+#[test]
+fn the_guide_says_exactly_this() {
+    let fixture = Fixture::new("DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=contact,hello\n");
+    let prompts = Scripted::new(vec![Answer::Yes]);
+    assert!(SendAs::load(fixture.config_path()).unwrap().run_in(&Context::new(&prompts)));
+    let guide = r#"Only needed if you want to SEND from your custom address. Receiving already
+works without it. This guide needs owner@example.net to be a Gmail/Google account
+that can use App Passwords.
+
+Automating Gmail aliases needs Google's restricted gmail.settings.* scope
+(a verified OAuth app — overkill here). Do it once by hand:
+
+  1. Gmail -> Settings -> See all settings -> "Accounts and Import"
+  2. "Send mail as" -> "Add another email address"
+  3. Name + your custom address (first of: contact@example.com)
+  4. SMTP settings — IMPORTANT, replace what Gmail pre-fills:
+       SMTP server : smtp.gmail.com
+       Port        : 587
+       Username    : owner@example.net
+       Password    : Google App Password (NOT your Gmail password)
+         -> Google Account -> Security -> 2-Step Verification
+            -> App passwords -> generate one for "Mail"
+  5. Gmail emails a confirmation code to your custom address — it lands
+     back in your Gmail via Cloudflare forwarding. Paste the code.
+
+Repeat per extra address, or use "Send mail as" -> make default.
+
+If blocked:
+  - App passwords unavailable: enable 2-Step Verification on the SMTP
+    account. Work/school policy, Advanced Protection or security-key-only
+    settings may prevent App Passwords; ask your administrator or use an
+    approved SMTP provider. Do not disable security controls to work around it.
+  - SMTP rejected: check server/port, TLS, the full account username and a
+    current App Password (not your normal password). If revoked, generate a
+    new one privately. Check account security alerts or ask your administrator.
+    Retry "Add another email address" after resolving the SMTP issue.
+  - Confirmation missing: check Spam/All Mail, verify the Cloudflare
+    destination is confirmed, the address rule points to it, and Email Routing
+    and DNS/MX are active. Resolve any pending steps with cmail setup, then
+    resend the Gmail confirmation (cmail status shows the saved state). Do not mark the alias ready without it.
+
+Verify from a DIFFERENT mailbox (not owner@example.net):
+  - Send to contact@example.com and confirm it arrives at owner@example.net.
+  - Send from Gmail using the custom From address to that different mailbox;
+    check delivery, the From address, Spam and replies back to your alias.
+"#;
+    assert_eq!(
+        prompts.transcript(),
+        [
+            "step: Send FROM your custom address (optional, manual, ~5 min)".to_string(),
+            format!("result: {guide}"),
+            "open: https://myaccount.google.com/apppasswords".into(),
+            "open: https://mail.google.com/mail/u/0/#settings/accounts".into(),
+            "pause".into(),
+            "note: manual Gmail setup is not automatically verified — complete confirmation and both mailbox tests above; re-open Gmail settings to resume if needed".into(),
+        ]
+    );
+}
