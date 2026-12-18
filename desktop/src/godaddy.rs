@@ -1,5 +1,6 @@
 //! Choosing the domain of a GoDaddy setup on the Setup screen, before setup runs: sign in to GoDaddy,
-//! then pick one of the account's domains, or type a new name to register. A new name is bought only
+//! then pick one of the account's domains, or type a new name to register. Cancel stops a sign-in
+//! that is still waiting, and nothing more is sent. A new name is bought only
 //! after a yes, with its price and agreements shown, and once its name is typed back. The name then
 //! goes in the form, and setup changes its nameservers at GoDaddy once asked, after showing the
 //! current and the new ones.
@@ -61,6 +62,7 @@ mod tests {
     use egui_kittest::{kittest::Queryable, Harness};
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     /// Signed out, and owns owned.example; example.com can be bought, and is the account's once
     /// bought. Only shell builtins: PATH has nothing on it. Nothing leaves this machine.
@@ -119,6 +121,14 @@ esac
     fn calls(gddy: &Path) -> Vec<String> {
         let log = std::fs::read_to_string(gddy.with_extension("log")).unwrap_or_default();
         log.lines().map(|line| line.split(" --timeout ").next().unwrap().to_string()).collect()
+    }
+
+    /// The fake with one case arm replaced, so a test can make a call wait.
+    fn fake_with(gddy: &Path, from: &str, to: &str) {
+        let script = std::fs::read_to_string(gddy).unwrap();
+        let changed = script.replace(from, to);
+        assert_ne!(changed, script, "the fake must contain: {from}");
+        std::fs::write(gddy, changed).unwrap();
     }
 
     fn purchases(gddy: &Path) -> usize {
@@ -300,7 +310,7 @@ esac
     }
 
     #[test]
-    fn a_stop_during_sign_in_ends_before_the_domains_are_listed() {
+    fn a_stop_before_sign_in_sends_nothing() {
         let _environment = crate::tests::environment();
         let directory = TempDir::new();
         let (workers, gddy) = finder(&directory);
@@ -314,7 +324,62 @@ esac
         release.send(()).unwrap();
         let (result, _) = done(&operation);
         assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
-        assert_eq!(calls(&gddy), ["auth status --json", "auth login --env prod"]);
+        assert!(calls(&gddy).is_empty(), "a run already stopped sends nothing: {:?}", calls(&gddy));
+    }
+
+    #[test]
+    fn a_cancel_during_sign_in_ends_it_within_seconds_and_sends_nothing_more() {
+        let _environment = crate::tests::environment();
+        let directory = TempDir::new();
+        let (workers, gddy) = finder(&directory);
+        // A sign-in that waits for the browser flow, as the real gddy does. /bin/sleep, not sleep:
+        // the fake runs with an empty PATH, so only builtins and absolute paths work.
+        fake_with(
+            &gddy,
+            "'auth login') echo 'Opening https://sso.godaddy.example/authorize in your browser' >&2 ;;",
+            "'auth login') echo 'Opening https://sso.godaddy.example/authorize in your browser' >&2; /bin/sleep 30 ;;",
+        );
+        let config = directory.0.join("config.env");
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| choose(ctx, &config));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !calls(&gddy).iter().any(|call| call.starts_with("auth login")) {
+            assert!(Instant::now() < deadline, "the sign-in never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        operation.stop_waiting();
+        let (result, _) = done(&operation);
+        assert!(started.elapsed() < Duration::from_secs(5), "the cancelled sign-in took {:?}", started.elapsed());
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        assert_eq!(
+            calls(&gddy),
+            ["auth status --json", "auth login --env prod"],
+            "nothing more is sent after the cancelled sign-in"
+        );
+    }
+
+    #[test]
+    fn a_cancel_while_the_status_is_read_starts_no_sign_in() {
+        let _environment = crate::tests::environment();
+        let directory = TempDir::new();
+        let (workers, gddy) = finder(&directory);
+        // A status read that takes a moment, so the stop lands while it runs.
+        fake_with(
+            &gddy,
+            "'auth status') echo '{\"data\":[]}' ;;",
+            "'auth status') /bin/sleep 1; echo '{\"data\":[]}' ;;",
+        );
+        let config = directory.0.join("config.env");
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| choose(ctx, &config));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while calls(&gddy).is_empty() {
+            assert!(Instant::now() < deadline, "the status read never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        operation.stop_waiting();
+        let (result, _) = done(&operation);
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        assert_eq!(calls(&gddy), ["auth status --json"], "no sign-in is started once the run is stopped");
     }
 
     #[test]

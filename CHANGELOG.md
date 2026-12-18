@@ -171,6 +171,10 @@
   and `cmail --config FILE sending enable` (#124). Before, they printed a bare
   `cmail ...` command that changed the default file, which belongs to another
   domain. Without `--domain` the hints are unchanged.
+- In the desktop app, Cancel now stops a GoDaddy sign-in that is still waiting
+  (#185): `gddy auth login` is ended within seconds instead of running until it
+  finishes or times out, and no further `gddy` call is made. A call that changes
+  something, such as a domain purchase, still runs to its end.
 
 ## v0.7.0 — 2026-12-16
 
