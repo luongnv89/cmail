@@ -36,8 +36,8 @@ const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
 Shows the addresses of the domain in your cmail configuration file, the inboxes
 of every configured domain by Cloudflare account, every configured domain with
 its setup, zone and Email Routing, the checks of cmail doctor, the settings,
-which you can change there, and the steps of cmail send-as. Settings exported in the environment, such as
-DOMAIN, are ignored: only the files count.
+which you can change there, and the steps of cmail send-as. Settings exported
+in the environment, such as DOMAIN, are ignored: only the files count.
 
   --config FILE      configuration file (default: ~/.config/cmail/.env)
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
