@@ -104,4 +104,56 @@ mod tests {
         let payload = ran.expect_err("the panic must reach the caller");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"a bug in the window"));
     }
+
+    #[test]
+    fn a_panic_on_another_thread_while_the_window_starts_is_still_reported() {
+        let _hook = hook();
+        let default = panic::take_hook();
+        // A hook that records what it is asked to print, standing in for the one that prints.
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let seen = reported.clone();
+        panic::set_hook(Box::new(move |info: &panic::PanicHookInfo| seen.lock().unwrap().push(info.to_string())));
+        let ran = catch_startup(|_started| {
+            let other = std::thread::spawn(|| panic!("a bug on another thread")).join();
+            assert!(other.is_err(), "the other thread's panic must reach its caller");
+        });
+        assert_eq!(ran, Ok(()), "the thread that opens the window did not panic");
+        panic::set_hook(default);
+        let reported = reported.lock().unwrap();
+        assert_eq!(reported.len(), 1, "the other thread's panic must still be printed: {reported:?}");
+        assert!(reported[0].contains("a bug on another thread"), "{reported:?}");
+    }
+
+    #[test]
+    fn the_previous_panic_behaviour_is_restored_once_the_window_has_started_or_failed() {
+        let _hook = hook();
+        let default = panic::take_hook();
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let seen = reported.clone();
+        panic::set_hook(Box::new(move |info: &panic::PanicHookInfo| seen.lock().unwrap().push(info.to_string())));
+        // A startup that fails, and one that opens: both must hand the previous hook back.
+        let failed = catch_startup(|_started| -> () { panic!("no window") });
+        assert!(failed.is_err());
+        assert_eq!(
+            catch_startup(|started| {
+                started();
+                "open"
+            }),
+            Ok("open")
+        );
+        // A panic now, on the calling thread, is the previous hook's to report.
+        let after = panic::catch_unwind(|| panic!("after the window"));
+        assert!(after.is_err());
+        panic::set_hook(default);
+        let reported = reported.lock().unwrap();
+        assert!(
+            !reported.iter().any(|line| line.contains("no window")),
+            "a panic before the window opens is an error, not output: {reported:?}"
+        );
+        assert_eq!(
+            reported.iter().filter(|line| line.contains("after the window")).count(),
+            1,
+            "the previous hook must be back once the window has started or failed: {reported:?}"
+        );
+    }
 }
