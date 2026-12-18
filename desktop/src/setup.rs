@@ -8,13 +8,16 @@
 //! wait; what earlier steps saved is kept. A domain whose file exists is continued instead: setup
 //! runs again on that file, as it was saved, and skips every step that is already done.
 //!
-//! The file is the one `cmail setup --domain` would use, beside the app's own file. Only the manual
-//! registrar is set up here: a file that uses GoDaddy is refused before anything is sent.
+//! The file is the one `cmail setup --domain` would use, beside the app's own file. A new domain is
+//! at any registrar, whose nameservers the user changes, or at GoDaddy: [`crate::godaddy`] then
+//! chooses or buys it first, and setup changes its nameservers once asked. A continued domain keeps
+//! the registrar of its file.
 
+use crate::godaddy::{self, CHOOSE};
 use crate::runner::{describe, Message, Operation, Question, Workers};
 use cmail::config::{self, Config, Overrides};
 use cmail::context::Context;
-use cmail::error::{die, Error, Problem, Result};
+use cmail::error::{die, Error, Result};
 use cmail::setup::{self, Plan, Recovery, Setup, Stopped};
 use eframe::egui;
 use egui::accesskit::Live;
@@ -25,6 +28,9 @@ pub const PREVIEW: &str = "Preview";
 pub const START: &str = "Start setup";
 pub const CONTINUE: &str = "Continue setup";
 pub const CANCEL: &str = "Cancel setup";
+/// The registrars a new domain can be at.
+pub const MANUAL: &str = "Any registrar: you change the nameservers";
+pub const GODADDY: &str = "GoDaddy: the app changes the nameservers with gddy";
 
 /// Why the form cannot be used without a token.
 const TOKEN_NEEDED: &str = "Enter a Cloudflare API token; Preview and setup use it to reach your Cloudflare account.";
@@ -40,6 +46,8 @@ pub struct Request {
 pub enum Action {
     Preview(Request),
     Run(Request),
+    /// Choose or buy a GoDaddy domain, with the app's file at this path.
+    Choose(PathBuf),
 }
 
 /// How a run of the nine steps ended, once it began.
@@ -67,6 +75,10 @@ enum Outcome {
     },
     /// Nothing was started or changed.
     Failed(String),
+    /// The GoDaddy domain chosen, now in the form.
+    Chosen(String),
+    /// Why no GoDaddy domain was chosen.
+    NotChosen(String),
 }
 
 /// The form, the run in progress and what the last one did. It lives in the app, so switching screens
@@ -76,6 +88,8 @@ pub struct Wizard {
     inbox: String,
     addresses: String,
     token: String,
+    /// A new domain is at GoDaddy, not at any registrar.
+    godaddy: bool,
     /// The domain of the app's file was put in the form when the screen was first shown.
     filled: bool,
     running: Option<Operation<Outcome>>,
@@ -98,6 +112,7 @@ impl Default for Wizard {
             inbox: String::new(),
             addresses: "hello".into(),
             token: String::new(),
+            godaddy: false,
             filled: false,
             running: None,
             log: Vec::new(),
@@ -127,6 +142,10 @@ impl Wizard {
                     Err(error) => Outcome::Failed(describe(&error)),
                 })
             }),
+            Action::Choose(config) => Operation::start(workers, window, move |ctx| {
+                Ok(godaddy::choose(ctx, &config)
+                    .map_or_else(|error| Outcome::NotChosen(describe(&error)), Outcome::Chosen))
+            }),
         });
     }
 
@@ -148,6 +167,9 @@ impl Wizard {
         self.asking = dialog.is_some();
         let Some(ended) = ended else { return false };
         let outcome = ended.unwrap_or_else(|error| Outcome::Failed(describe(&error)));
+        if let Outcome::Chosen(domain) = &outcome {
+            self.domain = domain.clone();
+        }
         let ran = matches!(outcome, Outcome::Finished(_) | Outcome::Stopped { .. });
         if ran {
             self.token.clear(); // saved, or to be typed again
@@ -197,7 +219,7 @@ impl Wizard {
                 domain: Some(self.domain.trim().to_ascii_lowercase()),
                 destination: Some(inbox),
                 addresses: Some(addresses),
-                registrar: Some("manual".into()),
+                registrar: Some(if self.godaddy { "godaddy" } else { "manual" }.into()),
                 token,
             }
         };
@@ -238,12 +260,6 @@ pub(crate) fn run(ctx: &Context<'_>, request: Request) -> Result<Ran> {
     let Request { path, overrides } = request;
     let setup = Setup::load(path.clone(), overrides)?;
     let domain = setup.config().get("DOMAIN").to_string();
-    if setup.config().registrar() == "godaddy" {
-        return die(Problem::new(format!("{domain} uses GoDaddy as its registrar in {}", path.display())).next(
-            "; ",
-            "the Setup screen only sets up domains whose nameservers you change yourself, so run cmail setup in a terminal for it",
-        ));
-    }
     if !ctx.prompts.confirm(&format!("Set up {domain} with {}?", path.display())) {
         return die("cancelled — nothing was changed");
     }
@@ -270,6 +286,8 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
         (None, Some(Outcome::Finished(_))) => "Setup finished".into(),
         (None, Some(Outcome::Stopped { .. })) => "Setup did not finish".into(),
         (None, Some(Outcome::Failed(_))) => "Nothing was changed".into(),
+        (None, Some(Outcome::Chosen(domain))) => format!("GoDaddy domain chosen: {domain}"),
+        (None, Some(Outcome::NotChosen(_))) => "No GoDaddy domain chosen".into(),
         (None, None) => "Set up receiving for a domain at any registrar".into(),
     };
     crate::headline(ui, "Setup", &status);
@@ -291,9 +309,18 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
     let busy = wizard.busy();
     let continuing = target.is_some_and(|target| target.continuing);
     let token_saved = target.is_some_and(|target| target.token_saved);
-    let mut pressed = None;
+    let (mut pressed, mut choose) = (None, false);
     ui.add_enabled_ui(!busy, |ui| {
+        if !continuing {
+            ui.label("Where the domain is registered");
+            ui.radio_value(&mut wizard.godaddy, false, MANUAL);
+            ui.radio_value(&mut wizard.godaddy, true, GODADDY);
+        }
         field(ui, "Domain", &mut wizard.domain, "example.com", false);
+        if wizard.godaddy && !continuing {
+            ui.label("Signs in to GoDaddy, then lists your domains. A new name is bought only once you approve its price and type it.");
+            choose = ui.button(CHOOSE).clicked();
+        }
         if continuing {
             let saved = target.and_then(|target| Config::saved(target.path.clone()).ok());
             let saved = |key| saved.as_ref().map_or("", |saved| saved.get(key)).to_string();
@@ -345,6 +372,10 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
     if let Some(problem) = &wizard.problem {
         let label = ui.label(problem);
         ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
+    }
+    if choose {
+        wizard.problem = None;
+        return Some(Action::Choose(config.to_path_buf()));
     }
     let (preview, focused) = pressed?;
     match wizard.request(config, preview) {
@@ -424,6 +455,11 @@ fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
             ui.label("To go on, run setup again on this screen: every step that is already done is skipped.");
         }
         Outcome::Failed(message) => said(ui, &format!("Not started: {message}")),
+        Outcome::Chosen(domain) => said(
+            ui,
+            &format!("{domain} is in the form. Start setup sets it up, and changes its nameservers at GoDaddy once you agree."),
+        ),
+        Outcome::NotChosen(message) => said(ui, &format!("No GoDaddy domain chosen: {message}")),
     }
 }
 
@@ -459,10 +495,10 @@ pub mod tests {
     }
 
     /// The Setup screen as the app drives it, with its dialog, for the app's file at `config`.
-    struct Window {
-        wizard: Wizard,
-        dialog: Option<(Question, String)>,
-        workers: Workers,
+    pub struct Window {
+        pub wizard: Wizard,
+        pub dialog: Option<(Question, String)>,
+        pub workers: Workers,
         config: PathBuf,
         requests: Log<(String, String)>,
         _environment: Environment,
@@ -470,6 +506,11 @@ pub mod tests {
 
     /// The screen of an app just opened on `config`, with Cloudflare as [`cloudflare`] says.
     fn open(config: &Path, status: &str) -> Harness<'static, Window> {
+        open_with(config, status, Workers::default())
+    }
+
+    /// [`open`], with operations run by `workers`.
+    pub fn open_with(config: &Path, status: &str, workers: Workers) -> Harness<'static, Window> {
         let environment = environment();
         crate::drop_exported_settings();
         let (url, _, requests) = recording(cloudflare(status));
@@ -477,7 +518,7 @@ pub mod tests {
         let window = Window {
             wizard: Wizard::default(),
             dialog: None,
-            workers: Workers::default(),
+            workers,
             config: config.to_path_buf(),
             requests,
             _environment: environment,
@@ -507,7 +548,7 @@ pub mod tests {
 
     /// Run frames until `done` holds and the window has settled. The worker's message and its repaint
     /// can arrive in the middle of a run, so a run still repainting then goes on in the next one.
-    fn settle_until(window: &mut Harness<'_, Window>, done: impl Fn(&Window) -> bool) {
+    pub fn settle_until(window: &mut Harness<'_, Window>, done: impl Fn(&Window) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let settled = window.run_ok().is_some();
@@ -520,12 +561,12 @@ pub mod tests {
     }
 
     /// Press a button of the screen or the dialog, then wait until setup asks or ends.
-    fn press(window: &mut Harness<'_, Window>, button: &str) {
+    pub fn press(window: &mut Harness<'_, Window>, button: &str) {
         window.get_by_label(button).click();
         settle_until(window, |window| window.dialog.is_some() || !window.wizard.busy());
     }
 
-    fn type_into(window: &mut Harness<'_, Window>, role: Role, label: &str, text: &str) {
+    pub fn type_into(window: &mut Harness<'_, Window>, role: Role, label: &str, text: &str) {
         window.get_by_role_and_label(role, label).focus();
         window.run();
         window.get_by_role_and_label(role, label).type_text(text);
@@ -543,7 +584,7 @@ pub mod tests {
         window.state().requests.lock().unwrap().clone()
     }
 
-    fn writes(window: &Harness<'_, Window>) -> Vec<String> {
+    pub fn writes(window: &Harness<'_, Window>) -> Vec<String> {
         requests(window)
             .into_iter()
             .map(|(request, _)| request)
@@ -551,7 +592,7 @@ pub mod tests {
             .collect()
     }
 
-    fn shown(window: &Harness<'_, Window>, text: &str) -> bool {
+    pub fn shown(window: &Harness<'_, Window>, text: &str) -> bool {
         tree_text(window).iter().any(|shown| shown.contains(text))
     }
 
@@ -822,20 +863,5 @@ pub mod tests {
         settle_until(&mut window, |window| !window.wizard.busy());
         window.get_by_label("Setup stopped");
         assert!(window.get_by_label(CONTINUE).is_focused(), "the button pressed gets the focus back");
-    }
-
-    #[test]
-    fn a_domain_at_godaddy_is_refused_before_anything_is_sent() {
-        let directory = TempDir::new();
-        let text = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nREGISTRAR=godaddy\nCLOUDFLARE_API_TOKEN=synthetic-token\n";
-        let config = directory.config(text);
-        let mut window = open(&config, "active");
-        press(&mut window, CONTINUE);
-        window.get_by_label(&format!(
-            "Not started: example.com uses GoDaddy as its registrar in {}; the Setup screen only sets up domains whose nameservers you change yourself, so run cmail setup in a terminal for it",
-            config.display()
-        ));
-        assert_eq!(requests(&window), Vec::new());
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
     }
 }

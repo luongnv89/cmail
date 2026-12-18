@@ -11,6 +11,7 @@
 
 mod addresses;
 mod domains;
+mod godaddy;
 mod health;
 mod inboxes;
 mod list;
@@ -92,6 +93,13 @@ fn drop_exported_settings() {
     for key in config::KEYS.into_iter().chain(["CMAIL_CONFIG", "ENV_FILE"]) {
         std::env::remove_var(key);
     }
+}
+
+/// Where the app looks for a tool such as gddy after PATH, for the user whose home is `home`. Opened
+/// from Finder, the app gets the system's PATH, not the one a shell sets up.
+fn tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let local = home.map(|home| home.join(".local/bin"));
+    local.into_iter().chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)).collect()
 }
 
 /// The API a check may use: this machine only, never the CLI's live default.
@@ -597,23 +605,30 @@ fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String
                 }
             }
             Kind::Choose { options, .. } => {
-                // The first button takes the focus, as No does above, so the question is read out
-                // and the keyboard starts on an option.
-                let mut first = None;
-                for (index, option) in options.iter().enumerate() {
-                    let button = ui.button(option);
-                    if button.clicked() {
-                        answer = Some(Answer::Pick(index));
+                ui.vertical(|ui| {
+                    // One option per line, in a list that scrolls, so a long one such as the
+                    // domains of a GoDaddy account keeps Cancel in the window.
+                    let room = ui.ctx().content_rect().height() * 0.25;
+                    let mut first = None;
+                    egui::ScrollArea::vertical().id_salt("options").max_height(room).show(ui, |ui| {
+                        for (index, option) in options.iter().enumerate() {
+                            let button = ui.button(option);
+                            if button.clicked() {
+                                answer = Some(Answer::Pick(index));
+                            }
+                            first.get_or_insert(button);
+                        }
+                    });
+                    let cancel = ui.button("Cancel");
+                    // The first option takes the focus, as No does above, so the question is read
+                    // out and the keyboard starts on an option.
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        first.as_ref().unwrap_or(&cancel).request_focus();
                     }
-                    first.get_or_insert(button);
-                }
-                let cancel = ui.button("Cancel");
-                if ui.memory(|memory| memory.focused().is_none()) {
-                    first.as_ref().unwrap_or(&cancel).request_focus();
-                }
-                if cancel.clicked() {
-                    answer = Some(Answer::No);
-                }
+                    if cancel.clicked() {
+                        answer = Some(Answer::No);
+                    }
+                });
             }
             Kind::TypePhrase { .. } | Kind::Ask { .. } => {
                 if ui.button("OK").clicked() {
@@ -992,7 +1007,8 @@ fn main() {
         loopback(std::env::var("CMAIL_CF_API").ok()).unwrap_or_else(|error| usage_error(error));
     }
     let config = args.config.unwrap_or_else(config::default_path);
-    let (outcome, workers) = (Outcome::default(), Workers::default());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (outcome, workers) = (Outcome::default(), Workers::with_tool_dirs(tool_dirs(home.as_deref())));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("cmail").with_inner_size([720.0, 420.0]),
         ..Default::default()
@@ -1037,19 +1053,27 @@ mod tests {
     }
 
     /// The environment is one per process and tests run in threads: tests that change it take
-    /// turns, and leave no exported setting behind.
+    /// turns, and leave no exported setting behind and PATH as it was.
     pub fn environment() -> Environment {
         static ENVIRONMENT: Mutex<()> = Mutex::new(());
-        Environment(ENVIRONMENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        let guard = ENVIRONMENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Environment { path: std::env::var_os("PATH"), _guard: guard }
     }
 
-    pub struct Environment(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    pub struct Environment {
+        path: Option<std::ffi::OsString>,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
 
     impl Drop for Environment {
         fn drop(&mut self) {
             drop_exported_settings();
             std::env::remove_var("CMAIL_CF_API");
             std::env::remove_var("CMAIL_DOH_URL");
+            match self.path.take() {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
         }
     }
 
@@ -1759,6 +1783,33 @@ mod tests {
         window.get_by_label("OK").click();
         window.run();
         assert_eq!(window.state(), &Some(Answer::Text(secret.into())));
+    }
+
+    #[test]
+    fn a_long_choice_scrolls_so_cancel_stays_in_the_window() {
+        let lines: Vec<String> = (1..=40).map(|n| format!("Line {n} reported before the question.")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let options: Vec<String> = (1..=40).map(|n| format!("domain-{n}.example")).collect();
+        let kind = Kind::Choose { question: "Which domain should receive mail?".into(), options };
+        let mut window = question(&lines, kind);
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        let cancel = window.get_by_label("Cancel").rect();
+        assert!(cancel.top() >= 0.0 && cancel.bottom() <= 420.0, "Cancel is out of the window: {cancel:?}");
+        let (first, second) =
+            (window.get_by_label("domain-1.example").rect(), window.get_by_label("domain-2.example").rect());
+        assert!(second.top() >= first.bottom(), "the options are one per line: {first:?} {second:?}");
+        assert!(window.get_by_label("domain-1.example").is_focused(), "the keyboard starts on the first option");
+    }
+
+    #[test]
+    fn the_app_looks_for_tools_in_the_usual_install_places() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(
+            tool_dirs(Some(home)),
+            ["/Users/someone/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)
+        );
+        assert_eq!(tool_dirs(None), ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
     }
 
     #[test]
