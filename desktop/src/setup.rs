@@ -169,6 +169,17 @@ impl Wizard {
         self.running.iter().for_each(Operation::stop_waiting);
     }
 
+    /// Put `domain` in the form, so setup goes on with its file; with `focus`, the button that runs
+    /// setup takes the keyboard focus. Nothing changes while setup runs.
+    pub fn prefill(&mut self, domain: &str, focus: bool) {
+        if !self.busy() {
+            (self.domain, self.filled, self.problem) = (domain.to_string(), true, None);
+            if focus {
+                self.refocus = Some(false);
+            }
+        }
+    }
+
     /// What the form asks for, with the app's file at `config`; why not, when it cannot be used.
     fn request(&self, config: &Path, preview: bool) -> std::result::Result<Action, String> {
         let Some(Target { path, continuing, token_saved }) = target(config, &self.domain) else {

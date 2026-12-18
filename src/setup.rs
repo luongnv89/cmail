@@ -560,6 +560,28 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
     Ok((zone_id, nameservers))
 }
 
+/// What a zone status means while setup waits for Cloudflare to activate the zone. The desktop app
+/// reads statuses with the same rule when it rechecks pending domains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    /// `active`: the nameservers point at Cloudflare.
+    Active,
+    /// `pending` or `initializing`: the nameserver change has not been seen yet.
+    Waiting,
+    /// Any other status needs attention in the Cloudflare dashboard.
+    Attention,
+}
+
+impl Activation {
+    pub fn of(status: &str) -> Activation {
+        match status {
+            "active" => Activation::Active,
+            "pending" | "initializing" => Activation::Waiting,
+            _ => Activation::Attention,
+        }
+    }
+}
+
 fn zone_status(zone: &Value) -> Result<String> {
     match nonempty_str(&zone["result"]["status"]) {
         Some(status) => Ok(status.to_string()),
@@ -632,14 +654,14 @@ pub fn wait_active(ctx: &Context<'_>, cf: &Cf, zone_id: &str, nameservers: &[Str
         }
         let zone = cf.request(ctx, "GET", &format!("/zones/{zone_id}"), None, Some(left))?;
         status = zone_status(&zone)?;
-        match status.as_str() {
-            "active" => {
+        match Activation::of(&status) {
+            Activation::Active => {
                 ctx.done("zone active");
                 return Ok(());
             }
-            "pending" | "initializing" => {}
-            other => {
-                return die(Problem::new(format!("zone status '{other}' needs attention"))
+            Activation::Waiting => {}
+            Activation::Attention => {
+                return die(Problem::new(format!("zone status '{status}' needs attention"))
                     .next(" — ", "open the domain Overview in Cloudflare before retrying"))
             }
         }
@@ -801,4 +823,22 @@ fn rules_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str) -> R
         priority += 1;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Activation;
+
+    #[test]
+    fn a_zone_is_active_waiting_or_needs_attention() {
+        for (status, meant) in [
+            ("active", Activation::Active),
+            ("pending", Activation::Waiting),
+            ("initializing", Activation::Waiting),
+            ("moved", Activation::Attention),
+            ("", Activation::Attention),
+        ] {
+            assert_eq!(Activation::of(status), meant, "{status}");
+        }
+    }
 }
