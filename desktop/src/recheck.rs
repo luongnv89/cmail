@@ -573,4 +573,36 @@ mod tests {
         let run = window.query_by_label(crate::setup::START).or_else(|| window.query_by_label(crate::setup::CONTINUE));
         assert!(run.expect("the button that runs setup").is_focused());
     }
+
+    /// Continue setup while a setup runs: the Setup screen shows, the running setup's form is kept
+    /// and the notice stays in the banner.
+    #[test]
+    fn continue_setup_while_a_setup_runs_keeps_the_running_form_and_the_notice() {
+        let directory = TempDir::new();
+        let mut window = window(vec![notice("example.com", true)], directory.0.join("config.env"));
+        // A setup is running for another domain, with its own form in the wizard. The operation
+        // fails fast on an unparsable file, so the test stays offline; the wizard is busy until
+        // the app takes the run's end, which this harness never does.
+        let broken = directory.config("DOMAIN=a.example\nDOMAIN=b.example\n");
+        let (workers, ctx) = (Workers::default(), egui::Context::default());
+        {
+            let wizard = &mut window.state_mut().2;
+            wizard.prefill("example.org", false);
+            wizard.start(
+                &workers,
+                &ctx,
+                crate::setup::Action::Preview(crate::setup::Request { path: broken, overrides: Default::default() }),
+            );
+        }
+        assert!(window.state().2.busy(), "a setup is running");
+        window.run();
+        window.get_by_label(&continue_setup("example.com")).click();
+        window.run();
+        let (recheck, screen, wizard) = window.state();
+        assert_eq!(screen, &Screen::Setup, "the Setup screen is shown");
+        assert_eq!(recheck.notices, [notice("example.com", true)], "the notice stays in the banner");
+        assert!(wizard.busy(), "the running setup is untouched");
+        let domain = window.get_by_role_and_label(Role::TextInput, "Domain").accesskit_node();
+        assert_eq!(domain.value().as_deref(), Some("example.org"), "the running setup's form is unchanged");
+    }
 }
