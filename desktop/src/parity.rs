@@ -15,8 +15,9 @@ use crate::list;
 use crate::runner::tests::{next, recording, rule, ACCOUNT, ZONE};
 use crate::runner::{describe, Answer, Kind, Message, Operation, Workers};
 use crate::settings;
+use crate::setup::{self, Ran};
 use crate::tests::{environment, Silent, TempDir};
-use cmail::config::Config;
+use cmail::config::{Config, Overrides};
 use cmail::context::Context;
 use cmail::error::Result;
 use cmail::forward::Action;
@@ -34,6 +35,27 @@ enum App {
     Forward(Change),
     /// A setting saved on the Settings screen.
     Set(&'static str, &'static str),
+    /// Preview, or setup run, on the Setup screen, for the domain of the file.
+    Setup { preview: bool },
+}
+
+/// How the one rule an action writes is written.
+#[derive(Clone, Copy)]
+enum Rule {
+    /// hello@example.com's rule r1 changes where it forwards.
+    Changed,
+    /// hello@example.com's rule is created.
+    Created,
+}
+
+impl Rule {
+    fn request(self) -> String {
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        match self {
+            Rule::Changed => format!("PUT {rules}/r1"),
+            Rule::Created => format!("POST {rules}"),
+        }
+    }
 }
 
 struct Case {
@@ -42,16 +64,18 @@ struct Case {
     saved: &'static [&'static str],
     /// Where hello@example.com forwards once its rule is changed.
     to: &'static str,
+    /// The routes of the loopback Cloudflare, given `to`.
+    cloudflare: fn(&str) -> HashMap<String, Value>,
     app: App,
     /// `cmail` arguments after `--config FILE`, and what is typed at its terminal.
     cli: &'static [&'static str],
     typed: &'static str,
     /// A question only the app asks, by its start: `cmail` writes these without asking.
     app_only: Option<&'static str>,
-    /// The new forward of the one rule written, if the action writes one.
-    put: Option<&'static str>,
-    /// A setting and the value the action leaves in the file.
-    leaves: (&'static str, &'static str),
+    /// The one rule written and where it forwards, if the action writes one.
+    rule: Option<(Rule, &'static str)>,
+    /// A setting and the value the action leaves in the file; None when the file must not change.
+    leaves: Option<(&'static str, &'static str)>,
 }
 
 fn forward(action: Action) -> App {
@@ -64,47 +88,76 @@ fn cases() -> Vec<Case> {
             name: "change to a typed inbox",
             saved: &[],
             to: "new@example.net",
+            cloudflare: routes,
             app: forward(Action::Destination("new@example.net".into())),
             cli: &["forward", "hello@example.com", "--destination", "new@example.net"],
             typed: "y\n",
             app_only: None,
-            put: Some("new@example.net"),
-            leaves: ("DEST_EMAIL", "new@example.net"),
+            rule: Some((Rule::Changed, "new@example.net")),
+            leaves: Some(("DEST_EMAIL", "new@example.net")),
         },
         Case {
             name: "switch to the other saved inbox",
             saved: &["owner@example.net", "work@example.org"],
             to: "work@example.org",
+            cloudflare: routes,
             app: forward(Action::Switch),
             cli: &["forward", "hello@example.com"],
             typed: "y\n",
             app_only: None,
-            put: Some("work@example.org"),
-            leaves: ("DEST_EMAIL", "work@example.org"),
+            rule: Some((Rule::Changed, "work@example.org")),
+            leaves: Some(("DEST_EMAIL", "work@example.org")),
         },
         Case {
             name: "save an inbox",
             saved: &[],
             to: "owner@example.net",
+            cloudflare: routes,
             app: forward(Action::Save("work@example.org".into())),
             cli: &["forward", "hello@example.com", "--save", "work@example.org"],
             typed: "",
             // The app asks before it saves; `cmail forward --save` does not (#142).
             app_only: Some("Save work@example.org for hello@example.com in "),
-            put: None,
-            leaves: ("SAVED_INBOXES", "hello@example.com:owner@example.net,work@example.org"),
+            rule: None,
+            leaves: Some(("SAVED_INBOXES", "hello@example.com:owner@example.net,work@example.org")),
         },
         Case {
             name: "save a setting",
             saved: &[],
             to: "owner@example.net",
+            cloudflare: routes,
             app: App::Set("NOTIFY_FROM", "alerts"),
             cli: &["config", "set", "NOTIFY_FROM", "alerts"],
             typed: "",
             // The Settings screen asks before it changes the file; `cmail config set` does not.
             app_only: Some("Change NOTIFY_FROM in "),
-            put: None,
-            leaves: ("NOTIFY_FROM", "alerts"),
+            rule: None,
+            leaves: Some(("NOTIFY_FROM", "alerts")),
+        },
+        Case {
+            name: "preview setup",
+            saved: &[],
+            to: "owner@example.net",
+            cloudflare: |_| setup::tests::cloudflare("active"),
+            app: App::Setup { preview: true },
+            cli: &["--no-browser", "setup", "--dry-run"],
+            typed: "",
+            app_only: None,
+            rule: None,
+            leaves: None,
+        },
+        Case {
+            name: "run setup on a file that holds the token",
+            saved: &[],
+            to: "owner@example.net",
+            cloudflare: |_| setup::tests::cloudflare("active"),
+            app: App::Setup { preview: false },
+            cli: &["--no-browser", "setup"],
+            typed: "",
+            // The Setup screen asks before it starts; `cmail setup` asks only what it needs.
+            app_only: Some("Set up example.com with "),
+            rule: Some((Rule::Created, "owner@example.net")),
+            leaves: Some(("CF_ZONE_ID", ZONE)),
         },
     ]
 }
@@ -196,6 +249,21 @@ fn run_app(app: &App, path: &Path) -> (Vec<String>, std::result::Result<(), Stri
             };
             (asked, outcome)
         }
+        App::Setup { preview } => {
+            let request = setup::Request { path, overrides: Overrides::default() };
+            if preview {
+                let (asked, result) = operate(move |ctx| setup::preview(ctx, request));
+                (asked, result.map(drop).map_err(|error| format!("the app made no plan: {}", describe(&error))))
+            } else {
+                let (asked, result) = operate(move |ctx| setup::run(ctx, request));
+                let outcome = match result {
+                    Ok(Ran::Finished(_)) => Ok(()),
+                    Ok(Ran::Stopped(error, _)) => Err(format!("the app's setup stopped: {}", describe(&error))),
+                    Err(error) => Err(format!("the app did not start setup: {}", describe(&error))),
+                };
+                (asked, outcome)
+            }
+        }
     }
 }
 
@@ -278,7 +346,7 @@ fn questions(stderr: &str) -> Vec<String> {
 
 /// `case` taken by the app, then by `cmail`, each with its own Cloudflare and its own copy of the file.
 fn both(case: &Case) -> (Run, Run) {
-    let (app_url, _, app_requests) = recording(routes(case.to));
+    let (app_url, _, app_requests) = recording((case.cloudflare)(case.to));
     let app_directory = TempDir::new();
     let app_file = app_directory.config(&start(case.saved));
     std::env::set_var("CMAIL_CF_API", &app_url);
@@ -290,7 +358,7 @@ fn both(case: &Case) -> (Run, Run) {
         outcome,
     };
 
-    let (cli_url, _, cli_requests) = recording(routes(case.to));
+    let (cli_url, _, cli_requests) = recording((case.cloudflare)(case.to));
     let cli_directory = TempDir::new();
     let cli_file = cli_directory.config(&start(case.saved));
     let (_, stderr) = run_cli(&cli_file, &cli_url, case.cli, case.typed);
@@ -323,8 +391,8 @@ fn the_same_action_sends_the_same_requests_and_leaves_the_same_file() {
             after.iter().all(|request| request.starts_with("GET ")),
             "{name}: after cmail's requests the app only reads again: {after:?}"
         );
-        let rule = format!("PUT /zones/{ZONE}/email/routing/rules/r1");
-        let expected: Vec<(String, Value)> = case.put.map(|inbox| (rule.clone(), json!([inbox]))).into_iter().collect();
+        let expected: Vec<(String, Value)> =
+            case.rule.map(|(rule, inbox)| (rule.request(), json!([inbox]))).into_iter().collect();
         let sent: Vec<(String, Value)> = app
             .writes()
             .into_iter()
@@ -335,11 +403,15 @@ fn the_same_action_sends_the_same_requests_and_leaves_the_same_file() {
         assert_eq!(sent, expected, "{name}: the writes and where they forward");
 
         assert_eq!(app.file, cli.file, "{name}: the file the app left, then the one cmail left");
-        assert_ne!(app.file, start(case.saved), "{name}: the file was not changed");
-        let (key, value) = case.leaves;
-        let file = TempDir::new();
-        let left = Config::saved(file.config(&app.file)).unwrap();
-        assert_eq!(left.get(key), value, "{name}: {key} in\n{}", app.file);
+        match case.leaves {
+            Some((key, value)) => {
+                assert_ne!(app.file, start(case.saved), "{name}: the file was not changed");
+                let file = TempDir::new();
+                let left = Config::saved(file.config(&app.file)).unwrap();
+                assert_eq!(left.get(key), value, "{name}: {key} in\n{}", app.file);
+            }
+            None => assert_eq!(app.file, start(case.saved), "{name}: the file must not change"),
+        }
 
         let asked: Vec<&String> =
             app.asked.iter().filter(|question| !case.app_only.is_some_and(|only| question.starts_with(only))).collect();
