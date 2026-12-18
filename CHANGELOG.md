@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The Setup screen can use a Cloudflare API token already saved for another
+  domain (#92). When the domain has no token of its own, it offers one choice for
+  each different token in the other domains' files, named by those domains, beside
+  entering a new token, which stays the default. The token is never shown; setup
+  checks it with Cloudflare before saving it for the new domain. A token made for
+  specific zones may still fail at the zone step, where setup finds or adds the
+  new zone; a token typed then replaces it.
+
 - The desktop app has a Send as screen (#95). It shows the steps of
   `cmail send-as` as a checklist to tick, for sending from your custom address
   in Gmail, with the pages to open, what to do when a step is blocked and how
