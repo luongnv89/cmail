@@ -180,8 +180,8 @@ autopilot:
   # issues get a follow-up and the PR stays open. "conservative" never merges.
   # "aggressive" also merges partial PRs when merge_partial=true. Risky — only
   # for disposable/experimental repos.
-  # cmail: conservative; Luong merges.
-  mode: conservative
+  # cmail: balanced since 2026-12-18 (was conservative; Luong merged by hand).
+  mode: balanced
 
   # Allow merging PRs that still have unresolved fixable review issues.
   # Default: false — never merge a partial PR. Honored only when mode is
