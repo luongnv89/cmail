@@ -228,7 +228,7 @@ pub mod tests {
             let error = load(&Context::new(&prompts), path).unwrap_err();
             assert_eq!(
                 crate::runner::describe(&error),
-                "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file are required; run cmail setup in a terminal first",
+                "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file are required; run setup on the Setup screen first",
                 "{text:?}"
             );
             assert_eq!(error.code(), 3);

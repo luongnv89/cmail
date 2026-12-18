@@ -10,6 +10,30 @@
   send-as` take the steps from the same place in the core, and `cmail send-as`
   prints exactly what it printed before. The screen changes nothing.
 
+- The desktop app has a Sending screen (#94). It first shows the read-only plan
+  of `cmail sending enable --dry-run`: the DNS records Cloudflare adds and what
+  happens to DMARC, for the DMARC choice picked there (`auto`, `none` or
+  `reject`, as `--dmarc` offers them). Nothing is written before that plan is
+  shown. **Enable sending** onboards the domain as `cmail sending enable` does,
+  with the same questions; the records and the DMARC outcome come again with the
+  question that approves the write. It needs `CF_SENDING_TOKEN` set on the
+  Settings screen first. **Send test message** sends as `cmail notify` does, then
+  offers the crontab command that sends the same message, with cmail's full path
+  when the app finds it on its `PATH`, the configuration file and `%` escaped for
+  cron. A next step to enable sending
+  again now names the Sending screen. Parity tests check that the app and
+  `cmail` send the same requests for each DMARC choice and for the test message.
+
+- The desktop app has a Setup screen (#91). It sets up receiving for a domain at
+  any registrar in the nine steps of `cmail setup`, without a terminal. Preview
+  shows what setup would do and changes nothing. Start asks first, then shows each
+  step and what it reports as it comes, including the nameservers to set while it
+  waits for Cloudflare. Cancel stops before the next step, keeping what was saved,
+  and Continue goes on with a domain's saved file, also after the app was closed,
+  skipping what is done. The token stays in memory until Cloudflare accepts it.
+  Domains at GoDaddy still need `cmail setup` in a terminal. Messages in the app
+  that said to run `cmail setup` in a terminal now point to the Setup screen.
+
 - Tests check that the desktop app and `cmail` do the same thing (#90). Each
   action, such as changing where an address forwards or saving a setting, is
   taken by the app and by `cmail` against a loopback Cloudflare; both must send

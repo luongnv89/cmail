@@ -83,6 +83,12 @@ pub trait Prompts {
 
     /// A request about to be sent, for a program that can show such detail. Never holds a secret.
     fn request(&self, _message: &str) {}
+
+    /// The user asked to stop. A command that can stop between its steps asks this through
+    /// [`crate::context::Context::check`]; a program that offers no way to stop keeps the default.
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// Typed approval for a charge: true only when the user typed exactly `phrase`. The comparison

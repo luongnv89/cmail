@@ -1,7 +1,9 @@
 //! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them,
 //! the inboxes of every configured domain by Cloudflare account, an overview of every configured
 //! domain, the checks of `cmail doctor`, the settings, which it changes as `cmail config set`
-//! does, and the steps of `cmail send-as` as a checklist.
+//! does, setup of a domain, as `cmail setup` does it, Cloudflare Email Sending, which it enables
+//! and tests as `cmail sending enable` and `cmail notify` do, and the steps of `cmail send-as` as a
+//! checklist.
 //!
 //! It links the cmail core and uses only its configuration file and the domain files beside it.
 //! Every core operation runs
@@ -16,7 +18,9 @@ mod list;
 mod parity;
 mod runner;
 mod send_as;
+mod sending;
 mod settings;
+mod setup;
 mod startup;
 
 use cmail::config::{self, Config};
@@ -35,9 +39,12 @@ const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE]
 
 Shows the addresses of the domain in your cmail configuration file, the inboxes
 of every configured domain by Cloudflare account, every configured domain with
-its setup, zone and Email Routing, the checks of cmail doctor, the settings,
-which you can change there, and the steps of cmail send-as. Settings exported
-in the environment, such as DOMAIN, are ignored: only the files count.
+its setup, zone and Email Routing, the checks of cmail doctor, and the settings,
+which you can change there. The Setup screen sets up receiving for a domain at
+any registrar, as cmail setup does. The Sending screen enables Cloudflare Email
+Sending and sends a test message, as cmail sending enable and cmail notify do.
+The Send as screen shows the steps of cmail send-as as a checklist. Settings
+exported in the environment, such as DOMAIN, are ignored: only the files count.
 
   --config FILE      configuration file (default: ~/.config/cmail/.env)
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
@@ -111,6 +118,8 @@ enum Screen {
     Domains,
     Health,
     Settings,
+    Setup,
+    Sending,
     SendAs,
 }
 
@@ -143,6 +152,10 @@ struct App {
     loading_settings: Option<Operation<Settings>>,
     /// What has been typed on the Settings screen.
     form: settings::Form,
+    /// The Setup screen's form and the setup in progress.
+    setup: setup::Wizard,
+    /// The Sending screen: its plan, what has been typed into it, and what it is doing.
+    sending: sending::Page,
     /// None until the Send as screen is first shown.
     send_as: Option<State<cmail::send_as::Guide>>,
     loading_send_as: Option<Operation<cmail::send_as::Guide>>,
@@ -183,6 +196,8 @@ impl App {
             settings: None,
             loading_settings: None,
             form: settings::Form::default(),
+            setup: setup::Wizard::default(),
+            sending: sending::Page::default(),
             send_as: None,
             loading_send_as: None,
             ticks: send_as::Ticks::default(),
@@ -253,6 +268,31 @@ impl App {
         });
     }
 
+    /// Setup changed a file and Cloudflare: the addresses load again now, the other screens when
+    /// next shown. A load in progress is left to end.
+    fn after_setup(&mut self, ctx: &egui::Context) {
+        if self.loading.is_none() && !self.panel.busy() {
+            self.load(ctx);
+        }
+        self.header = Header::read(&self.config);
+        if self.loading_settings.is_none() {
+            self.settings = None;
+        }
+        if self.loading_inboxes.is_none() {
+            self.inboxes = None;
+        }
+        if self.loading_domains.is_none() {
+            self.domains = None;
+        }
+        if self.loading_health.is_none() {
+            self.health = None;
+        }
+        if self.loading_send_as.is_none() {
+            self.send_as = None; // its steps name the settings
+        }
+        self.sending.forget_plan();
+    }
+
     /// Whether the screen on show is loading.
     fn busy(&self) -> bool {
         match self.screen {
@@ -261,6 +301,8 @@ impl App {
             Screen::Domains => self.loading_domains.is_some(),
             Screen::Health => self.loading_health.is_some(),
             Screen::Settings => self.loading_settings.is_some(),
+            Screen::Setup => self.setup.busy(),
+            Screen::Sending => self.sending.busy(),
             Screen::SendAs => self.loading_send_as.is_some(),
         }
     }
@@ -307,6 +349,10 @@ impl eframe::App for App {
         if let Some(answer) = finished(&mut self.loading_health, &mut self.dialog) {
             self.health = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
+        if self.setup.finished(&mut self.dialog) {
+            self.after_setup(ctx);
+        }
+        self.sending.finished(&mut self.dialog);
         if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
             self.header = Header::read(&self.config);
             if let Ok(settings) = &answer {
@@ -317,6 +363,9 @@ impl eframe::App for App {
             }
             if answer.as_ref().is_ok_and(Settings::changed) && self.loading_send_as.is_none() {
                 self.send_as = None; // its steps name the settings
+            }
+            if answer.as_ref().is_ok_and(Settings::changed) {
+                self.sending.forget_plan(); // read again when next shown
             }
             self.settings = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
@@ -343,6 +392,8 @@ impl eframe::App for App {
             Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
             Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
             Screen::Settings => self.loading_settings.as_ref().and_then(Operation::waiting),
+            Screen::Setup => None, // shown beside its own Cancel setup
+            Screen::Sending => self.sending.waiting(),
             Screen::SendAs => self.loading_send_as.as_ref().and_then(Operation::waiting),
         };
         let mut screen = self.screen;
@@ -375,6 +426,13 @@ impl eframe::App for App {
                         change = asked;
                         reload
                     }
+                    Screen::Setup => {
+                        if let Some(action) = setup::view(ui, &mut self.setup, &self.config) {
+                            self.setup.start(&self.workers, ui.ctx(), action);
+                        }
+                        false // nothing to reload
+                    }
+                    Screen::Sending => self.sending.view(ui, header, refocus, &self.workers, &self.config),
                     Screen::SendAs => {
                         let state = self.send_as.as_ref().unwrap_or(&State::Loading);
                         send_as_view(ui, state, header, refocus, &mut self.ticks)
@@ -397,6 +455,8 @@ impl eframe::App for App {
                 Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
                 Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
                 Screen::Settings => self.loading_settings.iter().for_each(Operation::stop_waiting),
+                Screen::Setup => self.setup.stop_waiting(),
+                Screen::Sending => self.sending.stop_waiting(),
                 Screen::SendAs => self.loading_send_as.iter().for_each(Operation::stop_waiting),
             }
         }
@@ -409,6 +469,8 @@ impl eframe::App for App {
             self.load_health(ui.ctx());
         } else if screen == Screen::Settings && self.settings.is_none() {
             self.load_settings(ui.ctx());
+        } else if screen == Screen::Sending && self.sending.unread() {
+            self.sending.load(&self.workers, ui.ctx(), self.config.clone(), false);
         } else if screen == Screen::SendAs && self.send_as.is_none() {
             self.load_send_as(ui.ctx());
         } else if reload && !self.busy() {
@@ -418,6 +480,8 @@ impl eframe::App for App {
                 Screen::Domains => self.load_domains(ui.ctx()),
                 Screen::Health => self.load_health(ui.ctx()),
                 Screen::Settings => self.load_settings(ui.ctx()),
+                Screen::Setup => {}
+                Screen::Sending => self.sending.load(&self.workers, ui.ctx(), self.config.clone(), false),
                 Screen::SendAs => self.load_send_as(ui.ctx()),
             }
         }
@@ -445,6 +509,8 @@ impl eframe::App for App {
         self.loading_domains = None;
         self.loading_health = None;
         self.loading_settings = None;
+        self.setup = setup::Wizard::default();
+        self.sending = sending::Page::default();
         self.loading_send_as = None;
     }
 }
@@ -483,9 +549,14 @@ fn token_name(key: &'static str) -> &'static str {
 fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String) -> Option<Answer> {
     let modal = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
         ui.set_max_width(520.0);
-        for line in shown {
-            ui.label(line);
-        }
+        // What led to the question can be long, such as setup's token instructions: it scrolls, so
+        // the question and its buttons stay in the window.
+        let room = ui.ctx().content_rect().height() * 0.5;
+        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            for line in shown {
+                ui.label(line);
+            }
+        });
         let mut answer = None;
         let (question, field) = match kind {
             Kind::Confirm(question) => (question.as_str(), None),
@@ -576,6 +647,8 @@ fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
             (Screen::Domains, "Domains"),
             (Screen::Health, "Health"),
             (Screen::Settings, "Settings"),
+            (Screen::Setup, "Setup"),
+            (Screen::Sending, "Sending"),
             (Screen::SendAs, "Send as"),
         ];
         for (value, name) in screens {
@@ -756,25 +829,14 @@ fn screen<T>(
     title: impl FnOnce(&T) -> (String, String),
     body: impl FnOnce(&mut egui::Ui, &T),
 ) -> bool {
-    ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |window| window.set_label(TITLE));
     let (heading, status) = match state {
         State::Loading => (words.loading.0.to_owned(), words.loading.1.to_owned()),
         State::Failed(message) => (words.failed.to_owned(), message.clone()),
         State::Loaded(loaded) => title(loaded),
     };
-    let heading = heading.as_str();
     // Every state draws these two first, so they keep their ids, and a screen reader
     // reads out their new text when a load starts, finishes or fails.
-    let (heading_id, status) = (ui.heading(heading).id, ui.label(status).id);
-    ui.ctx().accesskit_node_builder(heading_id, |node| {
-        // A label's text is its value; a heading is named by its label.
-        node.set_role(Role::Heading);
-        node.clear_value();
-        node.set_label(heading);
-        node.set_level(1);
-        node.set_live(Live::Polite);
-    });
-    ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
+    headline(ui, &heading, &status);
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Configuration file: {}", header.config.display()));
         for (name, set) in &header.tokens {
@@ -797,6 +859,22 @@ fn screen<T>(
     let clicked = reload.clicked();
     *refocus = clicked && reload.has_focus();
     clicked
+}
+
+/// A screen's heading and the status under it, both read out when their text changes. It also
+/// names the window.
+fn headline(ui: &mut egui::Ui, heading: &str, status: &str) {
+    ui.ctx().accesskit_node_builder(egui::accesskit_root_id(), |window| window.set_label(TITLE));
+    let (heading_id, status) = (ui.heading(heading).id, ui.label(status).id);
+    ui.ctx().accesskit_node_builder(heading_id, |node| {
+        // A label's text is its value; a heading is named by its label.
+        node.set_role(Role::Heading);
+        node.clear_value();
+        node.set_label(heading);
+        node.set_level(1);
+        node.set_live(Live::Polite);
+    });
+    ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
 }
 
 /// egui scrolls by wheel and drag only. A page keeps a little of the last one in view;
@@ -971,6 +1049,7 @@ mod tests {
         fn drop(&mut self) {
             drop_exported_settings();
             std::env::remove_var("CMAIL_CF_API");
+            std::env::remove_var("CMAIL_DOH_URL");
         }
     }
 
@@ -1277,11 +1356,16 @@ mod tests {
     }
 
     #[test]
-    fn the_switcher_chooses_health_settings_and_send_as() {
+    fn the_switcher_chooses_health_settings_setup_sending_and_send_as() {
         let mut window = Harness::new_ui_state(|ui, screen: &mut Screen| switcher(ui, screen), Screen::Addresses);
         window.run();
-        for (name, screen) in [("Health", Screen::Health), ("Settings", Screen::Settings), ("Send as", Screen::SendAs)]
-        {
+        for (name, screen) in [
+            ("Health", Screen::Health),
+            ("Settings", Screen::Settings),
+            ("Setup", Screen::Setup),
+            ("Sending", Screen::Sending),
+            ("Send as", Screen::SendAs),
+        ] {
             window.get_by_label(name).click();
             window.run();
             assert_eq!(window.state(), &screen, "{name}");
@@ -1419,6 +1503,50 @@ mod tests {
             window.run();
             assert!(window.get_by_label("Reload").is_focused(), "Reload must get the focus back");
         }
+    }
+
+    #[test]
+    fn after_setup_the_addresses_load_again_and_the_other_screens_when_next_shown() {
+        let _environment = environment();
+        let (url, _, _) = runner::tests::recording(std::collections::HashMap::new());
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config.clone(), Workers::default(), None, Outcome::default());
+        let token = (token_name("CLOUDFLARE_API_TOKEN"), true);
+        assert!(!app.header.tokens.contains(&token));
+        // Setup saved the token.
+        std::fs::write(
+            &config,
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\n",
+        )
+        .unwrap();
+        app.inboxes = Some(State::Failed("old".into()));
+        app.domains = Some(State::Failed("old".into()));
+        app.settings = Some(State::Failed("old".into()));
+        app.health = Some(State::Failed("old".into()));
+        // A load still in progress is left to end.
+        app.loading_health = Some(Operation::start(&app.workers, &ctx, |_| cmail::error::die("still loading")));
+        app.state = State::Failed("old".into());
+        // The Sending plan read before setup, such as an error that points to setup.
+        app.sending.load(&app.workers, &ctx, config.clone(), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.sending.busy() {
+            app.sending.finished(&mut app.dialog);
+            assert!(std::time::Instant::now() < deadline, "the plan was never read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.sending.unread());
+        app.after_setup(&ctx);
+        assert!(app.loading.is_some() && matches!(app.state, State::Failed(_)), "the load in progress goes on");
+        assert!(app.header.tokens.contains(&token), "the header is read again");
+        assert!(app.inboxes.is_none() && app.domains.is_none() && app.settings.is_none(), "loaded when next shown");
+        assert!(matches!(app.health, Some(State::Failed(_))), "the checks in progress keep their screen");
+        assert!(app.sending.unread(), "the Sending plan is read again when next shown");
+        app.loading = None;
+        app.after_setup(&ctx);
+        assert!(app.loading.is_some() && matches!(app.state, State::Loading), "the addresses load again");
     }
 
     #[test]
@@ -1603,6 +1731,20 @@ mod tests {
         window.key_press(egui::Key::Escape);
         window.run();
         assert_eq!(window.state(), &Some(Answer::No), "Escape must answer no");
+    }
+
+    #[test]
+    fn a_long_text_before_a_question_scrolls_so_its_buttons_stay_in_the_window() {
+        let lines: Vec<String> =
+            (1..=40).map(|n| format!("Step {n}: Copy every DNS record you still need into Cloudflare.")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut window = question(&lines, Kind::Confirm("Set up example.com?".into()));
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        for button in ["No", "Yes"] {
+            let rect = window.get_by_label(button).rect();
+            assert!(rect.top() >= 0.0 && rect.bottom() <= 420.0, "{button} is out of the window: {rect:?}");
+        }
     }
 
     #[test]
