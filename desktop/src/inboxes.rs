@@ -5,7 +5,7 @@
 //! The domains are the configuration file and the domain files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
 
-use crate::runner::{describe, AppWords};
+use crate::runner::{describe, describe_hinted, AppWords, Recording};
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
@@ -94,9 +94,13 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
             }
             FileState::Ready | FileState::Incomplete => {}
         }
-        match zone(ctx, &entry.path, &mut destinations) {
+        // The domain's reads report to a recording, so a failure shows the token-permission hint
+        // the command line prints for it, beside the domain.
+        let recording = Recording::new(ctx.prompts);
+        let ctx = recording.context(ctx);
+        match zone(&ctx, &entry.path, &mut destinations) {
             Ok(zone) => zones.push(zone),
-            Err(error) => skipped.push((name, describe(&error))),
+            Err(error) => skipped.push((name, describe_hinted(&error, &recording.warnings()))),
         }
     }
     Ok(group(zones, &destinations, skipped))
@@ -252,7 +256,7 @@ fn table(ui: &mut egui::Ui, account: &Account) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::tests::cloudflare;
+    use crate::runner::tests::{cloudflare, serving, Reply};
     use crate::tests::{environment, Silent, TempDir};
     use serde_json::json;
 
@@ -432,6 +436,31 @@ mod tests {
             let reads = requests.iter().filter(|request| request.contains(&format!("/accounts/{account}/"))).count();
             assert_eq!(reads, 1, "{account}: {requests:?}");
         }
+    }
+
+    #[test]
+    fn a_domain_whose_token_is_refused_shows_the_hint_the_command_line_prints() {
+        let _environment = environment();
+        let zone = "a".repeat(32);
+        let refused =
+            json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}]}).to_string();
+        let (url, _, _) =
+            serving(HashMap::from([(format!("GET /zones/{zone}"), vec![Reply::Failure("403 Forbidden", refused)])]));
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let path = directory.config(&format!(
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={zone}\n"
+        ));
+        let inboxes = load(&Context::new(&Silent), path).unwrap();
+        assert_eq!(inboxes.skipped.len(), 1, "{:?}", inboxes.skipped);
+        let (domain, reason) = &inboxes.skipped[0];
+        assert_eq!(domain, "example.com");
+        assert!(reason.contains("(HTTP 403)"), "{reason}");
+        // The hint the CLI prints as a warning is shown beside the domain, not dropped.
+        assert!(
+            reason.contains("Warning: check Zone Resources includes example.com; grant Zone > Zone > Read"),
+            "{reason}"
+        );
     }
 
     #[test]

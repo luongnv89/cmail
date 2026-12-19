@@ -388,6 +388,94 @@ pub fn describe(error: &Error) -> String {
     error.problem().map_or_else(|| "the operation failed".into(), |problem| problem.sentence(&AppWords))
 }
 
+/// An error as a per-domain failure shows it: [`describe`], and when Cloudflare answered 401 or
+/// 403 the token-permission hints recorded while reading, which the command line prints as
+/// warnings and a per-domain error would otherwise drop.
+pub fn describe_hinted(error: &Error, hints: &[String]) -> String {
+    let mut message = describe(error);
+    let denied = error
+        .problem()
+        .is_some_and(|problem| problem.message.contains("(HTTP 401)") || problem.message.contains("(HTTP 403)"));
+    if denied {
+        for hint in hints {
+            message.push_str("\nWarning: ");
+            message.push_str(hint);
+        }
+    }
+    message
+}
+
+/// The prompts of one domain's reads, recording the warnings they report instead of passing them
+/// on. A screen that reads several domains shows each domain's token-permission hint beside its
+/// failure, as the command line prints it, rather than dropping it with the per-domain error.
+/// Everything but a warning goes to the inner prompts unchanged.
+pub struct Recording<'a> {
+    inner: &'a dyn Prompts,
+    warnings: Mutex<Vec<String>>,
+}
+
+impl<'a> Recording<'a> {
+    pub fn new(inner: &'a dyn Prompts) -> Recording<'a> {
+        Recording { inner, warnings: Mutex::new(Vec::new()) }
+    }
+
+    /// A context like `ctx`, but reporting to this recording.
+    pub fn context<'b>(&'b self, ctx: &Context<'_>) -> Context<'b> {
+        let mut scoped = Context::new(self);
+        scoped.timeout = ctx.timeout;
+        scoped.wait_timeout = ctx.wait_timeout;
+        scoped.tool_dirs = ctx.tool_dirs.clone();
+        scoped.capture_tool_output = ctx.capture_tool_output;
+        scoped
+    }
+
+    /// The warnings reported so far.
+    pub fn warnings(&self) -> Vec<String> {
+        locked(&self.warnings).clone()
+    }
+}
+
+impl Prompts for Recording<'_> {
+    fn confirm(&self, question: &str) -> bool {
+        self.inner.confirm(question)
+    }
+
+    fn type_phrase(&self, question: &str, phrase: &str) -> Option<String> {
+        self.inner.type_phrase(question, phrase)
+    }
+
+    fn choose(&self, question: &str, options: &[String]) -> Option<usize> {
+        self.inner.choose(question, options)
+    }
+
+    fn ask(&self, question: &str, secret: bool) -> Option<String> {
+        self.inner.ask(question, secret)
+    }
+
+    fn pause(&self) -> bool {
+        self.inner.pause()
+    }
+
+    fn wait(&self, wait: &Wait<'_>) -> Waited {
+        self.inner.wait(wait)
+    }
+
+    fn open_link(&self, url: &str) {
+        self.inner.open_link(url);
+    }
+
+    fn progress(&self, event: Progress<'_>) {
+        match event {
+            Progress::Warn(text) => locked(&self.warnings).push(text.to_string()),
+            _ => self.inner.progress(event),
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled()
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -457,6 +545,8 @@ pub mod tests {
         Result(Value),
         /// A body sent as it is, such as public DNS answers.
         Raw(Value),
+        /// An error answer: a status line such as "403 Forbidden", and a body sent as it is.
+        Failure(&'static str, String),
         /// `before` until the server has received the write `after`, then `then`: what Cloudflare
         /// lists changes once something is added to it.
         Changes { after: String, before: Box<Reply>, then: Box<Reply> },
@@ -505,6 +595,7 @@ pub mod tests {
                 let (status, answer) = match reply {
                     Some(Reply::Result(result)) => ("200 OK", json!({"success": true, "result": result}).to_string()),
                     Some(Reply::Raw(body)) => ("200 OK", body.to_string()),
+                    Some(Reply::Failure(status, body)) => (status, body),
                     Some(Reply::Changes { .. }) | None => {
                         ("500 Internal Server Error", "unexpected request".to_string())
                     }
