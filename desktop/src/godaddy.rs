@@ -274,6 +274,44 @@ esac
     }
 
     #[test]
+    fn an_account_with_no_domains_shows_the_note_and_offers_only_another_name() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, gddy) = opened(&directory, &config);
+        // The account owns no domain: the list comes back empty.
+        fake_with(
+            &gddy,
+            "'domain list') echo '{\"data\":[{\"domain\":\"owned.example\"}]}' ;;",
+            "'domain list') echo '{\"data\":[]}' ;;",
+        );
+        window.get_by_label(GODADDY).click();
+        window.run();
+        press(&mut window, CHOOSE);
+        assert!(shown(&window, "This GoDaddy account has no domains yet."));
+        assert_eq!(
+            asked(&window),
+            Kind::Choose { question: "Which domain should receive mail?".into(), options: vec![ANOTHER.into()] }
+        );
+        assert_eq!(purchases(&gddy), 0);
+    }
+
+    #[test]
+    fn cancelling_the_name_to_register_buys_nothing_and_leaves_the_domain_field_empty() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, gddy) = opened(&directory, &config);
+        window.get_by_label(GODADDY).click();
+        window.run();
+        press(&mut window, CHOOSE);
+        reply(&mut window, ANOTHER);
+        // Cancel the "Domain to register at GoDaddy" prompt instead of typing a name.
+        reply(&mut window, "Cancel");
+        window.get_by_label("No GoDaddy domain chosen: cancelled — nothing was bought");
+        assert_eq!(purchases(&gddy), 0);
+        assert_eq!(domain(&window), "");
+    }
+
+    #[test]
     fn a_domain_chosen_in_one_environment_is_set_up_in_it_without_a_second_sign_in() {
         let directory = TempDir::new();
         // The app's file holds the ote environment; the domain's own file, which Start setup reads,
