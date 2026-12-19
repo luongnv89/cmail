@@ -732,7 +732,7 @@ pub mod tests {
                     window.wizard.start(&window.workers, ui.ctx(), action);
                 }
                 let answer = match window.dialog.front_mut() {
-                    Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
+                    Some((question, typed)) => crate::dialog(ui.ctx(), question, typed),
                     None => None,
                 };
                 if let Some(answer) = answer {

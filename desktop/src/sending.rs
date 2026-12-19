@@ -1046,7 +1046,7 @@ pub mod tests {
                 }
                 window.page.view(ui, &mut false, &window.workers, &window.path);
                 let answer = match window.dialog.front_mut() {
-                    Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
+                    Some((question, typed)) => crate::dialog(ui.ctx(), question, typed),
                     None => None,
                 };
                 if let Some(answer) = answer {

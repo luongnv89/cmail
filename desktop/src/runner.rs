@@ -25,7 +25,7 @@ use cmail::forward::Action;
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 use eframe::egui;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -64,8 +64,14 @@ pub enum Answer {
     Pick(usize),
 }
 
+/// The next question's id, so that every question is unlike every other.
+static NEXT_QUESTION: AtomicU64 = AtomicU64::new(1);
+
 /// A question waiting for the user.
 pub struct Question {
+    /// Unique in this process: the dialog of this question is its own modal, so a follow-on
+    /// question opens where its own content puts it, not where the previous one stood.
+    pub id: u64,
     /// What the operation reported since its previous question, in order.
     pub shown: Vec<String>,
     pub kind: Kind,
@@ -234,7 +240,13 @@ impl<T> Asks<T> {
     fn ask_window(&self, kind: Kind) -> Option<Answer> {
         let (reply, answer) = channel();
         let shown = std::mem::take(&mut *locked(&self.lines));
-        let question = Question { shown, kind, reply, shared: Arc::clone(&self.shared) };
+        let question = Question {
+            id: NEXT_QUESTION.fetch_add(1, Ordering::Relaxed),
+            shown,
+            kind,
+            reply,
+            shared: Arc::clone(&self.shared),
+        };
         self.messages.send(Message::Ask(question)).ok()?;
         self.window.request_repaint();
         answer.recv().ok()
@@ -402,6 +414,18 @@ pub mod tests {
         match next(operation) {
             Message::Ask(question) => question,
             Message::Done(..) => panic!("the operation ended without asking"),
+        }
+    }
+
+    /// A question no operation sent, to drive the dialog itself.
+    pub fn standalone(shown: &[&str], kind: Kind) -> Question {
+        let (reply, _) = channel();
+        Question {
+            id: NEXT_QUESTION.fetch_add(1, Ordering::Relaxed),
+            shown: shown.iter().map(|line| line.to_string()).collect(),
+            kind,
+            reply,
+            shared: Arc::new(Shared::default()),
         }
     }
 

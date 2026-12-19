@@ -599,7 +599,7 @@ impl eframe::App for App {
             self.change_settings(ui.ctx(), action);
         }
         let answer = match self.dialog.front_mut() {
-            Some((question, typed)) => dialog(ui.ctx(), &question.shown, &question.kind, typed),
+            Some((question, typed)) => dialog(ui.ctx(), question, typed),
             None => None,
         };
         if let Some(answer) = answer {
@@ -654,10 +654,19 @@ fn token_name(key: &'static str) -> &'static str {
     }
 }
 
+/// The modal a question is drawn in, keyed by the question's own id: every question is a fresh
+/// modal, so a follow-on one opens where its content puts it rather than where the last one stood.
+fn modal_id(question: &Question) -> egui::Id {
+    egui::Id::unique("question").with(question.id)
+}
+
 /// Draw a question as a modal dialog over the window; the answer once the user gives one.
-/// Escape, a click beside the dialog, No and Cancel all answer no.
-fn dialog(ctx: &egui::Context, shown: &[String], kind: &Kind, typed: &mut String) -> Option<Answer> {
-    let modal = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
+/// Escape, a click beside the dialog, No and Cancel all answer no. The modal is the question's
+/// own, by its id: a follow-on question opens as a fresh dialog at its final position, instead of
+/// inheriting the previous one's place and shifting as the content height changes.
+fn dialog(ctx: &egui::Context, question: &Question, typed: &mut String) -> Option<Answer> {
+    let (shown, kind) = (&question.shown, &question.kind);
+    let modal = egui::Modal::new(modal_id(question)).show(ctx, |ui| {
         ui.set_max_width(520.0);
         // What led to the question can be long, such as setup's token instructions: it scrolls, so
         // the question and its buttons stay in the window.
@@ -1900,11 +1909,11 @@ mod tests {
 
     /// A question on screen, and the answer once one is given.
     fn question(shown: &[&str], kind: Kind) -> Harness<'static, Option<Answer>> {
-        let shown: Vec<String> = shown.iter().map(|line| line.to_string()).collect();
+        let asked = runner::tests::standalone(shown, kind);
         let mut typed = String::new();
         let mut harness = crate::theme::harness().build_ui_state(
             move |ui, answer: &mut Option<Answer>| {
-                if let Some(given) = dialog(ui.ctx(), &shown, &kind, &mut typed) {
+                if let Some(given) = dialog(ui.ctx(), &asked, &mut typed) {
                     *answer = Some(given);
                 }
             },
@@ -1945,6 +1954,51 @@ mod tests {
             ended(&mut first, &mut dialogs);
             ended(&mut second, &mut dialogs);
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn each_question_is_its_own_modal() {
+        let first = runner::tests::standalone(&[], Kind::Pause);
+        let second = runner::tests::standalone(&[], Kind::Pause);
+        assert_ne!(modal_id(&first), modal_id(&second), "a follow-on question gets a fresh modal");
+        assert_eq!(modal_id(&first), modal_id(&first), "an open question keeps its modal");
+    }
+
+    #[test]
+    fn a_follow_on_question_opens_where_its_own_content_puts_it() {
+        // The second question is much taller than the first. Drawn in the first question's modal,
+        // it would appear at the first one's place and shift as its height changes; in its own
+        // modal it is where it stays from the first frame it is shown.
+        let lines: Vec<String> = (1..=40).map(|n| format!("Line {n} reported before the question.")).collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let first = runner::tests::standalone(&["A short question."], Kind::Confirm("First?".into()));
+        let second = runner::tests::standalone(&refs, Kind::Confirm("Second?".into()));
+        let mut harness = crate::theme::harness().build_ui_state(
+            move |ui, dialogs: &mut Dialogs| {
+                let answer = match dialogs.front_mut() {
+                    Some((question, typed)) => dialog(ui.ctx(), question, typed),
+                    None => None,
+                };
+                if let Some(answer) = answer {
+                    dialogs.pop_front().unwrap().0.answer(answer);
+                }
+            },
+            Dialogs::from([(first, String::new()), (second, String::new())]),
+        );
+        harness.set_size(egui::vec2(720.0, 420.0));
+        harness.run();
+        harness.get_by_label("Yes").click();
+        harness.run(); // the first question is answered and gone
+        harness.run(); // the follow-on question, first frame
+        harness.get_by_label("Second?");
+        let place = |harness: &Harness<'_, Dialogs>| harness.get_by_label("No").rect();
+        let first_frame = place(&harness);
+        harness.run();
+        assert_eq!(place(&harness), first_frame, "the follow-on dialog must not shift");
+        for button in ["No", "Yes"] {
+            let rect = harness.get_by_label(button).rect();
+            assert!(rect.top() >= 0.0 && rect.bottom() <= 420.0, "{button} is out of the window: {rect:?}");
         }
     }
 
