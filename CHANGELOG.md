@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- When `cmail forward --save` has to wait for another program that is saving
+  the configuration, cmail now says so before it waits (#133). The test of that
+  save no longer depends on how fast the machine is.
+
 - The Send as screen shows Google's January 2027 notice in every state (#177).
   When the guide cannot load — a missing or incomplete configuration file — the
   screen still shows the notice that Google removes third-party "Send as"

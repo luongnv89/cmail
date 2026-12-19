@@ -186,20 +186,20 @@ fn a_save_keeps_what_another_program_saved_while_it_waited() {
     // Another program holds the lock, as one that is about to save.
     let other = std::fs::File::open(path.parent().unwrap()).unwrap();
     assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let (waits, waiting) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let save = scope.spawn(|| {
-            forward(&fixture, Action::Save("work@example.org".into()), &Scripted::new([])).unwrap();
+            let prompts = Waits { scripted: Scripted::new([]), waits };
+            forward(&fixture, Action::Save("work@example.org".into()), &prompts).unwrap();
         });
-        // The zone, its rules and its inboxes: the save comes right after these.
-        while fixture.requests() < 4 {
-            assert!(!save.is_finished(), "it did not get as far as saving");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Wait for the save to say it is waiting for the lock, not for a fixed time.
+        let wait = waiting.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(wait.is_ok_and(|text| text.contains("waiting for another program")), "it did not wait for the lock");
         assert!(!save.is_finished() && fixture.config() == CONFIG, "it saved without the lock: {}", fixture.config());
         let saved = format!("{CONFIG}NOTIFY_FROM=alerts\nSAVED_INBOXES='hello@example.com:home@example.org'\n");
         std::fs::write(&path, saved).unwrap();
         drop(other);
+        save.join().unwrap();
     });
     let config = fixture.config();
     let inboxes = "SAVED_INBOXES='hello@example.com:home@example.org,owner@example.net,work@example.org'\n";
