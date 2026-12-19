@@ -9,7 +9,9 @@
 //! screen: without it the core would save a pasted token before it shows anything.
 //!
 //! A test message is sent as `cmail notify› sends it, which asks nothing. Once it has been sent, the
-//! screen gives the crontab command that sends the same message, to copy.
+//! screen gives the crontab command that sends the same message, to copy. A message that cannot be
+//! scheduled as typed — a line break in it, or a backslash right before a % — gets no command, and
+//! the screen says why and what to change.
 
 use crate::addresses::program;
 use crate::runner::{describe, AppWords, Operation, Question, Workers};
@@ -94,22 +96,39 @@ impl Message {
     }
 }
 
-/// The crontab command that sends `message› as the screen sent it, through the file at `path›; None
-/// when a line break in it would end the crontab line. `cmail› is the program cron runs: give its
-/// full path, because cron runs with a short PATH. The file is always named, because cron does not
-/// set XDG_CONFIG_HOME, and every % is escaped, because cron turns an unescaped one into a line break.
-/// The caller gives `path` absolute: cron would read a relative one from HOME, not from where the app ran.
-pub fn cron(cmail: &str, path: &Path, message: &Message) -> Option<String> {
+/// Why no crontab command is offered for a message with a line break in it: cron would read the
+/// rest of the line as standard input, not as part of the command.
+const CRON_LINE_BREAK: &str =
+    "a line break in the message would end the crontab line; remove it and send again to get a cron command";
+
+/// Why no crontab command is offered for a message with a backslash right before a %: cron versions
+/// disagree on whether that % is still escaped, which no offline test can settle, so no command is
+/// offered rather than one that may send something other than the message typed.
+const CRON_BACKSLASH_PERCENT: &str =
+    "a backslash right before % cannot be escaped reliably in crontab; remove the backslash or the % and send again to get a cron command";
+
+/// The crontab command that sends `message› as the screen sent it, through the file at `path›, or
+/// why none is offered. `cmail› is the program cron runs: give its full path, because cron runs
+/// with a short PATH. The file is always named, because cron does not set XDG_CONFIG_HOME, and
+/// every % is escaped, because cron turns an unescaped one into a line break. A message with a line
+/// break, or with a backslash right before a %, is declined with the reason instead: a line break
+/// would end the crontab line, and cron versions disagree on whether a backslash before % leaves
+/// the % escaped. The caller gives `path` absolute: cron would read a relative one from HOME, not
+/// from where the app ran.
+pub fn cron(cmail: &str, path: &Path, message: &Message) -> std::result::Result<String, &'static str> {
     let mut words = vec![cmail.to_string(), "--config".into(), path.display().to_string()];
     words.extend(message.args());
     if words.iter().any(|word| word.contains(['\n', '\r'])) {
-        return None;
+        return Err(CRON_LINE_BREAK);
+    }
+    if words.iter().any(|word| word.contains("\\%")) {
+        return Err(CRON_BACKSLASH_PERCENT);
     }
     let plain = |word: &str| {
         !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-./:@=+,".contains(&byte))
     };
     let words: Vec<String> = words.iter().map(|word| if plain(word) { word.clone() } else { quoted(word) }).collect();
-    Some(words.join(" ").replace('%', "\\%"))
+    Ok(words.join(" ").replace('%', "\\%"))
 }
 
 /// The read-only plan for `dmarc›, as `cmail sending enable --dry-run --dmarc NAME› makes it.
@@ -208,6 +227,8 @@ pub struct Page {
     /// The crontab command that sends the last message sent again, and whether it names cmail by
     /// its full path.
     cron: Option<(String, bool)>,
+    /// Why no crontab command is offered for the last message sent, when none is.
+    cron_declined: Option<&'static str>,
     copied: bool,
     /// The button that started the last enable or send.
     pressed: Option<&'static str>,
@@ -293,11 +314,21 @@ impl Page {
                         Some(found) => (found.display().to_string(), true),
                         None => ("cmail".to_string(), false),
                     };
-                    let line = outgoing.and_then(|(message, path)| {
+                    if let Some((message, path)) = outgoing {
                         let path = std::path::absolute(&path).unwrap_or(path);
-                        cron(&cmail, &path, &message)
-                    });
-                    self.cron = line.map(|line| (line, full));
+                        match cron(&cmail, &path, &message) {
+                            Ok(line) => {
+                                self.cron = Some((line, full));
+                                self.cron_declined = None;
+                            }
+                            Err(reason) => {
+                                self.cron = None;
+                                self.cron_declined = Some(reason);
+                            }
+                        }
+                    } else {
+                        self.cron = None;
+                    }
                 }
                 Err(error) => lines.insert(0, format!("Not sent: {}", describe(&error))),
             }
@@ -320,7 +351,8 @@ impl Page {
                 self.enabling = Some(Operation::start(workers, window, move |ctx| enable(ctx, path, dmarc)));
             }
             Asked::Send => {
-                (self.sent, self.cron, self.copied, self.pressed) = (None, None, false, Some(SEND));
+                (self.sent, self.cron, self.cron_declined, self.copied, self.pressed) =
+                    (None, None, None, false, Some(SEND));
                 let message = self.message.clone();
                 self.outgoing = Some((message.clone(), path.clone()));
                 self.sending = Some(Operation::start(workers, window, move |ctx| notify(ctx, path, message)));
@@ -337,7 +369,7 @@ impl Page {
         let mut asked = None;
         let (busy, writing) = (self.busy(), self.writing());
         let ended = self.pressed.filter(|_| self.ended);
-        let Page { plan, choice, planned, enabled, message, sent, cron, copied, .. } = self;
+        let Page { plan, choice, planned, enabled, message, sent, cron, cron_declined, copied, .. } = self;
         let reload = crate::screen(
             ui,
             plan.as_ref().unwrap_or(&State::Loading),
@@ -346,8 +378,19 @@ impl Page {
             |plan| (heading(plan), summary(plan)),
             |ui, plan| {
                 egui::ScrollArea::both().show(ui, |ui| {
-                    let mut form =
-                        Form { choice, planned: *planned, enabled, message, sent, cron, copied, busy, writing, ended };
+                    let mut form = Form {
+                        choice,
+                        planned: *planned,
+                        enabled,
+                        message,
+                        sent,
+                        cron,
+                        cron_declined,
+                        copied,
+                        busy,
+                        writing,
+                        ended,
+                    };
                     asked = form.view(ui, plan);
                     // Page Up, Page Down, Home, End, Left and Right, unless a text field has the keyboard.
                     crate::scroll_with_keys(ui);
@@ -373,6 +416,8 @@ struct Form<'a> {
     message: &'a mut Message,
     sent: &'a Option<Vec<String>>,
     cron: &'a Option<(String, bool)>,
+    /// Why no crontab command is offered for the last message sent, when none is.
+    cron_declined: &'a Option<&'static str>,
     copied: &'a mut bool,
     busy: bool,
     /// Enabling or sending.
@@ -475,6 +520,10 @@ impl Form<'_> {
             if *self.copied {
                 live(ui, "Copied.");
             }
+        } else if let Some(reason) = self.cron_declined {
+            ui.add_space(8.0);
+            let why = live(ui, &format!("This message cannot be scheduled as typed: {reason}."));
+            shown = shown.union(why.rect);
         }
         if self.ended == Some(SEND) {
             reveal(ui, shown);
@@ -758,23 +807,27 @@ pub mod tests {
             from: "alerts".into(),
         };
         assert_eq!(
-            cron("/usr/local/bin/cmail", path, &message).as_deref(),
-            Some(
-                r"/usr/local/bin/cmail --config '/home/me/My mail/it'\''s.env' notify --subject 'Disk 90\% full' --from alerts 'it'\''s done'"
+            cron("/usr/local/bin/cmail", path, &message),
+            Ok(
+                r"/usr/local/bin/cmail --config '/home/me/My mail/it'\''s.env' notify --subject 'Disk 90\% full' --from alerts 'it'\''s done'".to_string()
             )
         );
         let message = Message { text: "-1 day".into(), ..Message::default() };
         assert_eq!(
-            cron("cmail", Path::new("/c.env"), &message).as_deref(),
-            Some("cmail --config /c.env notify --subject 'cmail test' -- '-1 day'")
+            cron("cmail", Path::new("/c.env"), &message),
+            Ok("cmail --config /c.env notify --subject 'cmail test' -- '-1 day'".to_string())
         );
         let message = Message { subject: "-1 day".into(), from: "--to".into(), ..Message::default() };
         assert_eq!(
-            cron("cmail", Path::new("/c.env"), &message).as_deref(),
-            Some("cmail --config /c.env notify '--subject=-1 day' --from=--to 'it works'")
+            cron("cmail", Path::new("/c.env"), &message),
+            Ok("cmail --config /c.env notify '--subject=-1 day' --from=--to 'it works'".to_string())
         );
         let message = Message { text: "two\nlines".into(), ..Message::default() };
-        assert_eq!(cron("cmail", Path::new("/c.env"), &message), None, "a line break would end the crontab line");
+        assert_eq!(
+            cron("cmail", Path::new("/c.env"), &message),
+            Err(CRON_LINE_BREAK),
+            "a line break would end the crontab line"
+        );
     }
 
     #[test]
@@ -1109,6 +1162,44 @@ pub mod tests {
         announced(&window, "Not sent: the recipient must be an email address such as you@example.net");
         assert!(window.state().page.cron.is_none());
         assert_eq!(writes(&window.state().requests), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_message_with_a_backslash_before_a_percent_is_declined_with_the_reason() {
+        // The general rule, on varied inputs: any backslash right before a % declines the command,
+        // in the message text or in another field.
+        for text in [r"Disk 90\% full", r"\%", r"a\%b", r"100\%"] {
+            let message = Message { text: text.into(), ..Message::default() };
+            assert_eq!(cron("cmail", Path::new("/c.env"), &message), Err(CRON_BACKSLASH_PERCENT), "{text}");
+        }
+        let message = Message { subject: r"90\%".into(), ..Message::default() };
+        assert_eq!(cron("cmail", Path::new("/c.env"), &message), Err(CRON_BACKSLASH_PERCENT));
+        // A % with no backslash before it still gets a command, escaped for cron.
+        let message = Message { text: "Disk 90% full".into(), ..Message::default() };
+        assert!(cron("cmail", Path::new("/c.env"), &message).is_ok(), "a plain % is escaped and offered");
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_scheduled_says_why_and_offers_no_cron_command() {
+        let mut window = open(vec![missing()]);
+        window.state_mut().page.message.text = "two\nlines".into();
+        window.run();
+        press(&mut window, SEND);
+        announced(&window, "Sent (message_id m1) to owner@example.net");
+        assert!(window.state().page.cron.is_none());
+        announced(&window, &format!("This message cannot be scheduled as typed: {CRON_LINE_BREAK}."));
+    }
+
+    #[test]
+    fn the_declined_cron_command_reason_is_read_out() {
+        let plan = read_plan(true, Dmarc::Auto);
+        let window = shown(Page {
+            plan: Some(State::Loaded(plan)),
+            cron_declined: Some(CRON_BACKSLASH_PERCENT),
+            ..Page::default()
+        });
+        let text = format!("This message cannot be scheduled as typed: {CRON_BACKSLASH_PERCENT}.");
+        assert_eq!(window.get_by_label(&text).accesskit_node().live(), Live::Polite, "{text}");
     }
 
     #[test]

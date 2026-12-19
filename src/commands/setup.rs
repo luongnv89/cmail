@@ -61,6 +61,8 @@ pub fn overrides(domain: Option<String>, args: &SetupArgs) -> Overrides {
         addresses: args.addresses.clone(),
         registrar: args.registrar.map(|r| r.as_str().to_string()),
         token: None,
+        godaddy_env: None,
+        godaddy_pat: None,
     }
 }
 

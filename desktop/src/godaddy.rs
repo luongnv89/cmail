@@ -54,8 +54,8 @@ mod tests {
     use crate::runner::tests::done;
     use crate::runner::{Kind, Operation, Workers};
     use crate::setup::tests::{open_with, press, settle_until, shown, type_into, writes, Window};
-    use crate::setup::{CANCEL, CONTINUE, GODADDY, START};
-    use crate::tests::TempDir;
+    use crate::setup::{CANCEL, CANCEL_CHOOSE, CONTINUE, GODADDY, START};
+    use crate::tests::{tree_text, TempDir};
     use cmail::error::Error;
     use eframe::egui;
     use eframe::egui::accesskit::Role;
@@ -86,6 +86,27 @@ esac
 "#;
 
     const BUY: &str = "attempt registration via gddy now? (charges your GoDaddy account)";
+
+    /// The fake that remembers each environment signed in to, so a later run reuses the login
+    /// instead of signing in again.
+    const GDDY_REMEMBERS: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.log"
+case "$1 $2" in
+  'auth status')
+    json=
+    for f in "$0".logged-*; do
+      [ -e "$f" ] || continue
+      json="$json{\"env\":\"${f##*.logged-}\",\"expired\":false},"
+    done
+    echo "{\"data\":[${json%,}]}"
+    ;;
+  'auth login') : > "$0.logged-$4"; echo 'Opening https://sso.godaddy.example/authorize in your browser' >&2 ;;
+  'domain list') echo '{"data":[{"domain":"example.com"}]}' ;;
+  'domain get') echo '{"data":{"nameServers":["ns1.registrar.example","ns2.registrar.example"]}}' ;;
+  'domain nameservers') ;;
+  *) exit 99 ;;
+esac
+"#;
     const APPROVE: &str =
         "purchase example.com at the quoted price, including fees, and accept the displayed agreements?";
     const CURRENT: &str = r#"current nameservers: ["ns1.registrar.example","ns2.registrar.example"]"#;
@@ -253,6 +274,52 @@ esac
     }
 
     #[test]
+    fn a_domain_chosen_in_one_environment_is_set_up_in_it_without_a_second_sign_in() {
+        let directory = TempDir::new();
+        // The app's file holds the ote environment; the domain's own file, which Start setup reads,
+        // holds prod, so the two disagree unless the run carries the environment it was chosen with.
+        let config = directory.config("GDDY_ENV=ote\n");
+        let own = directory.0.join("domains").join("example.com.env");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "GDDY_ENV=prod\n").unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (mut window, gddy) = opened(&directory, &config);
+        std::fs::write(&gddy, GDDY_REMEMBERS).unwrap();
+        std::fs::set_permissions(&gddy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        window.get_by_label(GODADDY).click();
+        window.run();
+        press(&mut window, CHOOSE);
+        reply(&mut window, "example.com");
+        window.get_by_label("GoDaddy domain chosen: example.com");
+        assert_eq!(domain(&window), "example.com");
+
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, START);
+        window.get_by_label(&format!("Set up example.com with {}?", own.display()));
+        reply(&mut window, "Yes");
+        assert_eq!(asked(&window), Kind::Confirm("apply nameserver change".into()));
+        reply(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+
+        let calls = calls(&gddy);
+        assert_eq!(
+            calls.iter().filter(|call| call.starts_with("auth login")).count(),
+            1,
+            "the first sign-in is reused, not repeated: {calls:?}"
+        );
+        assert!(
+            calls.iter().filter(|call| call.contains("--env")).all(|call| call.contains("--env ote")),
+            "every call uses the environment the domain was chosen in: {calls:?}"
+        );
+        let saved = Config::saved(own.clone()).unwrap();
+        assert_eq!(saved.get("GDDY_ENV"), "ote", "the domain's file is saved with the chosen environment");
+        assert_eq!(saved.get("GDDY_PAT"), "", "and with the chosen file's empty token");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "GDDY_ENV=ote\n", "the app's file is not changed");
+    }
+
+    #[test]
     fn buying_a_domain_requires_typing_its_name() {
         let directory = TempDir::new();
         let config = directory.0.join("config.env");
@@ -307,6 +374,27 @@ esac
         settle_until(&mut window, |window| !window.wizard.busy());
         window.get_by_label("No GoDaddy domain chosen: cancelled — no domain was chosen and nothing was bought");
         assert!(window.get_by_label(CHOOSE).is_focused(), "the button pressed gets the focus back");
+    }
+
+    #[test]
+    fn while_a_domain_is_being_chosen_the_screen_words_the_choice_not_setup() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, _) = opened(&directory, &config);
+        window.get_by_label(GODADDY).click();
+        window.run();
+        press(&mut window, CHOOSE);
+        // The choice question is open, so the operation still runs and the busy block is drawn.
+        assert!(matches!(asked(&window), Kind::Choose { .. }), "{:?}", asked(&window));
+        // While a GoDaddy domain is being chosen, the screen does not say setup is running.
+        assert!(shown(&window, "The form is off until the domain choice ends."));
+        assert!(!shown(&window, "The form is off until setup ends."), "{}", tree_text(&window).join("\n"));
+        // The stop button names the choice, not setup.
+        window.get_by_label(CANCEL_CHOOSE);
+        assert_eq!(window.query_all_by_label(CANCEL).count(), 0, "no Cancel setup button while choosing");
+        reply(&mut window, "Cancel");
+        settle_until(&mut window, |window| !window.wizard.busy());
+        window.get_by_label("No GoDaddy domain chosen: cancelled — no domain was chosen and nothing was bought");
     }
 
     #[test]
