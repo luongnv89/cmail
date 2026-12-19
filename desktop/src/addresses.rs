@@ -805,6 +805,33 @@ mod tests {
         assert!(window.get_by_label(heading).rect().top() > row.top(), "narrow: the panel must stack under the table");
         let status = window.get_by_label("Status").rect();
         assert!(status.right() <= 500.0, "the Status column must stay in the window: {status:?}");
+        // Narrower still, the columns overflow the table, and the keyboard still reaches every header.
+        window.set_size(egui::vec2(360.0, 800.0));
+        window.run();
+        // The panel's combo shares the "Address" label with the first column header, so each header
+        // is read inside the Addresses table, where its label is unique.
+        let header = |window: &Harness<'_, (State<Listing>, Panel)>, text: &str| {
+            window.get_by_role_and_label(Role::Table, "Addresses").get_by_label(text).rect()
+        };
+        let in_view = |rect: egui::Rect| rect.left() >= 8.0 && rect.right() <= 352.0;
+        let first = header(&window, "Address");
+        assert!(in_view(first), "the Address column header must start in view: {first:?}");
+        let status = header(&window, "Status");
+        assert!(!in_view(status), "at 360pt the table must be too narrow for every column: {status:?}");
+        window.key_press(egui::Key::ArrowRight);
+        window.run();
+        for text in ["Forwards to", "Status"] {
+            let rect = header(&window, text);
+            assert!(in_view(rect), "Right must bring the {text} column header into view: {rect:?}");
+        }
+        window.key_press(egui::Key::ArrowLeft);
+        window.run();
+        let back = header(&window, "Address");
+        assert_eq!(back.left(), first.left(), "Left must scroll back to the first column");
+        assert!(in_view(back), "Left must bring the Address column header back into view: {back:?}");
+        // Back to the narrow width, where the panel's controls stay reachable by keyboard.
+        window.set_size(egui::vec2(500.0, 800.0));
+        window.run();
         // The panel's controls stay reachable by keyboard at the narrow width.
         window.get_by_role(Role::ComboBox).click();
         window.run();
