@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- On the Setup screen, a saved token chosen for another domain is now kept
+  while the domain name is being edited (#179). Editing the domain used to
+  clear the choice silently whenever the name was briefly invalid mid-edit,
+  switching back to "Enter a new token" without a word; the choice now stays
+  until the domain is valid again, and when it has to be dropped — the saved
+  token is no longer offered for the domain — the screen says why. A token
+  typed before a saved one is chosen is cleared, so it is not used instead of
+  the chosen one.
+
 - A GoDaddy domain chosen on the Setup screen is now set up in the same
   environment and with the same token it was chosen in (#186). Choosing reads
   them from the app's file, and Start setup used to read them from the domain's
