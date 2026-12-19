@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Sending screen explains itself when a test message gets no crontab command
+  (#170). A message with a line break in it, or with a backslash right before a `%`,
+  is not offered a command cron could cut short: the screen says the message cannot
+  be scheduled as typed, why, and what to change.
+
 - On the Setup screen, choosing a GoDaddy domain no longer reads as a setup run
   (#187). While the choice runs, the form used to say it was off until setup
   ended and the stop button said Cancel setup; the form now says it is off until

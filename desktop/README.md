@@ -35,7 +35,9 @@ terminal can also create one. **Send test message** sends a message as `cmail no
 does, and then shows the crontab command that sends it again, with **Copy cron
 command**. That command names `cmail` by its full path when the app finds it on its
 `PATH`, always names the configuration file, and escapes `%`, because cron runs with
-a short `PATH`, no `XDG_CONFIG_HOME`, and turns `%` into a line break. It is part of
+a short `PATH`, no `XDG_CONFIG_HOME`, and turns `%` into a line break. A message that
+cannot be scheduled as typed — a line break in it, or a backslash right before a `%` —
+gets no command, and the screen says why and what to change. It is part of
 v0.8.0 (#73) and is not released yet.
 **Send as** shows the steps of `cmail send-as` as a checklist to tick, for sending from
 your custom address in Gmail, with the pages to open and what to do when a step is
