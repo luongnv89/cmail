@@ -35,6 +35,7 @@ use inboxes::Inboxes;
 use list::Listing;
 use runner::{Answer, Kind, Message, Operation, Question, Workers};
 use settings::Settings;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -170,6 +171,11 @@ impl Screen {
 /// How a --screenshot run ended; None until it has.
 type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
 
+/// The questions waiting for an answer, oldest first: the front one is on screen, and one that
+/// arrives while another is open waits its turn instead of replacing it, so no question is
+/// lost and counted as no. Each holds what has been typed into it.
+pub type Dialogs = VecDeque<(Question, String)>;
+
 struct App {
     config: PathBuf,
     header: Header,
@@ -207,8 +213,8 @@ struct App {
     ticks: send_as::Ticks,
     /// Pending domains read again in the background, and the banner of those that became active.
     recheck: recheck::Recheck,
-    /// The question on screen and what has been typed into it.
-    dialog: Option<(Question, String)>,
+    /// The questions waiting for an answer; the front one is on screen.
+    dialog: Dialogs,
     workers: Workers,
     /// Taken when the screenshot is requested.
     screenshot: Option<PathBuf>,
@@ -249,7 +255,7 @@ impl App {
             loading_send_as: None,
             ticks: send_as::Ticks::default(),
             recheck: recheck::Recheck::new(),
-            dialog: None,
+            dialog: Dialogs::new(),
             workers,
             screenshot,
             outcome,
@@ -368,24 +374,21 @@ impl App {
 }
 
 /// How `operation` ended, once it has: its value, or the error and the lines it reported. A question
-/// it asks goes to the dialog.
-fn finished<T>(
-    operation: &mut Option<Operation<T>>,
-    dialog: &mut Option<(Question, String)>,
-) -> Option<Result<T, String>> {
+/// it asks joins the dialogs waiting.
+fn finished<T>(operation: &mut Option<Operation<T>>, dialog: &mut Dialogs) -> Option<Result<T, String>> {
     let (answer, lines) = ended(operation, dialog)?;
     Some(answer.map_err(|error| std::iter::once(runner::describe(&error)).chain(lines).collect::<Vec<_>>().join("\n")))
 }
 
 /// How `operation` ended, once it has, and the lines it reported after its last question, kept
-/// whether it failed or not. A question it asks goes to the dialog.
+/// whether it failed or not. A question it asks joins the dialogs waiting.
 fn ended<T>(
     operation: &mut Option<Operation<T>>,
-    dialog: &mut Option<(Question, String)>,
+    dialog: &mut Dialogs,
 ) -> Option<(cmail::error::Result<T>, Vec<String>)> {
     let ended = match operation.as_ref().and_then(Operation::poll)? {
         Message::Ask(question) => {
-            *dialog = Some((question, String::new()));
+            dialog.push_back((question, String::new()));
             return None;
         }
         Message::Done(answer, lines) => (answer, lines),
@@ -591,24 +594,24 @@ impl eframe::App for App {
                 Screen::SendAs => self.load_send_as(ui.ctx()),
             }
         }
-        // One change at a time: there is one dialog for its question.
+        // One change at a time: the settings load again once it ends.
         if let Some(action) = change.filter(|_| self.loading_settings.is_none()) {
             self.change_settings(ui.ctx(), action);
         }
-        let answer = match &mut self.dialog {
+        let answer = match self.dialog.front_mut() {
             Some((question, typed)) => dialog(ui.ctx(), &question.shown, &question.kind, typed),
             None => None,
         };
         if let Some(answer) = answer {
-            if let Some((question, _)) = self.dialog.take() {
+            if let Some((question, _)) = self.dialog.pop_front() {
                 question.answer(answer);
             }
         }
     }
 
-    /// Answer an open question no and stop the waits, before `main` waits for approved writes.
+    /// Answer every open question no and stop the waits, before `main` waits for approved writes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.dialog = None;
+        self.dialog.clear();
         self.loading = None;
         self.loading_inboxes = None;
         self.panel = addresses::Panel::default();
@@ -1909,6 +1912,40 @@ mod tests {
         );
         harness.run();
         harness
+    }
+
+    #[test]
+    fn a_question_asked_while_another_is_open_waits_its_turn() {
+        let (ctx, workers) = (egui::Context::default(), Workers::default());
+        let asking = |question: &'static str| {
+            Some(Operation::start(&workers, &ctx, move |ctx| {
+                ctx.prompts.confirm(question);
+                Ok(())
+            }))
+        };
+        let (mut first, mut second) = (asking("First?"), asking("Second?"));
+        let mut dialogs = Dialogs::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Both operations ask in the same frame: the second waits instead of replacing the first.
+        while dialogs.len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "the questions never arrived");
+            ended(&mut first, &mut dialogs);
+            ended(&mut second, &mut dialogs);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let kind = |dialogs: &Dialogs| dialogs.front().map(|(question, _)| question.kind.clone());
+        assert_eq!(kind(&dialogs), Some(Kind::Confirm("First?".into())), "the first question stays on screen");
+        // Answering the open question shows the one that waited, and both operations end.
+        dialogs.pop_front().unwrap().0.answer(Answer::No);
+        assert_eq!(kind(&dialogs), Some(Kind::Confirm("Second?".into())));
+        dialogs.pop_front().unwrap().0.answer(Answer::No);
+        assert!(dialogs.is_empty());
+        while first.is_some() || second.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the operations never ended");
+            ended(&mut first, &mut dialogs);
+            ended(&mut second, &mut dialogs);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! is shown in the table but not changed.
 
 use crate::list::{self, Listing};
-use crate::runner::{describe, Operation, Question, Workers};
+use crate::runner::{describe, Operation, Workers};
 use crate::State;
 use cmail::config;
 use cmail::context::Context;
@@ -74,8 +74,8 @@ impl Panel {
     }
 
     /// The addresses as they are after a change, once one has been made. A question the change
-    /// asks goes to the dialog.
-    pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) -> Option<Listing> {
+    /// asks joins the dialogs waiting.
+    pub fn finished(&mut self, dialog: &mut crate::Dialogs) -> Option<Listing> {
         let (answer, mut lines) = crate::ended(&mut self.running, dialog)?;
         self.ended = true;
         let (outcome, listing) = match answer {
@@ -301,11 +301,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    /// The Addresses screen as the app drives it, with its dialog, over a loopback Cloudflare.
+    /// The Addresses screen as the app drives it, with its dialogs, over a loopback Cloudflare.
     struct Window {
         state: State<Listing>,
         panel: Panel,
-        dialog: Option<(Question, String)>,
+        dialog: crate::Dialogs,
         workers: Workers,
         path: PathBuf,
         requests: Arc<Mutex<Vec<String>>>,
@@ -374,7 +374,7 @@ mod tests {
         let window = Window {
             state: State::Loaded(listing),
             panel: Panel::default(),
-            dialog: None,
+            dialog: crate::Dialogs::new(),
             workers: Workers::default(),
             path,
             requests,
@@ -390,12 +390,12 @@ mod tests {
                 if let Some(change) = change {
                     window.panel.start(&window.workers, ui.ctx(), window.path.clone(), change);
                 }
-                let answer = match &mut window.dialog {
+                let answer = match window.dialog.front_mut() {
                     Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
                     None => None,
                 };
                 if let Some(answer) = answer {
-                    if let Some((question, _)) = window.dialog.take() {
+                    if let Some((question, _)) = window.dialog.pop_front() {
                         question.answer(answer);
                     }
                 }
@@ -415,7 +415,7 @@ mod tests {
         loop {
             let settled = window.run_ok().is_some();
             let state = window.state();
-            if settled && (state.dialog.is_some() || state.panel.running.is_none()) {
+            if settled && (!state.dialog.is_empty() || state.panel.running.is_none()) {
                 return;
             }
             assert!(Instant::now() < deadline, "the change neither asked nor ended, or the window never settled");
@@ -653,7 +653,7 @@ mod tests {
         let mut window = open(&[], "new@example.net");
         choose(&mut window, "hello@example.com", "pending@example.org");
         press(&mut window, CHANGE);
-        assert!(window.state().dialog.is_none(), "nothing to ask");
+        assert!(window.state().dialog.is_empty(), "nothing to ask");
         announced(
             &window,
             "Not changed: pending@example.org is registered but not verified yet — click the Cloudflare verification link in \
