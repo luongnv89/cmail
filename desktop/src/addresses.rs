@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn the_arrow_and_page_keys_do_not_scroll_the_table_while_the_inbox_field_has_focus() {
+    fn the_navigation_keys_do_not_scroll_the_table_while_the_inbox_field_has_focus() {
         let mut listing = list::tests::parse(list::tests::SAMPLE);
         let row = |n| list::Row { address: format!("a{n}@example.com"), target: "drop".into(), enabled: true };
         listing.rows = (0..60).map(row).collect();
@@ -762,8 +762,18 @@ mod tests {
         window.run();
         window.get_by_role(Role::TextInput).focus();
         window.run();
+        // Type an inbox, so the keys must move its text cursor and leave the text intact.
+        window.get_by_role(Role::TextInput).type_text("owner@example");
+        window.run();
+        let value = |window: &Harness<'_, (State<Listing>, Panel)>| {
+            window.get_by_role(Role::TextInput).accesskit_node().value().unwrap_or_default().to_string()
+        };
+        let text = value(&window);
+        assert_eq!(text, "owner@example");
         let top = window.get_by_label("a0@example.com").rect().top();
-        for key in [egui::Key::ArrowDown, egui::Key::PageDown] {
+        for key in
+            [egui::Key::ArrowDown, egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::End, egui::Key::PageDown]
+        {
             window.key_press(key);
             window.run();
             assert_eq!(
@@ -771,6 +781,7 @@ mod tests {
                 top,
                 "{key:?} must move the text cursor, not scroll the table, while the field has focus"
             );
+            assert_eq!(value(&window), text, "{key:?} must leave the typed inbox intact");
         }
         // Once no field has the focus the same key does scroll, so the guard is what stops it.
         window.key_press(egui::Key::Escape);
