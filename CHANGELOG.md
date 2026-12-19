@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- On the Setup screen, choosing a GoDaddy domain no longer reads as a setup run
+  (#187). While the choice runs, the form used to say it was off until setup
+  ended and the stop button said Cancel setup; the form now says it is off until
+  the domain choice ends, and the button says Cancel choosing the domain.
+  Preview and setup runs keep their current words.
+
 - On the Setup screen, a saved token chosen for another domain is now kept
   while the domain name is being edited (#179). Editing the domain used to
   clear the choice silently whenever the name was briefly invalid mid-edit,
