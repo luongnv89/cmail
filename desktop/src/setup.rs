@@ -514,13 +514,24 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
 /// those domains only. Typing a new one is the default, as a token for each domain is safer.
 fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&Target>) {
     let offered = target.map_or_else(Vec::new, |target| saved_tokens(config, &target.path));
-    if wizard.reuse.as_ref().is_some_and(|source| !offered.iter().any(|shared| shared.path == *source)) {
-        wizard.reuse = None; // that file is no longer offered for this domain
+    // Drop a chosen saved token only when the domain is valid and that file is no longer offered
+    // for it. While the domain is being edited (target is None), the choice stays; when it is
+    // dropped, the screen says why rather than silently switching back to a typed token.
+    if target.is_some()
+        && wizard.reuse.as_ref().is_some_and(|source| !offered.iter().any(|shared| shared.path == *source))
+    {
+        wizard.reuse = None;
+        wizard.problem = Some(TOKEN_GONE.to_string());
     }
     if !offered.is_empty() {
+        let previous = wizard.reuse.clone();
         ui.radio_value(&mut wizard.reuse, None, NEW_TOKEN);
         for shared in &offered {
             ui.radio_value(&mut wizard.reuse, Some(shared.path.clone()), shared.label());
+        }
+        // A typed token is not used once a saved one is chosen; clear it so it is not kept.
+        if previous != wizard.reuse && wizard.reuse.is_some() {
+            wizard.token.clear();
         }
     }
     if wizard.reuse.is_none() {
@@ -1023,6 +1034,45 @@ pub mod tests {
         press(&mut window, START);
         window.get_by_label(TOKEN_NEEDED);
         assert_eq!(requests(&window), Vec::new());
+    }
+
+    #[test]
+    fn a_chosen_saved_token_survives_editing_the_domain() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let mut window = open(&config, "active");
+        window.set_size(egui::vec2(720.0, 600.0));
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+
+        // A typed token is cleared once a saved one is chosen: the saved token is used, not the typed one.
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "typed-before-choosing");
+        window.get_by_label("Use the token saved for other.example").click();
+        window.run();
+        assert_eq!(window.state().wizard.reuse.as_deref(), Some(config.as_path()));
+        assert_eq!(window.state().wizard.token, "", "the typed token is cleared when a saved one is chosen");
+
+        // Editing the domain through a briefly invalid value keeps the choice.
+        type_into(&mut window, Role::TextInput, "Domain", "example.");
+        window.run();
+        assert_eq!(
+            window.state().wizard.reuse.as_deref(),
+            Some(config.as_path()),
+            "the choice survives a briefly invalid domain mid-edit"
+        );
+
+        // The domain valid again, the choice is still selected.
+        type_into(&mut window, Role::TextInput, "Domain", "example.com");
+        window.run();
+        assert_eq!(window.state().wizard.reuse.as_deref(), Some(config.as_path()));
+
+        // The saved token removed while the domain stays valid: the choice is dropped and the
+        // screen says why, instead of silently switching back to a typed token.
+        std::fs::write(&config, settings("other.example", "")).unwrap();
+        window.run();
+        assert_eq!(window.state().wizard.reuse, None, "the choice is dropped when the token is gone");
+        assert!(shown(&window, TOKEN_GONE), "the screen says why the choice was dropped");
     }
 
     #[test]
