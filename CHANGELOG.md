@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Sending screen explains itself when a test message gets no crontab command
+  (#170). A message with a line break in it, or with a backslash right before a `%`,
+  is not offered a command cron could cut short: the screen says the message cannot
+  be scheduled as typed, why, and what to change.
+
 - The desktop app has a new look, the website's: black text on white, one gray
   for what is secondary, and green only beside the screen shown. A sidebar groups
   the eight screens by task and names the configuration file and which tokens it
