@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_server import FixtureServer  # noqa: E402
@@ -53,8 +54,15 @@ class CLI(unittest.TestCase):
     def invoke(self, *args, env=None, input=None):
         settings = dict(self.env)
         settings.update(env or {})
-        return subprocess.run([str(BIN), *args], text=True,
-                              input=input, capture_output=True, env=settings, timeout=5)
+        kwargs = dict(text=True, capture_output=True, env=settings, timeout=5)
+        if input is None:
+            # Detach the child from the runner's stdin: a launcher holding it
+            # open (a pty without EOF) would let a reading command block until
+            # the timeout, making the verdict depend on the launch method.
+            kwargs['stdin'] = subprocess.DEVNULL
+        else:
+            kwargs['input'] = input
+        return subprocess.run([str(BIN), *args], **kwargs)
 
     def cloudflare(self):
         self.zone = 'a' * 32
@@ -843,6 +851,22 @@ esac''')
         self.assertIn('requires terminal',result.stderr)
         self.assertEqual(before,self.config.read_bytes())
         self.assertFalse(self.calls.exists())
+
+    def test_invoke_without_input_detaches_the_childs_stdin(self):
+        with mock.patch.object(subprocess,'run',wraps=subprocess.run) as run:
+            result=self.invoke('send-as')
+        self.assertEqual(result.returncode,2,result.stderr)
+        kwargs=run.call_args[1]
+        self.assertIs(kwargs.get('stdin'),subprocess.DEVNULL)
+        self.assertNotIn('input',kwargs)
+
+    def test_invoke_with_input_still_pipes_it(self):
+        with mock.patch.object(subprocess,'run',wraps=subprocess.run) as run:
+            result=self.invoke('config','set','GDDY_PAT','--stdin',input='synthetic-pat\n')
+        self.assertEqual(result.returncode,0,result.stderr)
+        kwargs=run.call_args[1]
+        self.assertEqual(kwargs.get('input'),'synthetic-pat\n')
+        self.assertNotIn('stdin',kwargs)
 
     def test_existing_rule_on_second_page_is_not_recreated(self):
         self.cloudflare()
