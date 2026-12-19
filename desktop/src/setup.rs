@@ -593,6 +593,28 @@ fn progress(ui: &mut egui::Ui, wizard: &Wizard) {
     });
 }
 
+/// The stopped run's next step, worded for the app. Where the app has a screen, field or
+/// button for the action, the advice names it instead of the terminal command `cmail setup`
+/// prints at a terminal, so a stop can be followed without one; a step the app has nothing
+/// for — a dashboard, a registrar, an OS package — keeps the library's words. The step
+/// prefixes mirror `cmail::setup::recovery`, which owns the CLI's wording.
+fn app_next(recovery: &Recovery) -> String {
+    let step = recovery.step.as_str();
+    if step.starts_with("Configuration") {
+        "Next: set the domain, the inbox that receives the mail and the addresses in the form on this screen (a bare domain such as example.com; local parts only, e.g. hello,contact), or any setting on the Settings screen. Keep the config private.".into()
+    } else if step.starts_with("GoDaddy authentication") {
+        "Next: run setup again on this screen — GoDaddy sign-in opens in your browser, where you complete consent. If using a PAT, replace an expired GDDY_PAT on the Settings screen.".into()
+    } else if step.starts_with("Choose domain") {
+        format!("Next: check the domain is in the correct GoDaddy account and environment — {CHOOSE} on this screen lists the account's domains. Check orders before retrying a purchase; type the domain in the form once owned.")
+    } else if step.starts_with("Cloudflare API token") {
+        "Next: create a token at https://dash.cloudflare.com/profile/api-tokens, then type it in the Cloudflare API token field on this screen and run setup again, or set CLOUDFLARE_API_TOKEN on the Settings screen. For network or service errors, fix connectivity before changing the token.".into()
+    } else if step.starts_with("Cloudflare zone:") {
+        "Next: check token Account Resources and Zone Resources at https://dash.cloudflare.com/profile/api-tokens. For account discovery problems, set CF_ACCOUNT_ID from the dashboard on the Settings screen; this does not grant permissions.".into()
+    } else {
+        recovery.next.clone()
+    }
+}
+
 /// What the last preview or run ended with.
 fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
     let Some(outcome) = &wizard.outcome else { return };
@@ -629,7 +651,7 @@ fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
             ui.label(format!("Setup stopped at: {}", recovery.step));
             // A stop the user asked for needs no fix.
             if !matches!(error, Error::Cancelled(_)) {
-                ui.label(&recovery.next);
+                ui.label(app_next(recovery));
             }
             ui.label(recovery.dns);
             ui.label("To go on, run setup again on this screen: every step that is already done is skipped.");
@@ -882,6 +904,71 @@ pub mod tests {
         ));
         assert!(shown(&window, "Wait for propagation (up to 24–48 hours)"));
         assert_eq!(writes(&window), Vec::<String>::new(), "a failed step changes nothing at Cloudflare");
+    }
+
+    /// AC1: the stopped advice words each step with what the app offers and names no terminal
+    /// command the app has a screen for; a step the app has nothing for keeps the library's words.
+    #[test]
+    fn stopped_advice_is_worded_for_the_app_where_it_has_a_screen() {
+        let recovery = |step: &str| Recovery { step: step.into(), next: "Next: library words.".into(), dns: "" };
+        for (step, named) in [
+            ("Configuration", "Settings screen"),
+            ("GoDaddy authentication (prod)", "browser"),
+            ("Choose domain", CHOOSE),
+            ("Cloudflare API token", "Cloudflare API token field"),
+            ("Cloudflare zone: example.com", "Settings screen"),
+        ] {
+            let advice = app_next(&recovery(step));
+            assert!(advice.contains(named), "{step}: {advice}");
+            for command in ["cmail", "gddy"] {
+                assert!(!advice.contains(command), "{step} names {command}: {advice}");
+            }
+        }
+        for step in [
+            "Dependencies",
+            "Registrar nameservers",
+            "GoDaddy: point",
+            "Waiting for zone activation",
+            "Enable Cloudflare Email Routing",
+            "Destination address: owner@example.net",
+            "Forwarding addresses",
+            "startup",
+        ] {
+            assert_eq!(app_next(&recovery(step)), "Next: library words.", "{step} keeps the library's words");
+        }
+    }
+
+    /// AC2: `cmail setup` at a terminal prints the same recovery text as before; only the app
+    /// words the same stop differently.
+    #[test]
+    fn the_cli_keeps_its_terminal_wording() {
+        let silent = crate::tests::Silent;
+        let ctx = Context::new(&silent);
+        ctx.step("Configuration");
+        let recovery = setup::recovery(ctx.trail());
+        assert!(recovery.next.contains("cmail config set"), "the CLI keeps its command: {}", recovery.next);
+        let advice = app_next(&recovery);
+        assert!(!advice.contains("cmail"), "the app words it for the screen: {advice}");
+    }
+
+    /// A stop at a step the app has a screen for shows the app's wording on the screen, not the
+    /// CLI's command.
+    #[test]
+    fn a_configuration_stop_shows_the_app_wording() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "active");
+        let recovery = Recovery {
+            step: "Configuration".into(),
+            next: "Next: set DOMAIN, DEST_EMAIL and ADDRESSES with cmail config set (a bare domain such as example.com; local parts only, e.g. hello,contact). Keep the config private.".into(),
+            dns: "This run has not attempted a nameserver update.",
+        };
+        window.state_mut().wizard.outcome =
+            Some(Outcome::Stopped { error: die::<()>("synthetic stop").unwrap_err(), recovery });
+        window.run();
+        window.get_by_label("Setup stopped");
+        assert!(shown(&window, "Settings screen"), "{}", tree_text(&window).join("\n"));
+        assert!(!shown(&window, "cmail config set"), "{}", tree_text(&window).join("\n"));
     }
 
     #[test]

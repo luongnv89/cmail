@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Setup screen words its stopped advice for the app (#166). Where the app has a screen,
+  field or button for the next step — the form, the Settings screen, Choose GoDaddy domain —
+  the advice names it instead of the terminal command, so a stop can be followed without a
+  terminal; `cmail setup` at a terminal keeps its current recovery text.
+
 - The Sending screen explains itself when a test message gets no crontab command
   (#170). A message with a line break in it, or with a backslash right before a `%`,
   is not offered a command cron could cut short: the screen says the message cannot
