@@ -452,4 +452,29 @@ mod tests {
             "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file are required; run setup on the Setup screen first"
         );
     }
+
+    /// A default file with no valid DOMAIN is listed as `(no domain)`, with its setup state and reason.
+    #[test]
+    fn a_default_file_without_a_valid_domain_is_listed_as_no_domain() {
+        let directory = TempDir::new();
+        // No DOMAIN at all: the file is incomplete, and says what is missing.
+        let path = directory.config("DEST_EMAIL=owner@example.net\n");
+        let overview = load(&Context::new(&Silent), path).unwrap();
+        assert_eq!(overview.rows.len(), 1);
+        let listed = &overview.rows[0];
+        assert_eq!(listed.domain, "(no domain)");
+        assert_eq!(listed.name(), "(no domain) (default)");
+        assert_eq!(listed.setup, Setup::Incomplete);
+        assert_eq!(listed.problem, "DOMAIN is required");
+        assert_eq!((listed.zone_text(), listed.routing_text()), ("not read".into(), "not read".into()));
+        // An invalid DOMAIN value: the file is invalid, and says why.
+        let path = directory.config("DOMAIN=invalid\nDEST_EMAIL=owner@example.net\n");
+        let overview = load(&Context::new(&Silent), path).unwrap();
+        assert_eq!(overview.rows.len(), 1);
+        let listed = &overview.rows[0];
+        assert_eq!(listed.domain, "(no domain)");
+        assert_eq!(listed.name(), "(no domain) (default)");
+        assert_eq!(listed.setup, Setup::Invalid);
+        assert_eq!(listed.problem, "DOMAIN has an invalid value");
+    }
 }
