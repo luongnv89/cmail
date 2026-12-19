@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A GoDaddy domain chosen on the Setup screen is now set up in the same
+  environment and with the same token it was chosen in (#186). Choosing reads
+  them from the app's file, and Start setup used to read them from the domain's
+  own file instead, so the two could disagree: a domain chosen in `ote` was set
+  up in `prod`, and a still-valid sign-in did not count, asking for a second
+  one. The run now carries the app's file's `GDDY_ENV` and `GDDY_PAT` and saves
+  them into the domain's file, so later runs agree too.
+
 - When `cmail forward --save` has to wait for another program that is saving
   the configuration, cmail now says so before it waits (#133). The test of that
   save no longer depends on how fast the machine is.

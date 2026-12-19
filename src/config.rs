@@ -172,6 +172,11 @@ pub struct Overrides {
     pub registrar: Option<String>,
     /// A Cloudflare API token held only in memory until setup has checked and saved it.
     pub token: Option<String>,
+    /// The GoDaddy environment and token of the file a domain was chosen from, carried into the
+    /// setup run so it uses the same ones; an empty token clears the target file's, mirroring a
+    /// chosen file that holds none.
+    pub godaddy_env: Option<String>,
+    pub godaddy_pat: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -503,6 +508,15 @@ impl Config {
             if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
                 config.put(key, value);
             }
+        }
+        // The GoDaddy pair travels together, so the run uses exactly the environment and token the
+        // domain was chosen with: an empty token override clears the target file's, mirroring a
+        // chosen file that holds none.
+        if let Some(env) = overrides.godaddy_env.as_ref().filter(|v| !v.is_empty()) {
+            config.put("GDDY_ENV", env);
+        }
+        if let Some(pat) = &overrides.godaddy_pat {
+            config.put("GDDY_PAT", pat);
         }
         // A domain override must never reuse a zone ID belonging to the saved domain.
         let domain = config.get("DOMAIN").to_ascii_lowercase();
@@ -1326,5 +1340,32 @@ mod tests {
         assert!(create_files(&files).is_err());
         assert!(!exists_or_link(&at("a.env")) && !exists_or_link(&at("c.env")));
         assert_eq!(fs::read(at("b.env")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn godaddy_overrides_carry_the_environment_and_token_a_domain_was_chosen_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "GDDY_ENV=prod\nGDDY_PAT=file-pat\n");
+        let overrides = Overrides {
+            godaddy_env: Some("ote".into()),
+            godaddy_pat: Some("chosen-pat".into()),
+            ..Overrides::default()
+        };
+        let config = Config::load(path.clone(), &overrides).unwrap();
+        assert_eq!((config.get("GDDY_ENV"), config.get("GDDY_PAT")), ("ote", "chosen-pat"));
+        // No override: the file's own values, as before.
+        let config = Config::load(path, &Overrides::default()).unwrap();
+        assert_eq!((config.get("GDDY_ENV"), config.get("GDDY_PAT")), ("prod", "file-pat"));
+    }
+
+    #[test]
+    fn an_empty_godaddy_token_override_clears_the_files_but_an_empty_environment_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "GDDY_ENV=prod\nGDDY_PAT=file-pat\n");
+        let overrides =
+            Overrides { godaddy_env: Some(String::new()), godaddy_pat: Some(String::new()), ..Overrides::default() };
+        let config = Config::load(path, &overrides).unwrap();
+        assert_eq!(config.get("GDDY_ENV"), "prod", "an empty environment override changes nothing");
+        assert_eq!(config.get("GDDY_PAT"), "", "an empty token override clears the file's");
     }
 }
