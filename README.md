@@ -39,6 +39,8 @@ Elapsed time: 2m 14s (134 seconds)
 - Reruns safely: finished steps are skipped, and `cmail setup --dry-run` changes nothing.
 - Moves an address to another inbox, or between saved inboxes, with `cmail forward`.
 - Emails your own inbox from scripts and cron jobs with `cmail notify`.
+- Manages several domains at once: each keeps its own configuration file, and `cmail domains` lists, adds, imports and removes them.
+- Is joined by a desktop app in development for v0.8.0: `cmail-app` shares the CLI's core and configuration files, and `cmail app` opens it once it is installed next to `cmail` or on `PATH`.
 
 ## What setup does
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The README, setup guide, website and cmail-setup skill now cover both
+  programs and several domains: the `cmail` CLI and the `cmail-app` desktop
+  app in development for v0.8.0, and one configuration file per domain with
+  `cmail domains` and `--domain`. The skill's `cargo install --git` command
+  now names `cmail` (#101).
+
 - `cmail app --install-launcher` (macOS) creates a launcher app in
   `~/Applications` that opens cmail. The launcher resolves cmail when it runs —
   on `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin` — and stores no

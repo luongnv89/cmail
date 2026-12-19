@@ -22,6 +22,14 @@ Current cmail (0.4.0+) is a single Rust binary, always invoked as `cmail ...`
 snapshot shipped as a `cmail` script plus `lib/`, and a legacy v0.1.0 runtime's
 setup still includes the Gmail guide and lacks `send-as`; its post-receiving
 pause is accepted only by gate 8's exact checks.
+The repository holds two programs that share one core and the same
+configuration files: the `cmail` CLI, which this skill drives, and the
+`cmail-app` desktop app, in development for v0.8.0 and not released yet
+(`cmail app` opens it once it is installed next to `cmail` or on `PATH`).
+cmail also manages several domains: the default configuration file plus one
+`domains/<domain>.env` per further domain, listed by `cmail domains list`
+and selected with `--domain`; `references/configuration.md` says which file
+a run uses.
 Ignore that guide for receive-only requests. Sending from the custom address
 (`cmail send-as`, Gmail only) is optional and never the default: include it only
 when the user asks to send, and do not ask for DEST_EMAIL to be Gmail otherwise.
@@ -178,7 +186,7 @@ legacy bash runtimes' `doctor` could install tools, so avoid it there. Piped
      SHA256 and installs to `~/.local/bin` (override with absolute
      `CMAIL_BIN_DIR`); it sets up no provider.
    - Rust toolchain or unsupported platform:
-     `cargo install --git https://github.com/luongnv89/cmail`, or
+     `cargo install --git https://github.com/luongnv89/cmail cmail`, or
      `cargo install --path .` inside a reviewed checkout.
    Historical: v0.1.0 lacks an installer; the bash-era `bash install.sh` pinned a
    v0.2.0 script runtime with a launcher, and the reviewed snapshot was run as

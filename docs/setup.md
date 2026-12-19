@@ -159,6 +159,12 @@ App Passwords may be unavailable on work/school accounts or with Advanced Protec
 
 - [ ] Sending works, or I skipped it
 
+## Several domains, two programs
+
+This guide sets up one domain with the `cmail` CLI. cmail manages several domains at once: each further domain keeps its own configuration file, `~/.config/cmail/domains/<domain>.env` beside the default `~/.config/cmail/.env`. Run `cmail setup --domain example.org` to set up another domain, and `cmail domains list` to see every file and whether it is ready; `cmail domains add`, `import` and `remove` manage the files and never contact Cloudflare.
+
+The repository also develops a second program beside the CLI: `cmail-app`, a desktop app that shares the CLI's core and configuration files and is planned for v0.8.0. It is not released yet; once it is installed next to `cmail` or on `PATH`, `cmail app` opens it. The steps above are the CLI's.
+
 ## All done
 
 Congratulations, you are all set! If cmail saved you some time, please
