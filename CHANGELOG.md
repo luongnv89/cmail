@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `cmail app --install-launcher` (macOS) creates a launcher app in
+  `~/Applications` that opens cmail. The launcher resolves cmail when it runs —
+  on `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin` — and stores no
+  versioned install path, so it keeps working across `brew upgrade`; running the
+  flag again refreshes the bundle. Off macOS the flag exits 1 and says the
+  bundle is macOS only. (#100).
+
 - The Setup screen words its stopped advice for the app (#166). Where the app has a screen,
   field or button for the next step — the form, the Settings screen, Choose GoDaddy domain —
   the advice names it instead of the terminal command, so a stop can be followed without a

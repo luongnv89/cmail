@@ -225,6 +225,83 @@ esac''')
                 self.assertIn(message, result.stderr)
         self.assertFalse(argv.exists())
 
+    def test_app_help_lists_install_launcher(self):
+        result = self.invoke('app', '--help')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--install-launcher', result.stdout)
+
+    @unittest.skipUnless(sys.platform != 'darwin', 'the launcher bundle is macOS only')
+    def test_app_install_launcher_is_refused_off_macos(self):
+        home = self.directory / 'home'
+        home.mkdir()
+        result = self.invoke('app', '--install-launcher', env={'HOME': str(home)})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('--install-launcher creates a macOS app bundle', result.stderr)
+        self.assertFalse((home / 'Applications').exists(), 'nothing is created off macOS')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the HOME check sits behind the macOS gate')
+    def test_app_install_launcher_without_home_says_so(self):
+        result = self.invoke('app', '--install-launcher', env={'HOME': ''})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('HOME is not set', result.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the launcher bundle is macOS only')
+    def test_app_install_launcher_creates_a_bundle_that_opens_cmail(self):
+        home = self.directory / 'home'
+        home.mkdir()
+        result = self.invoke('app', '--install-launcher', env={'HOME': str(home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('cmail.app', result.stdout)
+        bundle = home / 'Applications' / 'cmail.app'
+        launcher = bundle / 'Contents' / 'MacOS' / 'cmail-launcher'
+        self.assertTrue(launcher.is_file())
+        self.assertTrue(os.access(launcher, os.X_OK), 'the launcher must be executable')
+        plist = (bundle / 'Contents' / 'Info.plist').read_text()
+        self.assertIn('<key>CFBundleExecutable</key><string>cmail-launcher</string>', plist)
+        self.assertIn('<key>CFBundlePackageType</key><string>APPL</string>', plist)
+        # the launcher opens cmail: a stub cmail on PATH records the arguments it is given
+        argv = self.directory / 'launcher-argv'
+        self.tool('cmail', 'printf "%s\\n" "$@" > ' + shlex.quote(str(argv)))
+        env = dict(self.env, PATH=str(self.mock) + ':/usr/bin:/bin')
+        opened = subprocess.run([str(launcher)], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertEqual(argv.read_text(), 'app\n', 'the launcher must open cmail through `cmail app`')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the launcher bundle is macOS only')
+    def test_app_install_launcher_survives_a_brew_upgrade(self):
+        home = self.directory / 'home'
+        home.mkdir()
+        result = self.invoke('app', '--install-launcher', env={'HOME': str(home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        launcher = home / 'Applications' / 'cmail.app' / 'Contents' / 'MacOS' / 'cmail-launcher'
+        self.assertNotIn('Cellar', launcher.read_text(), 'the bundle must store no versioned install path')
+        # a stub cmail in a versioned install directory, found through PATH
+        argv = self.directory / 'upgrade-argv'
+        old = self.directory / 'Cellar' / 'cmail' / '0.7.0' / 'bin'
+        old.mkdir(parents=True)
+        stub = old / 'cmail'
+        stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > ' + shlex.quote(str(argv)) + '\n')
+        stub.chmod(0o700)
+        env = dict(self.env, PATH=str(old) + ':/usr/bin:/bin')
+        opened = subprocess.run([str(launcher)], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertEqual(argv.read_text(), 'app\n')
+        # brew upgrade moves cmail to a new versioned directory; the same bundle still opens it
+        argv.unlink()
+        new = self.directory / 'Cellar' / 'cmail' / '0.8.0' / 'bin'
+        new.mkdir(parents=True)
+        shutil.move(str(stub), str(new / 'cmail'))
+        env = dict(self.env, PATH=str(new) + ':/usr/bin:/bin')
+        opened = subprocess.run([str(launcher)], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertEqual(argv.read_text(), 'app\n', 'the launcher resolves cmail when it runs, not at install time')
+        # re-running the flag refreshes the bundle
+        result = self.invoke('app', '--install-launcher', env={'HOME': str(home)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(launcher.is_file())
+
     def test_help_never_loads_config(self):
         sentinel = self.directory / 'executed'
         self.config.write_text(f'touch {sentinel}\n')
