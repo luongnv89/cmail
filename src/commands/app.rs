@@ -32,7 +32,13 @@ pub fn launch(config: Option<&str>) -> Result<()> {
 /// The cmail-app installed beside this cmail, which belongs to it.
 fn beside_cmail() -> Option<PathBuf> {
     let path = std::env::current_exe().ok()?.with_file_name(PROGRAM);
-    path.is_file().then_some(path)
+    runnable(&path).then_some(path)
+}
+
+/// Whether `path` is a file this process can run; `find_in_path` asks the same of every PATH entry.
+fn runnable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// Whether an X11 or Wayland session is there to open a window in.

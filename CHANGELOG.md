@@ -220,6 +220,11 @@
   (#185): `gddy auth login` is ended within seconds instead of running until it
   finishes or times out, and no further `gddy` call is made. A call that changes
   something, such as a domain purchase, still runs to its end.
+- `cmail app` skips a `cmail-app` next to `cmail` that it cannot run — a file
+  without the executable bit — and starts the one on `PATH` instead, so a broken
+  neighbor no longer hides a working app (#139). When none can start, it exits 1
+  naming the program.
+
 - In the desktop app, a focused black button keeps its whole focus ring in view
   (#194): the ring is painted through a clip rect grown to fit it, so a button at
   the left edge of a scrolling screen shows the ring on all four sides.
