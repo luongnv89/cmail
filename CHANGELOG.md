@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The Send as screen shows Google's January 2027 notice in every state (#177).
+  When the guide cannot load — a missing or incomplete configuration file — the
+  screen still shows the notice that Google removes third-party "Send as"
+  starting January 2027, under the load error, instead of hiding it; when the
+  guide loads, the notice still sits above the first step.
+
 - The desktop app has a new look, the website's: black text on white, one gray
   for what is secondary, and green only beside the screen shown. A sidebar groups
   the eight screens by task and names the configuration file and which tokens it
