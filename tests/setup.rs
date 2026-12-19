@@ -300,6 +300,8 @@ fn given(addresses: &str) -> Overrides {
         addresses: Some(addresses.into()),
         registrar: Some("manual".into()),
         token: Some("synthetic-token".into()),
+        godaddy_env: None,
+        godaddy_pat: None,
     }
 }
 

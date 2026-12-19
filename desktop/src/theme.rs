@@ -33,6 +33,9 @@ const SELECTION_ON_BLACK: Color32 = Color32::from_rgb(0x4B, 0x55, 0x63);
 
 /// One radius for buttons, fields, menus and dialogs.
 pub const RADIUS: u8 = 6;
+/// How far a black button's ring reaches past its rect: the 3 px gap plus the 2 px stroke.
+/// A clip rect grown by this much keeps the whole ring in view at a scroll viewport's edge.
+const RING_REACH: f32 = 3.0 + 2.0;
 /// The spacing scale is multiples of 4: 4, 8, 12, 16, 24, 32.
 pub const GAP: f32 = 8.0;
 
@@ -282,7 +285,11 @@ pub fn primary_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> Response
     // A border on a black fill does not show: hover, focus and press draw the 2 px ring 3 px outside.
     if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
         let ring = response.rect.expand(3.0);
-        ui.painter().rect_stroke(ring, RADIUS + 3, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
+        // The ring reaches past the button, beyond a scroll viewport's edge, so paint it through
+        // a clip rect grown to fit — but never past the window, which clips it anyway.
+        let mut painter = ui.painter().clone();
+        painter.set_clip_rect(ui.clip_rect().expand(RING_REACH).intersect(ui.ctx().viewport_rect()));
+        painter.rect_stroke(ring, RADIUS + 3, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
     }
     response
 }
@@ -323,6 +330,7 @@ pub fn row_line(ui: &egui::Ui, below: f32, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
 
     /// WCAG 2 contrast ratio of two opaque colours.
     fn contrast(a: Color32, b: Color32) -> f32 {
@@ -381,6 +389,47 @@ mod tests {
         ];
         for (status, tone) in cases {
             assert_eq!(tone_of(status), tone, "{status}");
+        }
+    }
+
+    /// The ring a black button draws around itself, as the pass's paint commands record it:
+    /// the ring's rect and the clip rect it was painted through.
+    fn ring_paint(shapes: &[egui::epaint::ClippedShape], button: egui::Rect) -> Option<(egui::Rect, egui::Rect)> {
+        shapes.iter().find_map(|entry| match &entry.shape {
+            egui::Shape::Rect(shape)
+                if shape.rect == button.expand(3.0)
+                    && shape.stroke == Stroke::new(2.0, TEXT)
+                    && shape.stroke_kind == egui::StrokeKind::Outside =>
+            {
+                Some((shape.rect, entry.clip_rect))
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_focused_primary_button_at_the_edge_of_a_scroll_area_keeps_its_whole_ring() {
+        // A button at the top-left corner of the viewport touches two clip edges at once; one
+        // below a gap touches only the left one, as on the Sending screen's scroll area.
+        for (name, gap) in [("corner", 0.0), ("left edge", 24.0)] {
+            let button = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let seen = button.clone();
+            let mut harness = harness().build_ui(move |ui| {
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.add_space(gap);
+                    *seen.borrow_mut() = Some(primary(ui, "Send").rect);
+                });
+            });
+            harness.run();
+            harness.get_by_label("Send").focus();
+            harness.run();
+            let rect = button.borrow().expect("the button was drawn");
+            let (ring, clip) = ring_paint(&harness.output().shapes, rect).expect("the focused button drew its ring");
+            let outer = ring.expand(2.0);
+            assert!(
+                clip.contains_rect(outer),
+                "{name}: the focus ring is cut off — it is painted through clip {clip:?}, which does not contain the ring's outer rect {outer:?}"
+            );
         }
     }
 }

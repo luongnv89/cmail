@@ -158,6 +158,36 @@ esac''')
         self.assertEqual(beside.read_text(), '0\n')
         self.assertFalse(on_path.exists(), 'the cmail-app on PATH must not run')
 
+    def test_app_skips_a_cmail_app_beside_cmail_it_cannot_run(self):
+        install = self.copied_cmail()
+        beside = install / 'cmail-app'
+        beside.write_text('#!/usr/bin/env bash\nexit 0\n')  # no executable bit: cmail cannot run it
+        beside.chmod(0o644)
+        on_path = self.directory / 'app-argv-path'
+        self.tool('cmail-app', 'printf "path\\n" > ' + shlex.quote(str(on_path)))
+        result = subprocess.run([str(install / 'cmail'), 'app'], text=True, capture_output=True,
+                                env=dict(self.env, **self.DISPLAYED), timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(on_path.read_text(), 'path\n', 'the working cmail-app on PATH must run')
+        env = dict(self.env, PATH=str(self.mock), **self.DISPLAYED)
+        self.mock.joinpath('cmail-app').unlink()
+        result = subprocess.run([str(install / 'cmail'), 'app'], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('cmail-app was not found next to cmail or on PATH', result.stderr)
+
+    def test_app_that_cannot_start_exits_1_naming_cmail_app(self):
+        install = self.copied_cmail()
+        beside = install / 'cmail-app'
+        beside.write_text('#!/usr/bin/env bash\nexit 0\n')
+        beside.chmod(0o010)  # an exec bit the search accepts, but its owner cannot run it
+        env = dict(self.env, PATH=str(self.mock), **self.DISPLAYED)
+        result = subprocess.run([str(install / 'cmail'), 'app'], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('could not start', result.stderr)
+        self.assertIn('cmail-app', result.stderr)
+
     def test_app_without_cmail_app_says_how_to_get_it(self):
         install = self.copied_cmail()
         env = dict(self.env, PATH=str(self.mock), **self.DISPLAYED)

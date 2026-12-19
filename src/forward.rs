@@ -179,7 +179,9 @@ fn save(
     run: &Run<'_>,
 ) -> Result<()> {
     let address = run.address;
-    let locked = config.lock()?; // until the new list is saved, so no other save is lost
+    let path = config.path.display().to_string();
+    let waiting = || run.ctx.waiting(&format!("waiting for another program to finish saving {path}"));
+    let locked = config.lock_or_wait(waiting)?; // until the new list is saved, so no other save is lost
     let Some(mut entries) = config::parse_saved(locked.get("SAVED_INBOXES")) else {
         return config_error("SAVED_INBOXES has an invalid value");
     };
