@@ -137,7 +137,9 @@ the `gddy` CLI:
   it prints is shown on the screen), then lists the account's domains. Pick one, or take **Another name, to register**: the app
   checks it, asks before it gets a quote, shows the price and the agreements, and
   buys it only once you type its name exactly. The name then goes in the Domain
-  field; choosing writes no file. `GDDY_ENV` and `GDDY_PAT` come from the app's
+  field; choosing writes no file. While the choice runs, the form says it is off
+  until the domain choice ends, and the stop button reads **Cancel choosing the
+  domain**, not Cancel setup. `GDDY_ENV` and `GDDY_PAT` come from the app's
   own file (`GDDY_ENV` defaults to `prod`).
 - **Start setup** then runs the nine steps with GoDaddy as the registrar. Before
   it changes the nameservers, it shows the current ones and Cloudflare's, and

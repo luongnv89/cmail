@@ -9,7 +9,8 @@ use cmail::send_as::{Guide, SendAs, LINKS};
 use eframe::egui;
 use std::path::Path;
 
-/// Google's notice, as the README and docs/setup.md give it.
+/// Google's notice, as the README and docs/setup.md give it. The Send as screen draws it in every
+/// state, so a guide that fails to load still shows it.
 pub const NOTICE: &str = "Google has announced it will remove third-party \"Send as\" starting January 2027. \
      Check Google's help before relying on it: https://support.google.com/mail/answer/22370. \
      Receiving through Cloudflare forwarding is separate.";
@@ -42,11 +43,9 @@ pub fn reflow(lines: &[String]) -> String {
     shown.join("\n")
 }
 
-/// Draw the notice, then the guide in the order `cmail send-as` prints it, with a box to tick for
-/// each step in Gmail and each check.
+/// Draw the guide in the order `cmail send-as` prints it, with a box to tick for each step in
+/// Gmail and each check. The January 2027 notice is drawn around it, in every state, by the screen.
 pub fn view(ui: &mut egui::Ui, guide: &Guide, ticks: &mut Ticks) {
-    ui.label(crate::theme::strong(NOTICE));
-    ui.add_space(8.0);
     for paragraph in &guide.before {
         ui.label(reflow(paragraph));
     }
@@ -269,7 +268,14 @@ Password : Google App Password (NOT your Gmail password)
         );
         let window = window(State::Failed(describe(&error)));
         window.get_by_label("Could not load the guide");
+        window.get_by_label(NOTICE);
         assert_eq!(window.query_all_by_role(Role::CheckBox).count(), 0);
+    }
+
+    #[test]
+    fn the_notice_shows_while_the_guide_loads() {
+        let window = window(State::Loading);
+        window.get_by_label(NOTICE);
     }
 
     #[test]
