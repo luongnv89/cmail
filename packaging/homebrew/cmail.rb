@@ -31,6 +31,8 @@ class Cmail < Formula
       Start with:
         cmail config init
         cmail setup
+      On macOS, put cmail in ~/Applications with:
+        cmail app --install-launcher
       GoDaddy automation (--registrar godaddy) additionally needs the gddy CLI.
     EOS
   end

@@ -68,7 +68,9 @@ const APP_ABOUT: &str = "\
 Open the desktop app, cmail-app, installed next to cmail or on PATH. It needs a
 graphical session; the other commands work without one. The app uses only its
 configuration file (--config, else the default file), never exported settings
-such as DOMAIN or CLOUDFLARE_API_TOKEN, and asks before it changes it.";
+such as DOMAIN or CLOUDFLARE_API_TOKEN, and asks before it changes it.
+With --install-launcher (macOS), create a launcher app in ~/Applications that
+opens cmail and keeps working across brew upgrades.";
 
 const NOTIFY_ABOUT: &str = "\
 Send a plain-text message through Cloudflare Email Sending to your own verified
@@ -214,7 +216,11 @@ pub enum Command {
     },
     /// Open the desktop app
     #[command(long_about = APP_ABOUT)]
-    App,
+    App {
+        /// Create a launcher app in ~/Applications that opens cmail (macOS)
+        #[arg(long)]
+        install_launcher: bool,
+    },
     /// Print bash, zsh, or fish completions
     #[command(
         long_about = "Print a completion script.\n  bash: cmail completion bash > ~/.local/share/bash-completion/completions/cmail\n  zsh:  cmail completion zsh > \"${fpath[1]}/_cmail\"\n  fish: cmail completion fish > ~/.config/fish/completions/cmail.fish"
@@ -521,7 +527,7 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
         return fail("domains works on the default configuration and the files in domains/ beside it, not on --config");
     }
     if cli.global.domain.is_some()
-        && matches!(command, Some(Command::Domains { .. } | Command::Completion { .. } | Command::App))
+        && matches!(command, Some(Command::Domains { .. } | Command::Completion { .. } | Command::App { .. }))
     {
         return fail(&format!("{command_path} does not accept --domain"));
     }
