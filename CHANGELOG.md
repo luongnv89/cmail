@@ -107,12 +107,12 @@
   happens to DMARC, for the DMARC choice picked there (`auto`, `none` or
   `reject`, as `--dmarc` offers them). Nothing is written before that plan is
   shown. **Enable sending** onboards the domain as `cmail sending enable` does,
-  with the same questions; the records and the DMARC outcome come again with the
-  question that approves the write. It needs `CF_SENDING_TOKEN` set on the
-  Settings screen first. **Send test message** sends as `cmail notify` does, then
-  offers the crontab command that sends the same message, with cmail's full path
-  when the app finds it on its `PATH`, the configuration file and `%` escaped for
-  cron. A next step to enable sending
+  with the same questions; the records are shown before the questions, and the DMARC
+  outcome before the one that approves the write, not again with it. It needs
+  `CF_SENDING_TOKEN` set on the Settings screen first. **Send test message** sends
+  as `cmail notify` does, then offers the crontab command that sends the same
+  message, with cmail's full path when the app finds it on its `PATH`, the
+  configuration file and `%` escaped for cron. A next step to enable sending
   again now names the Sending screen. Parity tests check that the app and
   `cmail` send the same requests for each DMARC choice and for the test message.
 

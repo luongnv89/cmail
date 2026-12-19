@@ -4,9 +4,10 @@
 //! The screen first shows the read-only plan of `cmail sending enable --dry-run›: the DNS records
 //! Cloudflare adds and what happens to DMARC, for the DMARC choice made on the screen. Nothing is
 //! written before that plan is on screen. Enable sending then runs the core's own enable through
-//! [`crate::runner›], so it asks what the CLI asks, and the records and the DMARC outcome come again
-//! with the question that approves the write. It needs CF_SENDING_TOKEN set first, on the Settings
-//! screen: without it the core would save a pasted token before it shows anything.
+//! [`crate::runner›], so it asks what the CLI asks, and the records are shown before the
+//! questions and the DMARC outcome before the one that approves the write, not again with
+//! it. It needs CF_SENDING_TOKEN set first, on the Settings screen: without it the core would
+//! save a pasted token before it shows anything.
 //!
 //! A test message is sent as `cmail notify› sends it, which asks nothing. Once it has been sent, the
 //! screen gives the crontab command that sends the same message, to copy. A message that cannot be
