@@ -258,13 +258,26 @@ impl Wizard {
             if token.is_none() {
                 return Err(TOKEN_NEEDED.into());
             }
-            Overrides {
+            let mut overrides = Overrides {
                 domain: Some(self.domain.trim().to_ascii_lowercase()),
                 destination: Some(inbox),
                 addresses: Some(addresses),
                 registrar: Some(if self.godaddy { "godaddy" } else { "manual" }.into()),
                 token,
+                ..Overrides::default()
+            };
+            if self.godaddy {
+                // The file choose reads, so the run uses the same GoDaddy environment and token the
+                // domain was chosen with, and saves them into this domain's file.
+                let chosen_from = Config::load(
+                    config.to_path_buf(),
+                    &Overrides { registrar: Some("godaddy".into()), ..Overrides::default() },
+                )
+                .map_err(|error| describe(&error))?;
+                overrides.godaddy_env = Some(chosen_from.get("GDDY_ENV").to_string());
+                overrides.godaddy_pat = Some(chosen_from.get("GDDY_PAT").to_string());
             }
+            overrides
         };
         let request = Request { path, overrides };
         Ok(if preview { Action::Preview(request) } else { Action::Run(request) })
