@@ -66,6 +66,12 @@ impl Recheck {
         (self.running, self.next) = (None, None);
     }
 
+    /// Forget the notice of `domain`: its setup ran in the app, so the banner no longer needs to
+    /// tell the user to continue it. Other domains' notices stay.
+    pub fn clear_notice(&mut self, domain: &str) {
+        self.notices.retain(|notice| notice.domain != domain);
+    }
+
     /// Take the read that ended, and show its rows in `overview` when the Domains screen has loaded;
     /// start the next read once it is due. The window is woken for it, so it runs while nothing else
     /// happens on screen.
@@ -301,6 +307,33 @@ mod tests {
         assert_eq!(settled(&recheck), Vec::<String>::new());
         recheck.settle(read(&[("a", ready("a.example", "active")), ("b", ready("b.example", "active"))]));
         assert_eq!(recheck.notices, [Notice { domain: "b.example".into(), unfinished: false }]);
+    }
+
+    #[test]
+    fn clearing_a_notice_leaves_the_other_domains() {
+        let mut recheck = Recheck::new();
+        recheck.notices = vec![notice("a.example", true), notice("b.example", false)];
+        recheck.clear_notice("a.example");
+        assert_eq!(recheck.notices, [notice("b.example", false)]);
+        recheck.clear_notice("nobody.example");
+        assert_eq!(recheck.notices, [notice("b.example", false)], "an unknown domain changes nothing");
+    }
+
+    #[test]
+    fn a_domain_set_up_in_the_app_loses_its_notice() {
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let (url, _, _) = crate::runner::tests::recording(std::collections::HashMap::new());
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n");
+        let ctx = egui::Context::default();
+        let mut app = crate::App::new(&ctx, config, Workers::default(), None, crate::Outcome::default());
+        app.recheck.notices = vec![notice("example.com", true), notice("other.example", true)];
+        // The setup of example.com finished; a setup that stopped sets up nothing.
+        app.setup.finished_for_test("example.com");
+        app.after_setup(&ctx);
+        assert_eq!(app.recheck.notices, [notice("other.example", true)], "only the set-up domain's notice goes");
     }
 
     #[test]

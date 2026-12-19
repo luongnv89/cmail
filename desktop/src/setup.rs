@@ -225,6 +225,26 @@ impl Wizard {
         self.running.is_some()
     }
 
+    /// The domain of the setup that finished, once one has; None when the last run stopped,
+    /// failed or chose nothing. A domain set up in the app no longer needs the banner's notice
+    /// telling the user to continue its setup.
+    pub fn finished_domain(&self) -> Option<&str> {
+        match &self.outcome {
+            Some(Outcome::Finished(summary)) => Some(&summary.domain),
+            _ => None,
+        }
+    }
+
+    /// The outcome of a setup that finished `domain`, for a test of what follows a finished setup.
+    #[cfg(test)]
+    pub(crate) fn finished_for_test(&mut self, domain: &str) {
+        self.outcome = Some(Outcome::Finished(Summary {
+            domain: domain.into(),
+            destination: String::new(),
+            addresses: Vec::new(),
+        }));
+    }
+
     /// What the run in progress is waiting for.
     pub fn waiting(&self) -> Option<String> {
         self.running.as_ref().and_then(Operation::waiting)
@@ -799,6 +819,20 @@ pub mod tests {
 
     pub fn shown(window: &Harness<'_, Window>, text: &str) -> bool {
         tree_text(window).iter().any(|shown| shown.contains(text))
+    }
+
+    #[test]
+    fn the_domain_of_a_finished_setup_is_named() {
+        let mut wizard = Wizard::default();
+        assert_eq!(wizard.finished_domain(), None, "nothing has run");
+        wizard.outcome = Some(Outcome::Failed("it failed".into()));
+        assert_eq!(wizard.finished_domain(), None, "a failed run set up nothing");
+        wizard.outcome = Some(Outcome::Finished(Summary {
+            domain: "example.com".into(),
+            destination: "owner@example.net".into(),
+            addresses: vec!["hello@example.com".into()],
+        }));
+        assert_eq!(wizard.finished_domain(), Some("example.com"));
     }
 
     #[test]
