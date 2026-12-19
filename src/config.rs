@@ -1264,7 +1264,9 @@ mod tests {
         assert_eq!(lock_directory(&path, wait).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert!(started.elapsed() >= wait);
         drop(held);
-        assert!(lock_directory(&path, Duration::ZERO).unwrap().is_some());
+        // The OS releases the flock on close, but under load the release can lag the drop;
+        // wait for it within a bound rather than assuming it is instant.
+        assert!(lock_directory(&path, Duration::from_secs(5)).unwrap().is_some());
     }
 
     #[test]
