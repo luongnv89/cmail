@@ -537,9 +537,10 @@ class TerminalProgress(Flow):
     """stdin, stdout and stderr all on one pseudo-terminal, as a person sees setup."""
 
     def run_on_terminal(self, env=None):
-        # A dumb TERM disables the progress line this class pins, so name the terminal.
-        settings = dict(self.env, COLUMNS='60', TERM='xterm-256color', **(env or {}))
-        settings.pop('NO_COLOR', None)
+        # The progress line this class pins needs a named terminal: drop the runner's
+        # TERM and color switches so the verdict cannot depend on them, then name one.
+        settings = {k: v for k, v in self.env.items() if k not in ('TERM', 'NO_COLOR', 'FORCE_COLOR')}
+        settings.update(COLUMNS='60', TERM='xterm-256color', **(env or {}))
         master, slave = pty.openpty()
         proc = subprocess.Popen([str(BIN), 'setup', '--no-browser', '--wait-timeout', '60'],
                                 stdin=slave, stdout=slave, stderr=slave, env=settings)
@@ -561,12 +562,16 @@ class TerminalProgress(Flow):
             os.close(master)
         return proc.returncode, output.decode('utf-8', 'replace')
 
-    def test_activation_wait_draws_one_progress_line(self):
+    def activation_run(self):
+        """Run setup on the terminal through one pending-then-active zone wait."""
         pending = ok({'id': ZONE, 'name': 'example.com', 'status': 'pending', 'account': {'id': ACCOUNT}, 'name_servers': NS})
         self.fixtures['/zones/' + ZONE] = {'_sequence': [pending, pending, pending, self.fixtures['/zones/' + ZONE]]}
         self.fixtures[RULES] = ok([self.rule('hello'), self.rule('contact')])
         self.save()
-        code, out = self.run_on_terminal()
+        return self.run_on_terminal()
+
+    def test_activation_wait_draws_one_progress_line(self):
+        code, out = self.activation_run()
         self.assertEqual(code, 0, out)
         plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
         frames = re.findall(r'\r(◷ activation [^\r\n]*)', plain)
@@ -578,6 +583,15 @@ class TerminalProgress(Flow):
         self.assertRegex(plain, r'\r {10,}\r\r?\n? ● zone active')
         self.assertIn('step 6/9 · Waiting for zone activation', plain)
         self.assertNotIn('◷', plain.split('zone active', 1)[1])
+
+    def test_activation_progress_ignores_the_runner_term(self):
+        """The runner's TERM and color switches must not reach the pinned terminal."""
+        self.env.update(TERM='dumb', NO_COLOR='1', FORCE_COLOR='1')
+        code, out = self.activation_run()
+        self.assertEqual(code, 0, out)
+        plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
+        frames = re.findall(r'\r(◷ activation [^\r\n]*)', plain)
+        self.assertGreater(len(frames), 1, plain)
 
 if __name__ == '__main__':
     unittest.main()
