@@ -87,6 +87,8 @@
       <details><summary>What does it cost?</summary><p>You pay for the domain. Cloudflare Email Routing is free; provider plans and limits still apply.</p></details>
       <details><summary>Will it break my website or existing email?</summary><p>Only if you skip a step. Before switching nameservers, copy your existing DNS records into Cloudflare. The guide shows exactly when.</p></details>
       <details><summary>Does cmail collect any data?</summary><p>No. It talks only to Cloudflare (and GoDaddy if you opt in) with your own token. See <a href="privacy.html">Privacy</a>.</p></details>
+      <details><summary>Can I use several domains?</summary><p>Yes. Each domain keeps its own configuration file — the default one plus <code>domains/&lt;domain&gt;.env</code> beside it — and <code>cmail domains</code> lists, adds, imports and removes them. Every command that works on a domain takes <code>--domain</code>.</p></details>
+      <details><summary>Is there a desktop app?</summary><p>One is in development for v0.8.0: <code>cmail-app</code>, a desktop app that shares the CLI’s core and configuration files. It is not released yet; once it is installed next to <code>cmail</code> or on <code>PATH</code>, <code>cmail app</code> opens it.</p></details>
     </div>
   </section>
 </main>

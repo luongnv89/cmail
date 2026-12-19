@@ -291,6 +291,20 @@ class SiteTests(unittest.TestCase):
         self.assertIn('--config ./.env', readme)
         self.assertIn('cmail config path', readme)
 
+    def test_docs_cover_both_programs_and_several_domains(self):
+        # Issue #101: the README, setup guide and website name both programs
+        # (the cmail CLI and the cmail-app desktop app) and several domains.
+        def text_of(path):
+            raw = path.read_text()
+            if path.suffix == '.html':
+                return unescape(re.sub(r'<[^>]+>', '', raw))
+            return raw
+        for path in [ROOT / 'README.md', ROOT / 'docs' / 'setup.md', ROOT / 'docs' / 'setup.html',
+                     ROOT / 'docs' / 'index.html', ROOT / 'docs' / 'docs.html']:
+            text = ' '.join(text_of(path).split())
+            for marker in ('cmail-app', 'cmail domains'):
+                self.assertIn(marker, text, f'{path.name}: {marker}')
+
     def test_no_remote_runtime_assets_or_provider_calls(self):
         for filename in PAGES:
             for tag, attrs in Page(ROOT / 'docs' / filename).elements:

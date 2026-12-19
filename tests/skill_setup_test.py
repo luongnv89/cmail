@@ -486,7 +486,7 @@ class SkillContractTests(unittest.TestCase):
         for text in ("brew install luongnv89/tap/cmail",
                      "curl -fsSL https://raw.githubusercontent.com/luongnv89/cmail/main/install.sh | bash",
                      "never piped unread", "verifies its SHA256", "CMAIL_BIN_DIR",
-                     "cargo install --git https://github.com/luongnv89/cmail", "cargo install --path .",
+                     "cargo install --git https://github.com/luongnv89/cmail cmail", "cargo install --path .",
                      "v0.1.0 lacks", "ENV_FILE", "CMAIL_CONFIG", "${XDG_CONFIG_HOME:-~/.config}/cmail/.env",
                      "~/.config/cmail/.env", "cmail config path", "cmail --version",
                      "Run `cmail setup` as the primary path", "references/autonomous-run.md"):
@@ -499,6 +499,13 @@ class SkillContractTests(unittest.TestCase):
         self.assertNotIn("gate orchestrator", body)
         self.assertTrue((ROOT / "install.sh").is_file())
         self.assertIn('CMAIL_BIN_DIR', (ROOT / "install.sh").read_text())
+
+    def test_skill_covers_both_programs_and_several_domains(self):
+        # Issue #101: the skill covers both programs and multiple domains.
+        body = (SKILL / "SKILL.md").read_text()
+        flat = " ".join(body.split())
+        for text in ("cmail-app", "cmail app", "cmail domains", "domains/<domain>.env", "--domain"):
+            self.assertIn(text, flat)
 
     def test_dependency_and_secret_guidance(self):
         body = (SKILL / "SKILL.md").read_text()
