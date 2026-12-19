@@ -54,8 +54,8 @@ mod tests {
     use crate::runner::tests::done;
     use crate::runner::{Kind, Operation, Workers};
     use crate::setup::tests::{open_with, press, settle_until, shown, type_into, writes, Window};
-    use crate::setup::{CANCEL, CONTINUE, GODADDY, START};
-    use crate::tests::TempDir;
+    use crate::setup::{CANCEL, CANCEL_CHOOSE, CONTINUE, GODADDY, START};
+    use crate::tests::{tree_text, TempDir};
     use cmail::error::Error;
     use eframe::egui;
     use eframe::egui::accesskit::Role;
@@ -374,6 +374,27 @@ esac
         settle_until(&mut window, |window| !window.wizard.busy());
         window.get_by_label("No GoDaddy domain chosen: cancelled — no domain was chosen and nothing was bought");
         assert!(window.get_by_label(CHOOSE).is_focused(), "the button pressed gets the focus back");
+    }
+
+    #[test]
+    fn while_a_domain_is_being_chosen_the_screen_words_the_choice_not_setup() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let (mut window, _) = opened(&directory, &config);
+        window.get_by_label(GODADDY).click();
+        window.run();
+        press(&mut window, CHOOSE);
+        // The choice question is open, so the operation still runs and the busy block is drawn.
+        assert!(matches!(asked(&window), Kind::Choose { .. }), "{:?}", asked(&window));
+        // While a GoDaddy domain is being chosen, the screen does not say setup is running.
+        assert!(shown(&window, "The form is off until the domain choice ends."));
+        assert!(!shown(&window, "The form is off until setup ends."), "{}", tree_text(&window).join("\n"));
+        // The stop button names the choice, not setup.
+        window.get_by_label(CANCEL_CHOOSE);
+        assert_eq!(window.query_all_by_label(CANCEL).count(), 0, "no Cancel setup button while choosing");
+        reply(&mut window, "Cancel");
+        settle_until(&mut window, |window| !window.wizard.busy());
+        window.get_by_label("No GoDaddy domain chosen: cancelled — no domain was chosen and nothing was bought");
     }
 
     #[test]
