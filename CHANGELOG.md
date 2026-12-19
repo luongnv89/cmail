@@ -7,6 +7,26 @@
   the advice names it instead of the terminal command, so a stop can be followed without a
   terminal; `cmail setup` at a terminal keeps its current recovery text.
 
+- The Sending screen explains itself when a test message gets no crontab command
+  (#170). A message with a line break in it, or with a backslash right before a `%`,
+  is not offered a command cron could cut short: the screen says the message cannot
+  be scheduled as typed, why, and what to change.
+
+- On the Setup screen, choosing a GoDaddy domain no longer reads as a setup run
+  (#187). While the choice runs, the form used to say it was off until setup
+  ended and the stop button said Cancel setup; the form now says it is off until
+  the domain choice ends, and the button says Cancel choosing the domain.
+  Preview and setup runs keep their current words.
+
+- On the Setup screen, a saved token chosen for another domain is now kept
+  while the domain name is being edited (#179). Editing the domain used to
+  clear the choice silently whenever the name was briefly invalid mid-edit,
+  switching back to "Enter a new token" without a word; the choice now stays
+  until the domain is valid again, and when it has to be dropped — the saved
+  token is no longer offered for the domain — the screen says why. A token
+  typed before a saved one is chosen is cleared, so it is not used instead of
+  the chosen one.
+
 - A GoDaddy domain chosen on the Setup screen is now set up in the same
   environment and with the same token it was chosen in (#186). Choosing reads
   them from the app's file, and Start setup used to read them from the domain's
@@ -200,6 +220,9 @@
   (#185): `gddy auth login` is ended within seconds instead of running until it
   finishes or times out, and no further `gddy` call is made. A call that changes
   something, such as a domain purchase, still runs to its end.
+- In the desktop app, a focused black button keeps its whole focus ring in view
+  (#194): the ring is painted through a clip rect grown to fit it, so a button at
+  the left edge of a scrolling screen shows the ring on all four sides.
 
 ## v0.7.0 — 2026-12-16
 
