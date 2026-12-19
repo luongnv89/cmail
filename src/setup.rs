@@ -94,6 +94,14 @@ impl Setup {
         if let Some(addresses) = &self.overrides.addresses {
             config.set("ADDRESSES", addresses)?;
         }
+        // The GoDaddy environment and token the domain was chosen with, saved so this file agrees
+        // with the file it was chosen from on every later run too.
+        if let Some(env) = self.overrides.godaddy_env.as_deref().filter(|v| !v.is_empty()) {
+            config.set("GDDY_ENV", env)?;
+        }
+        if let Some(pat) = &self.overrides.godaddy_pat {
+            config.set("GDDY_PAT", pat)?;
+        }
         // Collect what we're building early, so all prompts happen up front.
         require(ctx, &mut config, "DEST_EMAIL", "email address to receive forwarded mail (any provider)", false)?;
         require(ctx, &mut config, "ADDRESSES", "addresses to create, comma-separated (e.g. hello,contact,me)", false)?;

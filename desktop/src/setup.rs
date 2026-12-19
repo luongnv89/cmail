@@ -5,7 +5,8 @@
 //! creates no file and sends only reads. Start asks first, then runs the nine steps through
 //! [`crate::runner`], with the step and every line on screen as they come, such as the nameservers to
 //! set while setup waits for Cloudflare. Cancel stops the run before its next step, or at once in a
-//! wait or a GoDaddy sign-in; what earlier steps saved is kept. A domain whose file exists is
+//! wait or a GoDaddy sign-in; what earlier steps saved is kept. While a GoDaddy domain is being
+//! chosen, the busy words name the choice instead of setup. A domain whose file exists is
 //! continued instead: setup runs again on that file, as it was saved, and skips every step that is
 //! already done.
 //!
@@ -30,6 +31,8 @@ pub const PREVIEW: &str = "Preview";
 pub const START: &str = "Start setup";
 pub const CONTINUE: &str = "Continue setup";
 pub const CANCEL: &str = "Cancel setup";
+/// The stop button while a GoDaddy domain is being chosen.
+pub const CANCEL_CHOOSE: &str = "Cancel choosing the domain";
 /// The registrars a new domain can be at.
 pub const MANUAL: &str = "Any registrar: you change the nameservers";
 pub const GODADDY: &str = "GoDaddy: the app changes the nameservers with gddy";
@@ -105,6 +108,8 @@ pub struct Wizard {
     /// The domain of the app's file was put in the form when the screen was first shown.
     filled: bool,
     running: Option<Operation<Outcome>>,
+    /// The operation in progress, for the busy block's words; None once it ended.
+    running_kind: Option<Running>,
     /// The lines of the last run, once it ended.
     log: Vec<String>,
     outcome: Option<Outcome>,
@@ -125,6 +130,15 @@ enum Pressed {
     Choose,
 }
 
+/// The operation in progress, for the words the busy block uses: they name it, so a GoDaddy domain
+/// choice is not worded as a setup run.
+#[derive(Clone, Copy, PartialEq)]
+enum Running {
+    Preview,
+    Run,
+    Choose,
+}
+
 impl Default for Wizard {
     fn default() -> Wizard {
         Wizard {
@@ -136,6 +150,7 @@ impl Default for Wizard {
             reuse: None,
             filled: false,
             running: None,
+            running_kind: None,
             log: Vec::new(),
             outcome: None,
             problem: None,
@@ -152,6 +167,11 @@ impl Wizard {
             return;
         }
         (self.log, self.outcome) = (Vec::new(), None);
+        self.running_kind = Some(match &action {
+            Action::Preview(_) => Running::Preview,
+            Action::Run(_) => Running::Run,
+            Action::Choose(_) => Running::Choose,
+        });
         self.running = Some(match action {
             Action::Preview(request) => Operation::start(workers, window, move |ctx| {
                 Ok(preview(ctx, request).map_or_else(|error| Outcome::Failed(describe(&error)), Outcome::Plan))
@@ -181,6 +201,7 @@ impl Wizard {
             // Read once Done has arrived: the worker reported every line before it sent Done.
             Some(Message::Done(answer, _)) => {
                 self.log = self.running.take().map(|running| running.log()).unwrap_or_default();
+                self.running_kind = None;
                 Some(answer)
             }
             None => None,
@@ -258,13 +279,26 @@ impl Wizard {
             if token.is_none() {
                 return Err(TOKEN_NEEDED.into());
             }
-            Overrides {
+            let mut overrides = Overrides {
                 domain: Some(self.domain.trim().to_ascii_lowercase()),
                 destination: Some(inbox),
                 addresses: Some(addresses),
                 registrar: Some(if self.godaddy { "godaddy" } else { "manual" }.into()),
                 token,
+                ..Overrides::default()
+            };
+            if self.godaddy {
+                // The file choose reads, so the run uses the same GoDaddy environment and token the
+                // domain was chosen with, and saves them into this domain's file.
+                let chosen_from = Config::load(
+                    config.to_path_buf(),
+                    &Overrides { registrar: Some("godaddy".into()), ..Overrides::default() },
+                )
+                .map_err(|error| describe(&error))?;
+                overrides.godaddy_env = Some(chosen_from.get("GDDY_ENV").to_string());
+                overrides.godaddy_pat = Some(chosen_from.get("GDDY_PAT").to_string());
             }
+            overrides
         };
         let request = Request { path, overrides };
         Ok(if preview { Action::Preview(request) } else { Action::Run(request) })
@@ -460,12 +494,17 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
         });
     });
     if busy {
-        ui.label("The form is off until setup ends.");
-        // Shown here, beside Cancel: the app's own Stop waiting is not drawn on this screen.
+        // The words name the operation in progress, so a GoDaddy domain choice is not worded as a setup run.
+        let (label, stop) = match wizard.running_kind {
+            Some(Running::Choose) => ("The form is off until the domain choice ends.", CANCEL_CHOOSE),
+            _ => ("The form is off until setup ends.", CANCEL),
+        };
+        ui.label(label);
+        // Shown here, beside the stop button: the app's own Stop waiting is not drawn on this screen.
         if let Some(waiting) = wizard.waiting() {
             ui.label(waiting);
         }
-        let cancel = ui.button(CANCEL);
+        let cancel = ui.button(stop);
         // Not under a question: the dialog would lose its default answer.
         if wizard.refocus.is_some() && !wizard.asking && ui.memory(|memory| memory.focused().is_none()) {
             cancel.request_focus();
@@ -501,13 +540,24 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
 /// those domains only. Typing a new one is the default, as a token for each domain is safer.
 fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&Target>) {
     let offered = target.map_or_else(Vec::new, |target| saved_tokens(config, &target.path));
-    if wizard.reuse.as_ref().is_some_and(|source| !offered.iter().any(|shared| shared.path == *source)) {
-        wizard.reuse = None; // that file is no longer offered for this domain
+    // Drop a chosen saved token only when the domain is valid and that file is no longer offered
+    // for it. While the domain is being edited (target is None), the choice stays; when it is
+    // dropped, the screen says why rather than silently switching back to a typed token.
+    if target.is_some()
+        && wizard.reuse.as_ref().is_some_and(|source| !offered.iter().any(|shared| shared.path == *source))
+    {
+        wizard.reuse = None;
+        wizard.problem = Some(TOKEN_GONE.to_string());
     }
     if !offered.is_empty() {
+        let previous = wizard.reuse.clone();
         ui.radio_value(&mut wizard.reuse, None, NEW_TOKEN);
         for shared in &offered {
             ui.radio_value(&mut wizard.reuse, Some(shared.path.clone()), shared.label());
+        }
+        // A typed token is not used once a saved one is chosen; clear it so it is not kept.
+        if previous != wizard.reuse && wizard.reuse.is_some() {
+            wizard.token.clear();
         }
     }
     if wizard.reuse.is_none() {
@@ -814,6 +864,27 @@ pub mod tests {
     }
 
     #[test]
+    fn a_step_that_fails_shows_where_setup_stopped_and_how_to_go_on() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        // The zone needs attention in Cloudflare, so step 6 fails instead of waiting for it.
+        let mut window = open(&config, "moved");
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        press(&mut window, "Yes");
+        // A stop on a real error, not a Cancel: the screen names the step and shows its advice.
+        window.get_by_label("Setup stopped");
+        window.get_by_label("Setup stopped at: Waiting for zone activation (nameserver propagation)");
+        assert!(shown(&window, "zone status 'moved' needs attention"), "{}", tree_text(&window).join("\n"));
+        assert!(shown(
+            &window,
+            "Next: compare the nameservers at your domain registrar with those on Cloudflare Overview"
+        ));
+        assert!(shown(&window, "Wait for propagation (up to 24–48 hours)"));
+        assert_eq!(writes(&window), Vec::<String>::new(), "a failed step changes nothing at Cloudflare");
+    }
+
+    #[test]
     fn a_wait_is_said_beside_cancel_and_the_app_adds_no_stop_waiting() {
         let directory = TempDir::new();
         let config = directory.0.join("config.env");
@@ -989,6 +1060,45 @@ pub mod tests {
         press(&mut window, START);
         window.get_by_label(TOKEN_NEEDED);
         assert_eq!(requests(&window), Vec::new());
+    }
+
+    #[test]
+    fn a_chosen_saved_token_survives_editing_the_domain() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let mut window = open(&config, "active");
+        window.set_size(egui::vec2(720.0, 600.0));
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+
+        // A typed token is cleared once a saved one is chosen: the saved token is used, not the typed one.
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "typed-before-choosing");
+        window.get_by_label("Use the token saved for other.example").click();
+        window.run();
+        assert_eq!(window.state().wizard.reuse.as_deref(), Some(config.as_path()));
+        assert_eq!(window.state().wizard.token, "", "the typed token is cleared when a saved one is chosen");
+
+        // Editing the domain through a briefly invalid value keeps the choice.
+        type_into(&mut window, Role::TextInput, "Domain", "example.");
+        window.run();
+        assert_eq!(
+            window.state().wizard.reuse.as_deref(),
+            Some(config.as_path()),
+            "the choice survives a briefly invalid domain mid-edit"
+        );
+
+        // The domain valid again, the choice is still selected.
+        type_into(&mut window, Role::TextInput, "Domain", "example.com");
+        window.run();
+        assert_eq!(window.state().wizard.reuse.as_deref(), Some(config.as_path()));
+
+        // The saved token removed while the domain stays valid: the choice is dropped and the
+        // screen says why, instead of silently switching back to a typed token.
+        std::fs::write(&config, settings("other.example", "")).unwrap();
+        window.run();
+        assert_eq!(window.state().wizard.reuse, None, "the choice is dropped when the token is gone");
+        assert!(shown(&window, TOKEN_GONE), "the screen says why the choice was dropped");
     }
 
     #[test]

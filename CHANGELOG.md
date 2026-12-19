@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- On the Setup screen, choosing a GoDaddy domain no longer reads as a setup run
+  (#187). While the choice runs, the form used to say it was off until setup
+  ended and the stop button said Cancel setup; the form now says it is off until
+  the domain choice ends, and the button says Cancel choosing the domain.
+  Preview and setup runs keep their current words.
+
+- On the Setup screen, a saved token chosen for another domain is now kept
+  while the domain name is being edited (#179). Editing the domain used to
+  clear the choice silently whenever the name was briefly invalid mid-edit,
+  switching back to "Enter a new token" without a word; the choice now stays
+  until the domain is valid again, and when it has to be dropped — the saved
+  token is no longer offered for the domain — the screen says why. A token
+  typed before a saved one is chosen is cleared, so it is not used instead of
+  the chosen one.
+
+- A GoDaddy domain chosen on the Setup screen is now set up in the same
+  environment and with the same token it was chosen in (#186). Choosing reads
+  them from the app's file, and Start setup used to read them from the domain's
+  own file instead, so the two could disagree: a domain chosen in `ote` was set
+  up in `prod`, and a still-valid sign-in did not count, asking for a second
+  one. The run now carries the app's file's `GDDY_ENV` and `GDDY_PAT` and saves
+  them into the domain's file, so later runs agree too.
+
+- When `cmail forward --save` has to wait for another program that is saving
+  the configuration, cmail now says so before it waits (#133). The test of that
+  save no longer depends on how fast the machine is.
+
+- The Send as screen shows Google's January 2027 notice in every state (#177).
+  When the guide cannot load — a missing or incomplete configuration file — the
+  screen still shows the notice that Google removes third-party "Send as"
+  starting January 2027, under the load error, instead of hiding it; when the
+  guide loads, the notice still sits above the first step.
+
 - The desktop app has a new look, the website's: black text on white, one gray
   for what is secondary, and green only beside the screen shown. A sidebar groups
   the eight screens by task and names the configuration file and which tokens it
