@@ -1981,6 +1981,28 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_with_twenty_options_lets_every_option_be_scrolled_into_the_window() {
+        let options: Vec<String> = (1..=20).map(|n| format!("domain-{n}.example")).collect();
+        let kind = Kind::Choose { question: "Which domain should receive mail?".into(), options };
+        let mut window = question(&[], kind);
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        let cancel = window.get_by_label("Cancel").rect();
+        assert!(cancel.top() >= 0.0 && cancel.bottom() <= 420.0, "Cancel is out of the window: {cancel:?}");
+        // The options list is capped, so most options start out of view: each one must scroll into the window.
+        for n in 1..=20 {
+            let label = format!("domain-{n}.example");
+            window.get_by_label(&label).scroll_to_me();
+            window.run();
+            let rect = window.get_by_label(&label).rect();
+            assert!(rect.top() >= 0.0 && rect.bottom() <= 420.0, "{label} cannot be scrolled into the window: {rect:?}");
+        }
+        window.get_by_label("domain-20.example").click();
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::Pick(19)), "the last option answers once scrolled into view");
+    }
+
+    #[test]
     fn the_app_looks_for_tools_in_the_usual_install_places() {
         let home = Path::new("/Users/someone");
         assert_eq!(
