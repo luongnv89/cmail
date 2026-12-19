@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Setup screen words its stopped advice for the app (#166). Where the app has a screen,
+  field or button for the next step — the form, the Settings screen, Choose GoDaddy domain —
+  the advice names it instead of the terminal command, so a stop can be followed without a
+  terminal; `cmail setup` at a terminal keeps its current recovery text.
+
 - A GoDaddy domain chosen on the Setup screen is now set up in the same
   environment and with the same token it was chosen in (#186). Choosing reads
   them from the app's file, and Start setup used to read them from the domain's
