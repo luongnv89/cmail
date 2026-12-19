@@ -177,6 +177,9 @@
   (#185): `gddy auth login` is ended within seconds instead of running until it
   finishes or times out, and no further `gddy` call is made. A call that changes
   something, such as a domain purchase, still runs to its end.
+- In the desktop app, a focused black button keeps its whole focus ring in view
+  (#194): the ring is painted through a clip rect grown to fit it, so a button at
+  the left edge of a scrolling screen shows the ring on all four sides.
 
 ## v0.7.0 — 2026-12-16
 
