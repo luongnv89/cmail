@@ -1995,7 +1995,10 @@ mod tests {
             window.get_by_label(&label).scroll_to_me();
             window.run();
             let rect = window.get_by_label(&label).rect();
-            assert!(rect.top() >= 0.0 && rect.bottom() <= 420.0, "{label} cannot be scrolled into the window: {rect:?}");
+            assert!(
+                rect.top() >= 0.0 && rect.bottom() <= 420.0,
+                "{label} cannot be scrolled into the window: {rect:?}"
+            );
         }
         window.get_by_label("domain-20.example").click();
         window.run();
