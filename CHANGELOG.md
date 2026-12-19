@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `cmail app --install-launcher` (macOS) creates a launcher app in
+  `~/Applications` that opens cmail. The launcher resolves cmail when it runs —
+  on `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin` — and stores no
+  versioned install path, so it keeps working across `brew upgrade`; running the
+  flag again refreshes the bundle. Off macOS the flag exits 1 and says the
+  bundle is macOS only. (#100).
+
 - The Send as screen shows Google's January 2027 notice in every state (#177).
   When the guide cannot load — a missing or incomplete configuration file — the
   screen still shows the notice that Google removes third-party "Send as"
