@@ -30,7 +30,9 @@ impl Words for Window {
             Step::EnableSending | Step::AnswerSending | Step::StartSending => "Turn on sending".into(),
             Step::Settings | Step::CreateSettings => "Settings".into(),
             Step::Set(key) => format!("Settings > {key}"),
+            Step::SetValue(key, _) => format!("Settings > {key}"),
             Step::Forward(rerun) => format!("Change {}", rerun.address),
+            Step::ForwardEach => "Change each address".into(),
             Step::VerifyInbox => "Inboxes".into(),
             Step::Give(input) => format!("fill in {}", self.input(*input)),
         }

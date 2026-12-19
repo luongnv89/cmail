@@ -108,24 +108,27 @@ impl<'a> Context<'a> {
         self.prompts.progress(Progress::Done(message));
     }
 
-    pub fn note(&self, message: &str) {
-        self.prompts.progress(Progress::Note(message));
+    pub fn note(&self, problem: impl Into<Problem>) {
+        let problem = problem.into();
+        self.prompts.progress(Progress::Note(&problem));
     }
 
     pub fn waiting(&self, message: &str) {
         self.prompts.progress(Progress::Waiting(message));
     }
 
-    pub fn warn(&self, message: &str) {
-        self.prompts.progress(Progress::Warn(message));
+    pub fn warn(&self, problem: impl Into<Problem>) {
+        let problem = problem.into();
+        self.prompts.progress(Progress::Warn(&problem));
     }
 
     pub fn text(&self, text: &str) {
         self.prompts.progress(Progress::Text(text));
     }
 
-    pub fn result(&self, text: &str) {
-        self.prompts.progress(Progress::Result(text));
+    pub fn result(&self, problem: impl Into<Problem>) {
+        let problem = problem.into();
+        self.prompts.progress(Progress::Result(&problem));
     }
 
     /// Stop here with [`Error::Cancelled`] if the user asked to stop. Call it only where stopping

@@ -321,16 +321,16 @@ impl<T: Send> Prompts for Dialogs<T> {
                 *locked(&self.shared.waiting) = Some(text.to_string());
                 self.window.request_repaint();
             }
-            Progress::Warn(text) => self.line(format!("Warning: {text}")),
+            Progress::Warn(problem) => self.line(format!("Warning: {}", problem.sentence(&AppWords))),
             Progress::Text(text) => self.line(text.trim_end_matches('\n').to_string()),
-            Progress::Info(text) | Progress::Done(text) | Progress::Note(text) | Progress::Result(text) => {
-                self.line(text.to_string())
-            }
+            Progress::Note(problem) => self.line(problem.sentence(&AppWords)),
+            Progress::Info(text) | Progress::Done(text) => self.line(text.to_string()),
+            Progress::Result(problem) => self.line(problem.sentence(&AppWords)),
         }
     }
 }
 
-/// How the app names what an error tells the user to do: a screen when it has one (the Setup screen
+/// How the app names what a message tells the user to do: a screen when it has one (the Setup screen
 /// for setup, the Addresses screen for where an address forwards, the Settings screen for a
 /// setting, the Sending screen for enabling sending again), else the command line. Creating the
 /// sending token is left to the command line: the Sending screen needs it set first.
@@ -345,11 +345,13 @@ impl Words for AppWords {
             Step::Settings => "the Settings screen".into(),
             Step::CreateSettings => "cmail config init in a terminal".into(),
             Step::Set(key) => format!("{key} on the Settings screen"),
+            Step::SetValue(key, _) => format!("{key} on the Settings screen"),
             Step::Forward(rerun) => match &rerun.action {
                 Action::Destination(inbox) => format!("{CHANGE} with {inbox} on the Addresses screen"),
                 Action::Save(_) => format!("{SAVE} on the Addresses screen"),
                 Action::Switch => format!("{SWITCH} on the Addresses screen"),
             },
+            Step::ForwardEach => "the Addresses screen".into(),
             Step::VerifyInbox => format!("{CHANGE} on the Addresses screen"),
             Step::Give(input) => format!("enter {}", self.input(*input)),
         }
@@ -731,6 +733,8 @@ pub mod tests {
             (Step::AnswerSetup, "setup on the Setup screen"),
             (Step::Settings, "the Settings screen"),
             (Step::Set("CF_ZONE_ID"), "CF_ZONE_ID on the Settings screen"),
+            (Step::SetValue("DEST_EMAIL", "new@example.net".into()), "DEST_EMAIL on the Settings screen"),
+            (Step::ForwardEach, "the Addresses screen"),
             (Step::CreateSettings, "cmail config init in a terminal"),
             (Step::Give(Input::Domain), "enter the domain"),
             (Step::VerifyInbox, "Change to this inbox on the Addresses screen"),

@@ -1,7 +1,8 @@
 //! Offline helpers for tests that drive core commands in this process: scripted answers instead
 //! of a terminal, and a loopback Cloudflare API instead of the network.
 
-use cmail::config::KEYS;
+use cmail::config::{is_secret, KEYS};
+use cmail::error::{Input, Step, Words};
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -59,6 +60,54 @@ impl Scripted {
     }
 }
 
+/// How the tests name what a reported line tells the user to do: as the command line does with
+/// `cmail`. This mirrors `src/wording.rs`, which the integration tests cannot reach; the binary's
+/// unit tests check the two wordings agree.
+pub struct Commands;
+
+impl Words for Commands {
+    fn step(&self, step: &Step) -> String {
+        match step {
+            Step::Setup => "cmail setup".into(),
+            Step::AnswerSetup => "cmail setup in an interactive terminal".into(),
+            Step::EnableSending => "cmail sending enable".into(),
+            Step::AnswerSending => "cmail sending enable in an interactive terminal".into(),
+            Step::StartSending => "cmail sending enable in a terminal".into(),
+            Step::Settings => "cmail config".into(),
+            Step::CreateSettings => "cmail config init".into(),
+            Step::Set(key) if is_secret(key) => format!("cmail config set {key} --stdin"),
+            Step::Set(key) => {
+                format!("cmail config set {key} {}", if *key == "DEST_EMAIL" { "EMAIL" } else { "VALUE" })
+            }
+            Step::SetValue(key, _) if is_secret(key) => format!("cmail config set {key} --stdin"),
+            Step::SetValue(key, value) => format!("cmail config set {key} {value}"),
+            Step::Forward(rerun) => rerun.command("cmail"),
+            Step::ForwardEach => "cmail forward".into(),
+            Step::VerifyInbox => "cmail forward or cmail setup".into(),
+            Step::Give(Input::Domain) => "pass --domain for another domain".into(),
+            Step::Give(Input::Message) => "pass MESSAGE or pipe text to --stdin".into(),
+            Step::Give(Input::Recipient) => "pass --to EMAIL".into(),
+            Step::Give(Input::Sender) => "pass --from LOCAL".into(),
+            Step::Give(input) => format!("pass {}", self.input(*input)),
+        }
+    }
+
+    fn input(&self, input: Input) -> String {
+        match input {
+            Input::Address => "ADDRESS",
+            Input::Domain => "--domain",
+            Input::DomainAndToken => "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN",
+            Input::Destination => "--destination",
+            Input::SavedInbox => "--save",
+            Input::Message => "MESSAGE",
+            Input::Subject => "--subject",
+            Input::Recipient => "--to",
+            Input::Sender => "--from",
+        }
+        .into()
+    }
+}
+
 impl Prompts for Scripted {
     fn confirm(&self, question: &str) -> bool {
         match self.next(format!("confirm: {question}")) {
@@ -106,11 +155,11 @@ impl Prompts for Scripted {
             Progress::Step { title, .. } => format!("step: {title}"),
             Progress::Info(text) => format!("info: {text}"),
             Progress::Done(text) => format!("done: {text}"),
-            Progress::Note(text) => format!("note: {text}"),
+            Progress::Note(problem) => format!("note: {}", problem.sentence(&Commands)),
             Progress::Waiting(text) => format!("waiting: {text}"),
-            Progress::Warn(text) => format!("warn: {text}"),
+            Progress::Warn(problem) => format!("warn: {}", problem.sentence(&Commands)),
             Progress::Text(text) => format!("text: {text}"),
-            Progress::Result(text) => format!("result: {text}"),
+            Progress::Result(problem) => format!("result: {}", problem.sentence(&Commands)),
         });
     }
 }

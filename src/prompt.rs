@@ -6,6 +6,7 @@
 //! No answer (input ended, the window was closed) is never an approval: `confirm` returns
 //! false and the others return `None`, and the command stops without writing.
 
+use crate::error::Problem;
 use std::time::Instant;
 
 /// What a command reports while it runs.
@@ -17,17 +18,19 @@ pub enum Progress<'a> {
     Info(&'a str),
     /// Something finished.
     Done(&'a str),
-    /// Detail under the previous message.
-    Note(&'a str),
+    /// Detail under the previous message. It can hold a next step, which each program names.
+    Note(&'a Problem),
     /// What a wait is waiting for. It repeats on every recheck, so show each distinct text once
     /// where a live wait is on screen.
     Waiting(&'a str),
-    /// A risk, or something the user must do. Always shown.
-    Warn(&'a str),
+    /// A risk, or something the user must do. Always shown. It can hold a next step, which each
+    /// program names.
+    Warn(&'a Problem),
     /// Preformatted text the user needs to answer or act. Always shown, line breaks included.
     Text(&'a str),
-    /// The command's result (stdout on the command line). Always shown.
-    Result(&'a str),
+    /// The command's result (stdout on the command line). Always shown. It can hold a next step,
+    /// which each program names.
+    Result(&'a Problem),
 }
 
 /// One stretch of a longer wait, such as 15 seconds between two checks.
