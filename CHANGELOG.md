@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Addresses and Inboxes screens name the Settings screen when DOMAIN or
+  CLOUDFLARE_API_TOKEN is missing, where both can be set, instead of saying they
+  are in the configuration file (#149). A message about another domain's file
+  keeps naming that file.
+
 - The Domains and Inboxes screens show the token-permission hint next to a
   domain whose Cloudflare read is refused (HTTP 401/403), as the CLI prints
   it, instead of dropping it; the other domains on the screen still load

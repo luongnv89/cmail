@@ -535,7 +535,7 @@ mod tests {
         let error = load(&Context::new(&Silent), directory.0.join("missing.env")).unwrap_err();
         assert_eq!(
             describe(&error),
-            "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file are required; run setup on the Setup screen first"
+            "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
         );
     }
 
