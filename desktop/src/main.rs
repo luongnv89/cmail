@@ -342,6 +342,30 @@ impl App {
         self.recheck.due();
     }
 
+    /// The Addresses panel's change, once one has ended.
+    fn panel_change(&mut self, ctx: &egui::Context) {
+        let ended = self.panel.finished(&mut self.dialog);
+        if let addresses::Ended::Change { listing, changed } = ended {
+            self.after_change(ctx, listing, changed);
+        }
+    }
+
+    /// A change from the Addresses panel ended: the addresses read again after it replace the
+    /// table; when it wrote something but no listing came back — a registration waits for its
+    /// verification email, or the reload after a made change failed — the addresses load again
+    /// now. The inboxes are read again when their screen is next shown. A load in progress is
+    /// left to end.
+    fn after_change(&mut self, ctx: &egui::Context, listing: Option<Listing>, changed: bool) {
+        if let Some(listing) = listing {
+            self.state = State::Loaded(listing);
+        } else if changed && self.loading.is_none() {
+            self.load(ctx);
+        }
+        if changed && self.loading_inboxes.is_none() {
+            self.inboxes = None;
+        }
+    }
+
     /// Read pending domains again when due, whichever screen is shown; a Domains screen that has loaded
     /// shows what was read.
     fn recheck_domains(&mut self, ctx: &egui::Context) {
@@ -434,9 +458,7 @@ impl eframe::App for App {
         if let Some(answer) = finished(&mut self.loading_inboxes, &mut self.dialog) {
             self.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
-        if let Some(listing) = self.panel.finished(&mut self.dialog) {
-            self.state = State::Loaded(listing);
-        }
+        self.panel_change(ctx);
         if let Some(answer) = finished(&mut self.loading_domains, &mut self.dialog) {
             self.domains = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
