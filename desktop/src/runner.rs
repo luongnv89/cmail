@@ -24,7 +24,7 @@ use cmail::error::{die, Error, Input, Result, Step, Words};
 use cmail::forward::Action;
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -371,9 +371,39 @@ impl Words for AppWords {
     }
 }
 
+/// How the app words a problem in the configuration file at `path`, which the Settings screen does not edit.
+pub struct FileWords<'a> {
+    path: &'a Path,
+}
+
+impl<'a> FileWords<'a> {
+    pub fn new(path: &'a Path) -> FileWords<'a> {
+        FileWords { path }
+    }
+}
+
+impl Words for FileWords<'_> {
+    fn step(&self, step: &Step) -> String {
+        match step {
+            Step::Settings => format!("the configuration file {}", self.path.display()),
+            Step::Set(key) => format!("{key} in the configuration file {}", self.path.display()),
+            _ => AppWords.step(step),
+        }
+    }
+
+    fn input(&self, input: Input) -> String {
+        AppWords.input(input)
+    }
+}
+
+/// An error as the window shows it, in the words of the screen that reports it.
+pub fn describe_with(error: &Error, words: &dyn Words) -> String {
+    error.problem().map_or_else(|| "the operation failed".into(), |problem| problem.sentence(words))
+}
+
 /// An error as the window shows it.
 pub fn describe(error: &Error) -> String {
-    error.problem().map_or_else(|| "the operation failed".into(), |problem| problem.sentence(&AppWords))
+    describe_with(error, &AppWords)
 }
 
 #[cfg(test)]
@@ -752,5 +782,17 @@ pub mod tests {
         ] {
             assert_eq!(AppWords.step(&step), words);
         }
+    }
+
+    #[test]
+    fn another_files_words_name_the_file_instead_of_the_settings_screen() {
+        let words = FileWords::new(Path::new("domains/exämple org.env"));
+        assert_eq!(words.step(&Step::Settings), "the configuration file domains/exämple org.env");
+        assert_eq!(
+            words.step(&Step::Set("CF_ZONE_ID")),
+            "CF_ZONE_ID in the configuration file domains/exämple org.env"
+        );
+        assert_eq!(words.step(&Step::Setup), AppWords.step(&Step::Setup));
+        assert_eq!(words.input(Input::Domain), AppWords.input(Input::Domain));
     }
 }

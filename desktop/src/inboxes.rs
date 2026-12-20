@@ -5,12 +5,12 @@
 //! The domains are the configuration file and the domain files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
 
-use crate::runner::{describe, AppWords};
+use crate::runner::{describe, describe_with, AppWords, FileWords};
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
-use cmail::domains::{self, State as FileState};
-use cmail::error::{die, Problem, Result, Step};
+use cmail::domains::{self, Entry, State as FileState};
+use cmail::error::{die, Error, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
 use serde_json::Value;
@@ -74,6 +74,23 @@ struct Zone {
     catch_all: Value,
 }
 
+/// A problem in the words of the file that can fix it: Settings edits only the default file.
+fn sentence_for(entry: &Entry, problem: &Problem) -> String {
+    if entry.default {
+        problem.sentence(&AppWords)
+    } else {
+        problem.sentence(&FileWords::new(&entry.path))
+    }
+}
+
+fn describe_for(entry: &Entry, error: &Error) -> String {
+    if entry.default {
+        describe(error)
+    } else {
+        describe_with(error, &FileWords::new(&entry.path))
+    }
+}
+
 /// Every configured domain's inboxes, by account. A domain that cannot be loaded is named with the
 /// reason, and the others still show.
 pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
@@ -88,7 +105,10 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
         match entry.state {
             FileState::Unused => continue,
             FileState::Invalid => {
-                let reason = entry.problem.map_or_else(|| "the file is not valid".into(), |p| p.sentence(&AppWords));
+                let reason = entry
+                    .problem
+                    .as_ref()
+                    .map_or_else(|| "the file is not valid".into(), |problem| sentence_for(&entry, problem));
                 skipped.push((name, reason));
                 continue;
             }
@@ -96,7 +116,7 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
         }
         match zone(ctx, &entry.path, &mut destinations) {
             Ok(zone) => zones.push(zone),
-            Err(error) => skipped.push((name, describe(&error))),
+            Err(error) => skipped.push((name, describe_for(&entry, &error))),
         }
     }
     Ok(group(zones, &destinations, skipped))
@@ -432,6 +452,52 @@ mod tests {
             let reads = requests.iter().filter(|request| request.contains(&format!("/accounts/{account}/"))).count();
             assert_eq!(reads, 1, "{account}: {requests:?}");
         }
+    }
+
+    #[test]
+    fn a_zone_mismatch_names_the_file_that_can_be_fixed() {
+        let _environment = environment();
+        let directory = TempDir::new();
+        let settings = |domain: &str, id: &str| {
+            format!("DOMAIN={domain}\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={id}\n")
+        };
+        let default_id = "a".repeat(32);
+        let other_id = "b".repeat(32);
+        let path = directory.config(&settings("example.com", &default_id));
+        let folder = directory.0.join("domains");
+        std::fs::create_dir(&folder).unwrap();
+        let other = folder.join("example.org.env");
+        std::fs::write(&other, settings("example.org", &other_id)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let routes = HashMap::from([
+            (
+                format!("GET /zones/{default_id}"),
+                json!({"id": default_id, "name": "wrong.example", "account": {"id": ONE, "name": "Work"}}),
+            ),
+            (
+                format!("GET /zones/{other_id}"),
+                json!({"id": other_id, "name": "wrong.example", "account": {"id": ONE, "name": "Work"}}),
+            ),
+        ]);
+        let (url, _) = cloudflare(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+
+        let inboxes = load(&Context::new(&Silent), path).unwrap();
+        assert_eq!(inboxes.skipped.len(), 2, "{:?}", inboxes.skipped);
+        assert_eq!(inboxes.skipped[0].0, "example.com");
+        assert_eq!(
+            inboxes.skipped[0].1,
+            "zone does not match DOMAIN or returned malformed data; check the Settings screen and the Cloudflare dashboard"
+        );
+        assert_eq!(inboxes.skipped[1].0, "example.org");
+        let expected = format!(
+            "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
+            other.display()
+        );
+        assert_eq!(inboxes.skipped[1].1, expected);
+        assert!(!inboxes.skipped[1].1.contains("Settings screen"));
     }
 
     #[test]
