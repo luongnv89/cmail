@@ -5,7 +5,7 @@
 //! The domains are the configuration file and the domain files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
 
-use crate::runner::{describe, describe_with, AppWords, FileWords};
+use crate::runner::{describe, describe_with, with_hints, AppWords, FileWords};
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
@@ -92,7 +92,8 @@ fn describe_for(entry: &Entry, error: &Error) -> String {
 }
 
 /// Every configured domain's inboxes, by account. A domain that cannot be loaded is named with the
-/// reason, and the others still show.
+/// reason and the hints its read reported, such as the token permission to add, and the others
+/// still show.
 pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
     let entries = domains::list(&path)?;
     if entries.is_empty() {
@@ -114,9 +115,10 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
             }
             FileState::Ready | FileState::Incomplete => {}
         }
+        let mark = ctx.warnings_mark();
         match zone(ctx, &entry.path, &mut destinations) {
             Ok(zone) => zones.push(zone),
-            Err(error) => skipped.push((name, describe_for(&entry, &error))),
+            Err(error) => skipped.push((name, with_hints(ctx, mark, describe_for(&entry, &error)))),
         }
     }
     Ok(group(zones, &destinations, skipped))
@@ -272,7 +274,7 @@ fn table(ui: &mut egui::Ui, account: &Account) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::tests::cloudflare;
+    use crate::runner::tests::{cloudflare, serving, Reply};
     use crate::tests::{environment, Silent, TempDir};
     use serde_json::json;
 
@@ -452,6 +454,65 @@ mod tests {
             let reads = requests.iter().filter(|request| request.contains(&format!("/accounts/{account}/"))).count();
             assert_eq!(reads, 1, "{account}: {requests:?}");
         }
+    }
+
+    /// A domain whose Cloudflare read is refused is named with the token-permission hint the CLI
+    /// prints for the same failure; the other domains still load.
+    #[test]
+    fn a_refused_read_names_the_token_permission_hint_and_the_other_domains_still_load() {
+        let _environment = environment();
+        let id = |c: char| c.to_string().repeat(32);
+        let refused = Reply::Status(
+            403,
+            json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}]}),
+        );
+        let routes = HashMap::from([
+            // example.com's zone read is refused; example.org is healthy.
+            (format!("GET /zones/{}", id('a')), vec![refused]),
+            (
+                format!("GET /zones/{}", id('b')),
+                vec![Reply::Result(
+                    json!({"id": id('b'), "name": "example.org", "account": {"id": ONE, "name": "Work"}}),
+                )],
+            ),
+            (
+                format!("GET /accounts/{ONE}/email/routing/addresses?per_page=50&page=1"),
+                vec![Reply::Result(json!([verified("owner@example.net")]))],
+            ),
+            (format!("GET /zones/{}/email/routing/rules?per_page=50&page=1", id('b')), vec![Reply::Result(json!([]))]),
+            (format!("GET /zones/{}/email/routing/rules/catch_all", id('b')), vec![Reply::Result(Value::Null)]),
+        ]);
+        let (url, _, _) = serving(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let settings = |domain: &str, zone: char| {
+            format!(
+                "DOMAIN={domain}\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={}\n",
+                id(zone)
+            )
+        };
+        let path = directory.config(&settings("example.com", 'a'));
+        std::fs::create_dir(directory.0.join("domains")).unwrap();
+        let own = directory.0.join("domains").join("example.org.env");
+        std::fs::write(&own, settings("example.org", 'b')).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let inboxes = load(&Context::new(&Silent), path).unwrap();
+        assert_eq!(
+            shown(&inboxes),
+            [(
+                format!("Cloudflare account Work ({ONE})"),
+                strings(&["example.org"]),
+                vec![("owner@example.net".into(), "verified", vec![])],
+            )]
+        );
+        let detail = "[{\"code\":10000,\"message\":\"Authentication error\"}]";
+        let reason = format!(
+            "Cloudflare API error: GET /zones/{} (HTTP 403): {detail}\ncheck Zone Resources includes example.com; grant Zone > Zone > Read",
+            id('a')
+        );
+        assert_eq!(inboxes.skipped, [("example.com".to_string(), reason)]);
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Domains and Inboxes screens show the token-permission hint next to a
+  domain whose Cloudflare read is refused (HTTP 401/403), as the CLI prints
+  it, instead of dropping it; the other domains on the screen still load
+  (#145).
+
 - The Inboxes screen points errors about another domain's configuration file to
   that file instead of the Settings screen (#148). Errors about the app's own
   file keep the Settings screen next step.

@@ -406,6 +406,17 @@ pub fn describe(error: &Error) -> String {
     describe_with(error, &AppWords)
 }
 
+/// A failed read as the screen shows it: its sentence, then each hint the run reported since
+/// `mark` (the token permission to add, as the CLI prints it), one per line. A read that
+/// reported no hint keeps its sentence alone.
+pub fn with_hints(ctx: &Context<'_>, mark: usize, sentence: String) -> String {
+    let hints = ctx.warnings_since(mark);
+    if hints.is_empty() {
+        return sentence;
+    }
+    std::iter::once(sentence).chain(hints).collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -463,6 +474,8 @@ pub mod tests {
         Result(Value),
         /// A body sent as it is, such as public DNS answers.
         Raw(Value),
+        /// A refusal: the HTTP status and the body sent as it is, such as a Cloudflare error.
+        Status(u16, Value),
         /// `before` until the server has received the write `after`, then `then`: what Cloudflare
         /// lists changes once something is added to it.
         Changes { after: String, before: Box<Reply>, then: Box<Reply> },
@@ -509,10 +522,13 @@ pub mod tests {
                     reply = Some(*if written { then } else { before });
                 }
                 let (status, answer) = match reply {
-                    Some(Reply::Result(result)) => ("200 OK", json!({"success": true, "result": result}).to_string()),
-                    Some(Reply::Raw(body)) => ("200 OK", body.to_string()),
+                    Some(Reply::Result(result)) => {
+                        ("200 OK".to_string(), json!({"success": true, "result": result}).to_string())
+                    }
+                    Some(Reply::Raw(body)) => ("200 OK".to_string(), body.to_string()),
+                    Some(Reply::Status(status, body)) => (format!("{status} Refused"), body.to_string()),
                     Some(Reply::Changes { .. }) | None => {
-                        ("500 Internal Server Error", "unexpected request".to_string())
+                        ("500 Internal Server Error".to_string(), "unexpected request".to_string())
                     }
                 };
                 sent.lock().unwrap().push((request.clone(), String::from_utf8_lossy(&body).into_owned()));
