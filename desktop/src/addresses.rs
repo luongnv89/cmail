@@ -143,7 +143,13 @@ impl Panel {
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for forwarding in &listing.addresses {
-                    ui.selectable_value(&mut self.chosen, Some(forwarding.address.clone()), &forwarding.address);
+                    // A rule the core would refuse is marked, so it is never chosen by surprise.
+                    let label = if forwarding.changeable {
+                        forwarding.address.clone()
+                    } else {
+                        format!("{} (not changeable)", forwarding.address)
+                    };
+                    ui.selectable_value(&mut self.chosen, Some(forwarding.address.clone()), label);
                 }
             });
         combo.response.labelled_by(label.id);
@@ -168,7 +174,7 @@ impl Panel {
         ui.add(field).labelled_by(label.id);
         let busy = self.busy();
         let mut pressed = None;
-        ui.add_enabled_ui(!busy, |ui| {
+        ui.add_enabled_ui(!busy && forwarding.changeable, |ui| {
             for name in [CHANGE, SAVE, SWITCH] {
                 let button = ui.button(name);
                 if self.ended && self.pressed == Some(name) && self.keyboard {
@@ -182,6 +188,13 @@ impl Panel {
         });
         if busy {
             ui.label("The buttons are off until the change in progress ends.");
+        } else if !forwarding.changeable {
+            // The core refuses this rule, so the panel says so before anything is tried, in the
+            // core's own words, and names where the rule can be changed.
+            ui.label(format!(
+                "{} has more than one rule, a custom matcher, a Worker-managed rule or an action other than one forward, so cmail will not edit it. Change it in Cloudflare > {} > Email > Email Routing > Routing rules",
+                forwarding.address, listing.domain
+            ));
         }
         let pressed = pressed?;
         self.pressed = Some(pressed);
@@ -550,6 +563,47 @@ mod tests {
         assert_eq!(window.query_all_by_label(cancelled).count(), 0, "the last outcome goes when a change starts");
         press(&mut window, "No");
         announced(&window, cancelled);
+    }
+
+    /// A rule the core refuses: created outside the API, here by a Worker.
+    fn worker_rule() -> Value {
+        json!({
+            "id": "r2", "name": "worker rule", "enabled": true, "priority": 4, "source": "worker",
+            "matchers": [{"type": "literal", "field": "to", "value": "bot@example.com"}],
+            "actions": [{"type": "forward", "value": ["owner@example.net"]}],
+        })
+    }
+
+    #[test]
+    fn an_address_whose_rule_the_core_would_refuse_is_marked_and_not_offered() {
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            format!("GET /zones/{ZONE}/email/routing/rules?per_page=50&page=1"),
+            vec![Reply::Result(json!([rule("owner@example.net"), worker_rule()]))],
+        );
+        let mut window = open_answering(&[], "new@example.net", overrides);
+        let notice = "bot@example.com has more than one rule, a custom matcher, a Worker-managed rule or an \
+                      action other than one forward, so cmail will not edit it. Change it in Cloudflare > \
+                      example.com > Email > Email Routing > Routing rules";
+        // The combo marks the refused address and offers the changeable one unchanged.
+        window.get_by_role(Role::ComboBox).click();
+        window.run();
+        window.get_by_role_and_label(Role::Button, "bot@example.com (not changeable)");
+        window.get_by_role_and_label(Role::Button, "hello@example.com");
+        window.get_by_role_and_label(Role::Button, "bot@example.com (not changeable)").click();
+        window.run();
+        // The panel says why before anything is tried, and no button can start a change.
+        window.get_by_label(notice);
+        for button in [CHANGE, SAVE, SWITCH] {
+            assert!(window.get_by_label(button).accesskit_node().is_disabled(), "{button} must be off");
+        }
+        assert_eq!(writes(&window), Vec::<String>::new(), "nothing can be tried, so nothing is written");
+        // The changeable address keeps its plain label, its buttons and no notice.
+        choose(&mut window, "hello@example.com", "");
+        assert_eq!(window.query_all_by_label(notice).count(), 0, "the notice is only for a refused rule");
+        for button in [CHANGE, SAVE, SWITCH] {
+            assert!(!window.get_by_label(button).accesskit_node().is_disabled(), "{button} stays on");
+        }
     }
 
     #[test]
