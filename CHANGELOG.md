@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The Inboxes screen points errors about another domain's configuration file to
+  that file instead of the Settings screen (#148). Errors about the app's own
+  file keep the Settings screen next step.
+
 - The desktop app announces each reload once to a screen reader (#136). A
   screen's heading is no longer a live region, so a load that starts, finishes
   or fails is read out once, through the status under the heading, instead of
