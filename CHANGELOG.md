@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The desktop app announces each reload once to a screen reader (#136). A
+  screen's heading is no longer a live region, so a load that starts, finishes
+  or fails is read out once, through the status under the heading, instead of
+  the heading being read out again alongside it.
+
 - The Addresses screen no longer offers a change the core would refuse (#157).
   An address whose rule is not one `cmail forward` would edit — a Worker-managed
   rule, more than one rule or destination, or an action other than one forward —
