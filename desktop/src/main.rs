@@ -1020,8 +1020,9 @@ fn screen<T>(
         State::Failed(message) => (words.failed.to_owned(), message.clone()),
         State::Loaded(loaded) => title(loaded),
     };
-    // Every state draws these two first, so they keep their ids, and a screen reader
-    // reads out their new text when a load starts, finishes or fails.
+    // Every state draws these two first, so they keep their ids; a screen reader reads
+    // out the status's new text when a load starts, finishes or fails, and not the
+    // heading's, so a reload is announced once.
     // The heading and status on the left, Reload on the right once there is something to reload.
     let mut reload = None;
     ui.horizontal_top(|ui| {
@@ -1056,8 +1057,8 @@ fn rule(ui: &mut egui::Ui) {
     ui.add_space(theme::GAP * 1.5);
 }
 
-/// A screen's heading and the status under it, both read out when their text changes. It also
-/// names the window.
+/// A screen's heading and the status under it. The status is read out when its text
+/// changes and the heading is not, so a reload is announced once. It also names the window.
 fn headline(ui: &mut egui::Ui, heading: &str, status: &str) {
     headline_in(ui, heading, status, theme::MUTED);
 }
@@ -1068,12 +1069,12 @@ fn headline_in(ui: &mut egui::Ui, heading: &str, status: &str, tone: egui::Color
     let heading_id = ui.heading(heading).id;
     let status = ui.label(egui::RichText::new(status).color(tone)).id;
     ui.ctx().accesskit_node_builder(heading_id, |node| {
-        // A label's text is its value; a heading is named by its label.
+        // A label's text is its value; a heading is named by its label. It is not a live
+        // region: a load is announced once, through the status below.
         node.set_role(Role::Heading);
         node.clear_value();
         node.set_label(heading);
         node.set_level(1);
-        node.set_live(Live::Polite);
     });
     ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
 }
@@ -1813,19 +1814,25 @@ mod tests {
     #[test]
     fn a_screen_reader_is_told_when_a_load_finishes_or_fails() {
         let mut window = app(State::Loading);
+        // The status is the one live region, so a load is announced once through it.
         let live = |window: &Harness<'_, (State, bool)>, text: &str| {
             let node = window.get_by_label(text).accesskit_node();
             assert_eq!(node.live(), Live::Polite, "{text} must be live");
             node.id()
         };
-        let (heading, status) = (live(&window, "cmail"), live(&window, "Loading addresses…"));
+        let quiet = |window: &Harness<'_, (State, bool)>, text: &str| {
+            let node = window.get_by_label(text).accesskit_node();
+            assert_eq!(node.live(), Live::Off, "{text} must not be read out again");
+            node.id()
+        };
+        let (heading, status) = (quiet(&window, "cmail"), live(&window, "Loading addresses…"));
         window.state_mut().0 = State::Loaded(sample());
         window.run();
-        assert_eq!((live(&window, "example.com"), live(&window, "4 addresses, 3 enabled")), (heading, status));
+        assert_eq!((quiet(&window, "example.com"), live(&window, "4 addresses, 3 enabled")), (heading, status));
         window.state_mut().0 = State::Failed("cmail: a domain is required".into());
         window.run();
-        let failed = (live(&window, "Could not load addresses"), live(&window, "cmail: a domain is required"));
-        assert_eq!(failed, (heading, status), "the same nodes must change, so the change is read out");
+        let failed = (quiet(&window, "Could not load addresses"), live(&window, "cmail: a domain is required"));
+        assert_eq!(failed, (heading, status), "the same nodes must change, so the status change is read out");
     }
 
     #[test]
