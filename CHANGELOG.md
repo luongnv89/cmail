@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The Inboxes screen points errors about another domain's configuration file to
+  that file instead of the Settings screen (#148). Errors about the app's own
+  file keep the Settings screen next step.
+
 - The README, setup guide, website and cmail-setup skill now cover both
   programs and several domains: the `cmail` CLI and the `cmail-app` desktop
   app in development for v0.8.0, and one configuration file per domain with
