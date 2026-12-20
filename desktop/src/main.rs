@@ -1993,6 +1993,44 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_phrase_answers_with_the_text_and_cancel_or_escape_with_no() {
+        let kind =
+            || Kind::TypePhrase { question: "Type the domain to remove it".into(), phrase: "example.com".into() };
+        // The hint says what to type, and OK answers with what was typed.
+        let mut window = question(&[], kind());
+        window.get_by_label("Type the domain to remove it");
+        window.get_by_label("Type example.com to continue");
+        window.get_by_role(Role::TextInput).type_text("example.com");
+        window.run();
+        window.get_by_label("OK").click();
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::Text("example.com".into())));
+        // Cancel and Escape answer no, as every cancel does.
+        let mut window = question(&[], kind());
+        window.get_by_label("Cancel").click();
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::No), "Cancel");
+        let mut window = question(&[], kind());
+        window.key_press(egui::Key::Escape);
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::No), "Escape");
+    }
+
+    #[test]
+    fn a_pause_continues_with_yes_and_cancels_with_no() {
+        let ask = || question(&[], Kind::Pause);
+        let window = ask();
+        window.get_by_label("Continue when you are ready.");
+        assert!(window.get_by_label("Cancel").is_focused(), "Cancel must be the default");
+        for (button, answer) in [("Continue", Answer::Yes), ("Cancel", Answer::No)] {
+            let mut window = ask();
+            window.get_by_label(button).click();
+            window.run();
+            assert_eq!(window.state(), &Some(answer), "{button}");
+        }
+    }
+
+    #[test]
     fn a_long_choice_scrolls_so_cancel_stays_in_the_window() {
         let lines: Vec<String> = (1..=40).map(|n| format!("Line {n} reported before the question.")).collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
