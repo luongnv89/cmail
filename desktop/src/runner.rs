@@ -20,7 +20,7 @@
 use crate::addresses::{CHANGE, SAVE, SWITCH};
 use crate::sending::ENABLE;
 use cmail::context::Context;
-use cmail::error::{die, Error, Input, Result, Step, Words};
+use cmail::error::{die, Error, Input, Part, Result, Step, Words};
 use cmail::forward::Action;
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 use eframe::egui;
@@ -369,6 +369,34 @@ impl Words for AppWords {
         }
         .into()
     }
+
+    /// The core writes the command line's verb before a step; when the step names one
+    /// of the app's own buttons, the app says "press" instead of "run" or "rerun".
+    fn text(&self, text: &str, next: Option<&Part>) -> String {
+        match next {
+            Some(Part::Step(step)) if names_a_button(step) => press(text),
+            _ => text.to_string(),
+        }
+    }
+}
+
+/// The steps AppWords names with one of the app's own buttons — the Addresses panel's
+/// three and the Sending screen's Enable sending, which those files note a next step
+/// names — as opposed to a screen, a field or a terminal command, which keep the verb
+/// the core writes.
+fn names_a_button(step: &Step) -> bool {
+    matches!(step, Step::Forward(_) | Step::VerifyInbox | Step::EnableSending)
+}
+
+/// The command-line verb the core writes at the end of `text` before a step, as the
+/// app says it before one of its own buttons.
+fn press(text: &str) -> String {
+    for verb in ["rerun: ", "run: ", "rerun "] {
+        if let Some(head) = text.strip_suffix(verb) {
+            return format!("{head}press ");
+        }
+    }
+    text.to_string()
 }
 
 /// How the app words a problem in the configuration file at `path`, which the Settings screen does not edit.
@@ -401,6 +429,11 @@ impl Words for FileWords<'_> {
             _ => AppWords.input(input),
         }
     }
+
+    fn text(&self, text: &str, next: Option<&Part>) -> String {
+        // The verb before a button is the app's, whatever file the words name.
+        AppWords.text(text, next)
+    }
 }
 
 /// An error as the window shows it, in the words of the screen that reports it.
@@ -428,6 +461,7 @@ pub fn with_hints(ctx: &Context<'_>, mark: usize, sentence: String) -> String {
 pub mod tests {
     use super::*;
     use crate::tests::{environment, TempDir};
+    use cmail::error::Problem;
     use cmail::forward::{Forward, Request, Rerun};
     use serde_json::{json, Value};
     use std::collections::HashMap;
@@ -805,6 +839,56 @@ pub mod tests {
         ] {
             assert_eq!(AppWords.step(&step), words);
         }
+    }
+
+    #[test]
+    fn a_next_step_naming_an_app_button_says_press_not_run() {
+        let rerun = |action| Step::Forward(Rerun { address: "hello@example.com".into(), domain: None, action });
+        // The core's verb before a step that names one of the app's buttons becomes "press".
+        for (text, step, expected) in [
+            (
+                "To save one, run: ",
+                rerun(Action::Save("EMAIL".into())),
+                "To save one, press Save this inbox on the Addresses screen",
+            ),
+            (
+                "click the link, then rerun: ",
+                rerun(Action::Destination("new@example.net".into())),
+                "click the link, then press Change to this inbox with new@example.net on the Addresses screen",
+            ),
+            (
+                "add the record, then rerun ",
+                Step::EnableSending,
+                "add the record, then press Enable sending on the Sending screen",
+            ),
+        ] {
+            let problem = Problem::new("m").next(" — ", text).step(step);
+            assert_eq!(problem.next_in(&AppWords).unwrap(), expected);
+        }
+        // A text that is no verb stays as written, even before a button.
+        let problem = Problem::new("m").next(": ", "add and verify it with ").step(Step::VerifyInbox);
+        assert_eq!(
+            problem.next_in(&AppWords).unwrap(),
+            "add and verify it with Change to this inbox on the Addresses screen"
+        );
+        // A verb before a screen, a field or a terminal command keeps the core's wording.
+        for (text, step, expected) in [
+            ("run ", Step::Setup, "run setup on the Setup screen"),
+            ("run ", Step::StartSending, "run cmail sending enable in a terminal"),
+            ("run ", Step::CreateSettings, "run cmail config init in a terminal"),
+            (
+                "or set it with ",
+                Step::Set("CF_SENDING_TOKEN"),
+                "or set it with CF_SENDING_TOKEN on the Settings screen",
+            ),
+        ] {
+            let problem = Problem::new("m").next(" — ", text).step(step);
+            assert_eq!(problem.next_in(&AppWords).unwrap(), expected);
+        }
+        // Another file's words say press for a button too.
+        let words = FileWords::new(Path::new("domains/exämple org.env"));
+        let problem = Problem::new("m").next(". ", "To save one, run: ").step(rerun(Action::Save("EMAIL".into())));
+        assert_eq!(problem.next_in(&words).unwrap(), "To save one, press Save this inbox on the Addresses screen");
     }
 
     #[test]
