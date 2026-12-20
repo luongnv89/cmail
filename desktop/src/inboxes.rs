@@ -567,7 +567,37 @@ mod tests {
         let error = load(&Context::new(&Silent), directory.0.join("missing.env")).unwrap_err();
         assert_eq!(
             describe(&error),
-            "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file are required; run setup on the Setup screen first"
+            "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
         );
+    }
+
+    /// A missing token names the file that can fix it: the Settings screen for the default file,
+    /// which it edits, and the domain's own file for another domain's, which it does not.
+    #[test]
+    fn a_missing_token_names_the_file_that_can_be_fixed() {
+        let _environment = environment();
+        let directory = TempDir::new();
+        let path = directory.config("DOMAIN=example.com\n");
+        let folder = directory.0.join("domains");
+        std::fs::create_dir(&folder).unwrap();
+        let other = folder.join("example.org.env");
+        std::fs::write(&other, "DOMAIN=example.org\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let inboxes = load(&Context::new(&Silent), path).unwrap();
+        assert_eq!(inboxes.skipped.len(), 2, "{:?}", inboxes.skipped);
+        assert_eq!(inboxes.skipped[0].0, "example.com");
+        assert_eq!(
+            inboxes.skipped[0].1,
+            "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
+        );
+        assert_eq!(inboxes.skipped[1].0, "example.org");
+        let expected = format!(
+            "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file {} are required; run setup on the Setup screen first",
+            other.display()
+        );
+        assert_eq!(inboxes.skipped[1].1, expected);
+        assert!(!inboxes.skipped[1].1.contains("Settings screen"));
     }
 }

@@ -359,7 +359,7 @@ impl Words for AppWords {
         match input {
             Input::Address => "the address",
             Input::Domain => "the domain",
-            Input::DomainAndToken => "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file",
+            Input::DomainAndToken => "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen",
             Input::Destination => "the inbox",
             Input::SavedInbox => "the inbox to save",
             Input::Message => "the message",
@@ -392,7 +392,14 @@ impl Words for FileWords<'_> {
     }
 
     fn input(&self, input: Input) -> String {
-        AppWords.input(input)
+        match input {
+            // The Settings screen edits only the default file, so another file's missing domain
+            // and token stay pointed at that file.
+            Input::DomainAndToken => {
+                format!("DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file {}", self.path.display())
+            }
+            _ => AppWords.input(input),
+        }
     }
 }
 
@@ -810,5 +817,9 @@ pub mod tests {
         );
         assert_eq!(words.step(&Step::Setup), AppWords.step(&Step::Setup));
         assert_eq!(words.input(Input::Domain), AppWords.input(Input::Domain));
+        assert_eq!(
+            words.input(Input::DomainAndToken),
+            "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file domains/exämple org.env"
+        );
     }
 }
