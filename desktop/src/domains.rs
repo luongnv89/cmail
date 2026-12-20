@@ -6,7 +6,7 @@
 //! `cmail status`. A domain whose Cloudflare data cannot be read shows why in its own row, and the
 //! others still show. The screen only reads.
 
-use crate::runner::{describe, with_hints, AppWords};
+use crate::runner::{describe, describe_with, with_hints, AppWords, FileWords};
 use crate::theme::{toned, Tone};
 use cmail::cloudflare::{nonempty_str, Cf};
 use cmail::config::Config;
@@ -156,13 +156,30 @@ pub fn reread(ctx: &Context<'_>, path: PathBuf, wanted: impl Fn(&Path) -> bool) 
         .collect())
 }
 
+/// A problem in the words of the file that can fix it: Settings edits only the default file.
+fn sentence_for(entry: &Entry, problem: &Problem) -> String {
+    if entry.default {
+        problem.sentence(&AppWords)
+    } else {
+        problem.sentence(&FileWords::new(&entry.path))
+    }
+}
+
+fn describe_for(entry: &Entry, error: &Error) -> String {
+    if entry.default {
+        describe(error)
+    } else {
+        describe_with(error, &FileWords::new(&entry.path))
+    }
+}
+
 fn row(ctx: &Context<'_>, entry: &Entry) -> Row {
     let (zone, routing) = read(ctx, entry);
     Row {
         domain: if entry.domain.is_empty() { "(no domain)".into() } else { entry.domain.clone() },
         default: entry.default,
         setup: entry.state,
-        problem: entry.problem.as_ref().map(|problem| problem.sentence(&AppWords)).unwrap_or_default(),
+        problem: entry.problem.as_ref().map(|problem| sentence_for(entry, problem)).unwrap_or_default(),
         zone,
         routing,
     }
@@ -178,7 +195,7 @@ fn read(ctx: &Context<'_>, entry: &Entry) -> (Lookup<String>, Lookup<Routing>) {
     }
     let config = match Config::saved(entry.path.clone()) {
         Ok(config) => config,
-        Err(error) => return (Lookup::Failed(describe(&error)), Lookup::Skipped),
+        Err(error) => return (Lookup::Failed(describe_for(entry, &error)), Lookup::Skipped),
     };
     // A file without a domain or token is incomplete, and its setup problem says so.
     if crate::list::required(&config).is_err() {
@@ -188,23 +205,23 @@ fn read(ctx: &Context<'_>, entry: &Entry) -> (Lookup<String>, Lookup<Routing>) {
     let found = Cf::new(&config).and_then(|cf| Ok((cf.zone_id_for_domain(ctx, &config)?, cf)));
     let (id, cf) = match found {
         Ok(found) => found,
-        Err(error) => return (failed(ctx, mark, &error), Lookup::Skipped),
+        Err(error) => return (failed(ctx, mark, entry, &error), Lookup::Skipped),
     };
     match zone(ctx, &cf, &id, config.get("DOMAIN")) {
         Ok(status) => {
             let routing = match routing(ctx, &cf, &id) {
                 Ok(routing) => Lookup::Found(routing),
-                Err(error) => failed(ctx, mark, &error),
+                Err(error) => failed(ctx, mark, entry, &error),
             };
             (Lookup::Found(status), routing)
         }
-        Err(error) => (failed(ctx, mark, &error), Lookup::Skipped),
+        Err(error) => (failed(ctx, mark, entry, &error), Lookup::Skipped),
     }
 }
 
 /// A read that failed, with the hints the run reported for it since `mark`.
-fn failed<T>(ctx: &Context<'_>, mark: usize, error: &Error) -> Lookup<T> {
-    Lookup::Failed(with_hints(ctx, mark, describe(error)))
+fn failed<T>(ctx: &Context<'_>, mark: usize, entry: &Entry, error: &Error) -> Lookup<T> {
+    Lookup::Failed(with_hints(ctx, mark, describe_for(entry, error)))
 }
 
 /// The zone's status, checked as `cmail status` checks it.
@@ -404,8 +421,11 @@ mod tests {
                 "Cloudflare API error: GET {path} (HTTP 500): non-JSON response: unexpected request\nCloudflare service error — check https://www.cloudflarestatus.com/ and retry later; inspect the dashboard first if a write was attempted"
             )
         };
-        let mismatch =
-            "zone does not match DOMAIN or returned malformed data; check the Settings screen and the Cloudflare dashboard";
+        // example.net is another domain's file, which the Settings screen does not edit.
+        let mismatch = format!(
+            "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
+            directory.0.join("domains").join("example.net.env").display()
+        );
         let expected = [
             ["example.com (default)", "ready", "active", "enabled (ready)", "nothing"],
             [
@@ -438,7 +458,7 @@ mod tests {
                 "disabled (unknown)",
                 "DEST_EMAIL is required; the zone is pending; Email Routing is disabled",
             ],
-            ["example.net", "ready", "could not read", "not read", mismatch],
+            ["example.net", "ready", "could not read", "not read", &mismatch],
             ["example.org", "ready", "could not read", "not read", &http_500(&format!("/zones/{}", id('c')))],
             ["example.xyz", "ready", "could not read", "not read", &http_500("/zones?name=example.xyz")],
         ];
@@ -562,5 +582,52 @@ mod tests {
         assert_eq!(listed.name(), "(no domain) (default)");
         assert_eq!(listed.setup, Setup::Invalid);
         assert_eq!(listed.problem, "DOMAIN has an invalid value");
+    }
+
+    /// A zone mismatch names the file that can fix it: the Settings screen for the default file,
+    /// which it edits, and the domain's own file for another domain's, which it does not.
+    #[test]
+    fn a_zone_mismatch_names_the_file_that_can_be_fixed() {
+        let _environment = environment();
+        let id = |c: char| c.to_string().repeat(32);
+        let zone = |name: &str| json!({"id": "z", "name": name, "status": "active"});
+        // Both files saved a zone ID whose zone is another domain's.
+        let routes = HashMap::from([
+            (format!("GET /zones/{}", id('a')), zone("other.example")),
+            (format!("GET /zones/{}", id('b')), zone("other.example")),
+        ]);
+        let (url, _) = cloudflare(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let settings = |domain: &str, zone: char| {
+            format!(
+                "DOMAIN={domain}\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={}\n",
+                id(zone)
+            )
+        };
+        let path = directory.config(&settings("example.com", 'a'));
+        std::fs::create_dir(directory.0.join("domains")).unwrap();
+        let other = directory.0.join("domains").join("example.net.env");
+        std::fs::write(&other, settings("example.net", 'b')).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let overview = load(&Context::new(&Silent), path).unwrap();
+        let rows = shown(&overview);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        // The default file: the Settings screen edits it, so it is named.
+        assert_eq!(rows[0][0], "example.com (default)");
+        assert_eq!(
+            rows[0][4],
+            "zone does not match DOMAIN or returned malformed data; check the Settings screen and the Cloudflare dashboard"
+        );
+        // Another domain's file: the Settings screen does not edit it, so its own file is named.
+        assert_eq!(rows[1][0], "example.net");
+        let expected = format!(
+            "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
+            other.display()
+        );
+        assert_eq!(rows[1][4], expected);
+        assert!(!rows[1][4].contains("Settings screen"));
     }
 }
