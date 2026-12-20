@@ -25,6 +25,8 @@ pub struct Context<'a> {
     /// without a terminal. Off by default.
     pub capture_tool_output: bool,
     trail: Arc<Trail>,
+    /// The warnings reported so far, so a program can attach them to what they belong to.
+    warnings: Mutex<Vec<String>>,
 }
 
 /// How far a run has come with the nameservers of its domain.
@@ -72,7 +74,15 @@ impl<'a> Context<'a> {
     pub fn new(prompts: &'a dyn Prompts) -> Context<'a> {
         let reached = Mutex::new((String::new(), Nameservers::NotReached));
         let trail = Arc::new(Trail { started: Instant::now(), reached });
-        Context { prompts, timeout: 30, wait_timeout: 1200, tool_dirs: Vec::new(), capture_tool_output: false, trail }
+        Context {
+            prompts,
+            timeout: 30,
+            wait_timeout: 1200,
+            tool_dirs: Vec::new(),
+            capture_tool_output: false,
+            trail,
+            warnings: Mutex::new(Vec::new()),
+        }
     }
 
     pub fn trail(&self) -> &Arc<Trail> {
@@ -117,7 +127,19 @@ impl<'a> Context<'a> {
     }
 
     pub fn warn(&self, message: &str) {
+        self.warnings.lock().unwrap_or_else(PoisonError::into_inner).push(message.to_string());
         self.prompts.progress(Progress::Warn(message));
+    }
+
+    /// How many warnings the run has reported, as a mark for [`Context::warnings_since`].
+    pub fn warnings_mark(&self) -> usize {
+        self.warnings.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// The warnings reported since `mark`, so a program can show them beside what they belong to,
+    /// such as the token permission a failed read was missing.
+    pub fn warnings_since(&self, mark: usize) -> Vec<String> {
+        self.warnings.lock().unwrap_or_else(PoisonError::into_inner)[mark..].to_vec()
     }
 
     pub fn text(&self, text: &str) {
@@ -149,5 +171,56 @@ impl<'a> Context<'a> {
             Waited::Elapsed => Ok(()),
             Waited::Cancelled => Err(Error::Cancelled(format!("stopped waiting for {label}").into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prompts that record the warnings a run reports.
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl Prompts for Recorder {
+        fn confirm(&self, _: &str) -> bool {
+            false
+        }
+        fn type_phrase(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn choose(&self, _: &str, _: &[String]) -> Option<usize> {
+            None
+        }
+        fn ask(&self, _: &str, _: bool) -> Option<String> {
+            None
+        }
+        fn pause(&self) -> bool {
+            false
+        }
+        fn wait(&self, _: &Wait<'_>) -> Waited {
+            Waited::Elapsed
+        }
+        fn open_link(&self, _: &str) {}
+        fn progress(&self, event: Progress<'_>) {
+            if let Progress::Warn(text) = event {
+                self.0.lock().unwrap().push(text.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn warnings_are_recorded_so_a_program_can_attach_them_to_what_they_belong_to() {
+        let recorder = Recorder(Mutex::new(Vec::new()));
+        let ctx = Context::new(&recorder);
+        assert_eq!(ctx.warnings_mark(), 0);
+        assert_eq!(ctx.warnings_since(0), Vec::<String>::new());
+        ctx.warn("first hint");
+        ctx.info("routine progress is not a warning");
+        let mark = ctx.warnings_mark();
+        ctx.warn("second hint");
+        assert_eq!(ctx.warnings_since(mark), ["second hint"]);
+        assert_eq!(ctx.warnings_since(0), ["first hint", "second hint"]);
+        // The run still reports each warning as it happens.
+        assert_eq!(recorder.0.lock().unwrap().as_slice(), ["first hint", "second hint"]);
     }
 }

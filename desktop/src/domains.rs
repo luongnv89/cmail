@@ -6,13 +6,13 @@
 //! `cmail status`. A domain whose Cloudflare data cannot be read shows why in its own row, and the
 //! others still show. The screen only reads.
 
-use crate::runner::{describe, AppWords};
+use crate::runner::{describe, with_hints, AppWords};
 use crate::theme::{toned, Tone};
 use cmail::cloudflare::{nonempty_str, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
 use cmail::domains::{self, Entry, State as Setup};
-use cmail::error::{die, Problem, Result, Step};
+use cmail::error::{die, Error, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
 use std::path::{Path, PathBuf};
@@ -25,12 +25,6 @@ pub enum Lookup<T> {
     Found(T),
     /// Why the read failed.
     Failed(String),
-}
-
-impl<T> From<Result<T>> for Lookup<T> {
-    fn from(result: Result<T>) -> Lookup<T> {
-        result.map_or_else(|error| Lookup::Failed(describe(&error)), Lookup::Found)
-    }
 }
 
 /// Email Routing of a zone: whether it is enabled, and Cloudflare's status, `unknown` when it gave none.
@@ -176,7 +170,8 @@ fn row(ctx: &Context<'_>, entry: &Entry) -> Row {
 
 /// The zone and routing of a file that can read Cloudflare. Routing is read only once the zone is
 /// known to be the file's `DOMAIN`, so it is never another zone's; a routing read that fails
-/// still leaves the zone's status.
+/// still leaves the zone's status. A read that fails keeps the hints the run reported for it,
+/// such as the token permission to add, as the CLI prints them.
 fn read(ctx: &Context<'_>, entry: &Entry) -> (Lookup<String>, Lookup<Routing>) {
     if !matches!(entry.state, Setup::Ready | Setup::Incomplete) {
         return (Lookup::Skipped, Lookup::Skipped);
@@ -189,15 +184,27 @@ fn read(ctx: &Context<'_>, entry: &Entry) -> (Lookup<String>, Lookup<Routing>) {
     if crate::list::required(&config).is_err() {
         return (Lookup::Skipped, Lookup::Skipped);
     }
+    let mark = ctx.warnings_mark();
     let found = Cf::new(&config).and_then(|cf| Ok((cf.zone_id_for_domain(ctx, &config)?, cf)));
     let (id, cf) = match found {
         Ok(found) => found,
-        Err(error) => return (Lookup::Failed(describe(&error)), Lookup::Skipped),
+        Err(error) => return (failed(ctx, mark, &error), Lookup::Skipped),
     };
     match zone(ctx, &cf, &id, config.get("DOMAIN")) {
-        Ok(status) => (Lookup::Found(status), routing(ctx, &cf, &id).into()),
-        Err(error) => (Lookup::Failed(describe(&error)), Lookup::Skipped),
+        Ok(status) => {
+            let routing = match routing(ctx, &cf, &id) {
+                Ok(routing) => Lookup::Found(routing),
+                Err(error) => failed(ctx, mark, &error),
+            };
+            (Lookup::Found(status), routing)
+        }
+        Err(error) => (failed(ctx, mark, &error), Lookup::Skipped),
     }
+}
+
+/// A read that failed, with the hints the run reported for it since `mark`.
+fn failed<T>(ctx: &Context<'_>, mark: usize, error: &Error) -> Lookup<T> {
+    Lookup::Failed(with_hints(ctx, mark, describe(error)))
 }
 
 /// The zone's status, checked as `cmail status` checks it.
@@ -269,7 +276,7 @@ pub fn view(ui: &mut egui::Ui, overview: &Overview) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::tests::cloudflare;
+    use crate::runner::tests::{cloudflare, serving, Reply};
     use crate::tests::{environment, Silent, TempDir};
     use serde_json::json;
     use std::collections::HashMap;
@@ -392,8 +399,11 @@ mod tests {
             "DOMAIN=example.xyz\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\n",
         );
         let overview = load(&Context::new(&Silent), path).unwrap();
-        let http_500 =
-            |path: &str| format!("Cloudflare API error: GET {path} (HTTP 500): non-JSON response: unexpected request");
+        let http_500 = |path: &str| {
+            format!(
+                "Cloudflare API error: GET {path} (HTTP 500): non-JSON response: unexpected request\nCloudflare service error — check https://www.cloudflarestatus.com/ and retry later; inspect the dashboard first if a write was attempted"
+            )
+        };
         let mismatch =
             "zone does not match DOMAIN or returned malformed data; check the Settings screen and the Cloudflare dashboard";
         let expected = [
@@ -441,6 +451,82 @@ mod tests {
         for zone in [id('c'), id('d')] {
             assert!(!requests.contains(&format!("GET /zones/{zone}/email/routing")), "{requests:?}");
         }
+    }
+
+    /// A domain whose Cloudflare read is refused shows the token-permission hint the CLI prints
+    /// for the same failure, in its own row; the other domains still load.
+    #[test]
+    fn a_refused_read_shows_the_token_permission_hint_and_the_other_domains_still_load() {
+        let _environment = environment();
+        let id = |c: char| c.to_string().repeat(32);
+        let refused = Reply::Status(
+            403,
+            json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}]}),
+        );
+        let routes = HashMap::from([
+            // example.com's zone read and example.net's routing read are refused; example.org is healthy.
+            (format!("GET /zones/{}", id('a')), vec![refused.clone()]),
+            (
+                format!("GET /zones/{}", id('b')),
+                vec![Reply::Result(json!({"id": "z", "name": "example.net", "status": "active"}))],
+            ),
+            (format!("GET /zones/{}/email/routing", id('b')), vec![refused]),
+            (
+                format!("GET /zones/{}", id('c')),
+                vec![Reply::Result(json!({"id": "z", "name": "example.org", "status": "active"}))],
+            ),
+            (
+                format!("GET /zones/{}/email/routing", id('c')),
+                vec![Reply::Result(json!({"enabled": true, "status": "ready"}))],
+            ),
+        ]);
+        let (url, _, _) = serving(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let settings = |domain: &str, zone: char| {
+            format!(
+                "DOMAIN={domain}\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={}\n",
+                id(zone)
+            )
+        };
+        let path = directory.config(&settings("example.com", 'a'));
+        std::fs::create_dir(directory.0.join("domains")).unwrap();
+        let private = |name: &str, text: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let own = directory.0.join("domains").join(format!("{name}.env"));
+            std::fs::write(&own, text).unwrap();
+            std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        private("example.net", &settings("example.net", 'b'));
+        private("example.org", &settings("example.org", 'c'));
+
+        let overview = load(&Context::new(&Silent), path).unwrap();
+        let detail = "[{\"code\":10000,\"message\":\"Authentication error\"}]";
+        let expected = [
+            [
+                "example.com (default)",
+                "ready",
+                "could not read",
+                "not read",
+                &format!(
+                    "Cloudflare API error: GET /zones/{} (HTTP 403): {detail}\ncheck Zone Resources includes example.com; grant Zone > Zone > Read",
+                    id('a')
+                ),
+            ],
+            [
+                "example.net",
+                "ready",
+                "active",
+                "could not read",
+                &format!(
+                    "Cloudflare API error: GET /zones/{}/email/routing (HTTP 403): {detail}\ncheck token access to this zone and grant Zone > Zone Settings > Edit",
+                    id('b')
+                ),
+            ],
+            ["example.org", "ready", "active", "enabled (ready)", "nothing"],
+        ];
+        assert_eq!(shown(&overview), expected.map(|row| row.map(String::from)));
+        assert_eq!(overview.summary(), "3 domains, 2 need attention");
     }
 
     #[test]
