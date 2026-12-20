@@ -640,6 +640,67 @@ mod tests {
         }
     }
 
+    /// Closing the window during an approved save waits for the save to finish (#142): another
+    /// program holds the configuration's lock, as a write in progress would, so the save blocks
+    /// inside the core until this test releases it.
+    #[test]
+    fn closing_during_an_approved_save_waits_for_the_save_to_finish() {
+        let mut window = open(&[], "new@example.net");
+        let path = window.state().path.clone();
+        let locked = config::Locked::open(&path).unwrap();
+        choose(&mut window, "hello@example.com", "work@example.org");
+        press(&mut window, SAVE);
+        // Answer yes without waiting for the change to end: it cannot, while the lock is held.
+        window.get_by_label("Yes").click();
+        window.run();
+        // The save is blocked on the lock now, which the core says it is waiting for.
+        let waiting = format!("waiting for another program to finish saving {}", path.display());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while window.state().panel.waiting().as_deref() != Some(waiting.as_str()) {
+            assert!(Instant::now() < deadline, "the save never waited for the lock");
+            std::thread::yield_now();
+        }
+        // The window closes: the app drops the operation, which stops its waits, and then waits
+        // for the workers the user approved a question of, as main does after the window is gone.
+        let workers = window.state().workers.clone();
+        window.state_mut().panel.running = None;
+        let (finished, finishing) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            workers.finish();
+            let _ = finished.send(());
+        });
+        assert!(
+            finishing.recv_timeout(Duration::from_millis(500)).is_err(),
+            "finish returned before the approved save ended"
+        );
+        // The other program finishes its write: the save goes on, and finish returns once it ended.
+        drop(locked);
+        finishing.recv_timeout(Duration::from_secs(5)).expect("finish never returned once the save ended");
+        assert!(
+            config(&window).contains("SAVED_INBOXES='hello@example.com:owner@example.net,work@example.org'"),
+            "{}",
+            config(&window)
+        );
+    }
+
+    #[test]
+    fn closing_during_a_refused_save_waits_for_nothing() {
+        let mut window = open(&[], "new@example.net");
+        let before = config(&window);
+        choose(&mut window, "hello@example.com", "work@example.org");
+        press(&mut window, SAVE);
+        press(&mut window, "No");
+        // The window closes: finish waits only for operations the user approved a question of.
+        let workers = window.state().workers.clone();
+        let (finished, finishing) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            workers.finish();
+            let _ = finished.send(());
+        });
+        finishing.recv_timeout(Duration::from_secs(5)).expect("finish waited for a save nobody approved");
+        assert_eq!(config(&window), before, "a refused save wrote nothing");
+    }
+
     #[test]
     fn an_inbox_that_cannot_be_saved_is_not_asked_about() {
         let mut window = open(&[], "new@example.net");
