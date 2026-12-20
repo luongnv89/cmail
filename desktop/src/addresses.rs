@@ -41,6 +41,16 @@ enum Outcome {
     Failed(Vec<String>),
 }
 
+/// How the panel's change has ended, once it has.
+pub enum Ended {
+    /// Nothing has ended yet; a question the change asks goes to the dialog.
+    Running,
+    /// A change ended. `listing` is the addresses read again after it, when that load
+    /// succeeded; `changed` is true when the change may have written to Cloudflare or the
+    /// configuration file, so the screens that read them show the new state when next opened.
+    Change { listing: Option<Listing>, changed: bool },
+}
+
 /// What the panel shows and what has been typed into it. It lives outside the listing, so a
 /// reload keeps it.
 #[derive(Default)]
@@ -73,25 +83,26 @@ impl Panel {
         }
     }
 
-    /// The addresses as they are after a change, once one has been made. A question the change
-    /// asks goes to the dialog.
-    pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) -> Option<Listing> {
-        let (answer, mut lines) = crate::ended(&mut self.running, dialog)?;
+    /// How the change in progress has ended, once it has. A question it asks goes to the dialog.
+    pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) -> Ended {
+        let Some((answer, mut lines)) = crate::ended(&mut self.running, dialog) else {
+            return Ended::Running;
+        };
         self.ended = true;
-        let (outcome, listing) = match answer {
-            Ok(Ok(listing)) => (Outcome::Done(lines), Some(listing)),
+        let (outcome, listing, changed) = match answer {
+            Ok(Ok(listing)) => (Outcome::Done(lines), Some(listing), true),
             Ok(Err(error)) => {
                 lines.push(format!("Could not load the addresses again: {}", describe(&error)));
-                (Outcome::Done(lines), None)
+                (Outcome::Done(lines), None, true)
             }
             Err(error) => {
                 // Said in words, not by colour, and read out with the message.
-                let (cue, outcome): (_, fn(_) -> _) = match error {
-                    Error::Pending(..) => ("Action needed", Outcome::Notice),
-                    _ => ("Not changed", Outcome::Failed),
+                let (cue, outcome, changed): (_, fn(_) -> _, bool) = match error {
+                    Error::Pending(..) => ("Action needed", Outcome::Notice, true),
+                    _ => ("Not changed", Outcome::Failed, false),
                 };
                 let lines = std::iter::once(format!("{cue}: {}", describe(&error))).chain(lines).collect();
-                (outcome(lines), None)
+                (outcome(lines), None, changed)
             }
         };
         // What was typed stays until it has been used, so a refused change can be corrected.
@@ -99,7 +110,7 @@ impl Panel {
             self.inbox.clear();
         }
         self.outcome = Some(outcome);
-        listing
+        Ended::Change { listing, changed }
     }
 
     /// A change is in progress.
@@ -396,7 +407,7 @@ mod tests {
         };
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
-                if let Some(listing) = window.panel.finished(&mut window.dialog) {
+                if let Ended::Change { listing: Some(listing), .. } = window.panel.finished(&mut window.dialog) {
                     window.state = State::Loaded(listing);
                 }
                 let (_, change) = screen(ui, &window.state, &mut false, &mut window.panel);
