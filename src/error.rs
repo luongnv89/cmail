@@ -125,6 +125,15 @@ pub enum Input {
 pub trait Words {
     fn step(&self, step: &Step) -> String;
     fn input(&self, input: Input) -> String;
+
+    /// A literal part of the next step as this program shows it, with the part that
+    /// follows it. The default keeps the core's text as written, which is the command
+    /// line's wording; a program that offers the following step as one of its own
+    /// buttons rewords the verb that introduces it.
+    fn text(&self, text: &str, next: Option<&Part>) -> String {
+        let _ = next;
+        text.to_string()
+    }
 }
 
 impl Problem {
@@ -181,11 +190,16 @@ impl Problem {
 
     /// The next step, for a program that shows it apart from the message.
     pub fn next_in(&self, words: &dyn Words) -> Option<String> {
-        let text = |part: &Part| match part {
-            Part::Text(text) => text.clone(),
-            Part::Step(step) => words.step(step),
-        };
-        (!self.next.is_empty()).then(|| self.next.iter().map(text).collect())
+        (!self.next.is_empty()).then(|| {
+            self.next
+                .iter()
+                .enumerate()
+                .map(|(index, part)| match part {
+                    Part::Text(text) => words.text(text, self.next.get(index + 1)),
+                    Part::Step(step) => words.step(step),
+                })
+                .collect()
+        })
     }
 
     /// The message and the next step as one text.

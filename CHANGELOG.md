@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The app says "press" for a next step that names one of its own buttons — the
+  Addresses panel's Change, Save and Switch and the Sending screen's Enable
+  sending — instead of the command line's "run" or "rerun": "To save one, press
+  Save this inbox on the Addresses screen". A next step that names a screen, a
+  field or a terminal command keeps the command line's verb, and CLI wording is
+  unchanged (#155).
+
 - The Addresses and Inboxes screens name the Settings screen when DOMAIN or
   CLOUDFLARE_API_TOKEN is missing, where both can be set, instead of saying they
   are in the configuration file (#149). A message about another domain's file

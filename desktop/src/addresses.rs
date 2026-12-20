@@ -743,7 +743,7 @@ mod tests {
         press(&mut window, SWITCH);
         announced(
             &window,
-            "Not changed: hello@example.com forwards to owner@example.net and has no other saved inbox. To save one, run: Save this inbox on the Addresses screen",
+            "Not changed: hello@example.com forwards to owner@example.net and has no other saved inbox. To save one, press Save this inbox on the Addresses screen",
         );
         assert_eq!(writes(&window), Vec::<String>::new());
     }
@@ -764,7 +764,7 @@ mod tests {
             announced(
                 &window,
                 "Action needed: ghost@example.io registered — click the Cloudflare verification link in ghost@example.io's inbox \
-                 (check Spam), then rerun: Change to this inbox with ghost@example.io on the Addresses screen. \
+                 (check Spam), then press Change to this inbox with ghost@example.io on the Addresses screen. \
                  hello@example.com is unchanged and still forwards to owner@example.net",
             );
             // A notice in the panel, not a failure of the screen: the addresses stay, and so does the inbox.
@@ -784,7 +784,7 @@ mod tests {
             &window,
             "Not changed: pending@example.org is registered but not verified yet — click the Cloudflare verification link in \
              pending@example.org's inbox (check Spam; resend it from Cloudflare > example.com > Email > Email Routing > \
-             Destination addresses), then rerun: Change to this inbox with pending@example.org on the Addresses screen. \
+             Destination addresses), then press Change to this inbox with pending@example.org on the Addresses screen. \
              hello@example.com is unchanged and still forwards to owner@example.net",
         );
         assert_eq!(writes(&window), Vec::<String>::new());
