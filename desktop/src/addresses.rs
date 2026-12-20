@@ -866,9 +866,14 @@ mod tests {
     }
 
     #[test]
-    fn the_arrow_and_page_keys_do_not_scroll_the_table_while_the_inbox_field_has_focus() {
+    fn the_navigation_keys_do_not_scroll_the_table_while_the_inbox_field_has_focus() {
         let mut listing = list::tests::parse(list::tests::SAMPLE);
-        let row = |n| list::Row { address: format!("a{n}@example.com"), target: "drop".into(), enabled: true };
+        // Long addresses, so the table overflows sideways too and Left and Right would scroll it.
+        let row = |n| list::Row {
+            address: format!("a{n}.with.a.long.address@example.com"),
+            target: "drop".into(),
+            enabled: true,
+        };
         listing.rows = (0..60).map(row).collect();
         let mut window = crate::theme::harness().build_ui_state(
             |ui, (state, panel): &mut (State<Listing>, Panel)| {
@@ -876,11 +881,14 @@ mod tests {
             },
             (State::Loaded(listing), Panel::default()),
         );
-        window.set_size(egui::vec2(720.0, 420.0));
+        window.set_size(egui::vec2(640.0, 420.0));
         window.run();
         // The list is longer than the window, so the keys would scroll it if they were not guarded.
         let bottom = window.ctx.content_rect().bottom();
-        assert!(window.get_by_label("a59@example.com").rect().top() > bottom, "the list must not fit");
+        assert!(
+            window.get_by_label("a59.with.a.long.address@example.com").rect().top() > bottom,
+            "the list must not fit"
+        );
         // Choose an address, so the inbox field exists, and give it the focus.
         window.get_by_role(Role::ComboBox).click();
         window.run();
@@ -888,15 +896,26 @@ mod tests {
         window.run();
         window.get_by_role(Role::TextInput).focus();
         window.run();
-        let top = window.get_by_label("a0@example.com").rect().top();
-        for key in [egui::Key::ArrowDown, egui::Key::PageDown] {
+        // Type an inbox, so the keys must move its text cursor and leave the text intact.
+        window.get_by_role(Role::TextInput).type_text("owner@example");
+        window.run();
+        let value = |window: &Harness<'_, (State<Listing>, Panel)>| {
+            window.get_by_role(Role::TextInput).accesskit_node().value().unwrap_or_default().to_string()
+        };
+        let text = value(&window);
+        assert_eq!(text, "owner@example");
+        let start = window.get_by_label("a0.with.a.long.address@example.com").rect();
+        for key in
+            [egui::Key::ArrowDown, egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::End, egui::Key::PageDown]
+        {
             window.key_press(key);
             window.run();
             assert_eq!(
-                window.get_by_label("a0@example.com").rect().top(),
-                top,
+                window.get_by_label("a0.with.a.long.address@example.com").rect(),
+                start,
                 "{key:?} must move the text cursor, not scroll the table, while the field has focus"
             );
+            assert_eq!(value(&window), text, "{key:?} must leave the typed inbox intact");
         }
         // Once no field has the focus the same key does scroll, so the guard is what stops it.
         window.key_press(egui::Key::Escape);
@@ -904,7 +923,7 @@ mod tests {
         window.key_press(egui::Key::PageDown);
         window.run();
         assert!(
-            window.get_by_label("a0@example.com").rect().top() < top,
+            window.get_by_label("a0.with.a.long.address@example.com").rect().top() < start.top(),
             "Page Down must scroll the table once no field has the focus"
         );
     }
