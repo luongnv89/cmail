@@ -345,6 +345,15 @@ class SiteTests(unittest.TestCase):
         css = (ROOT / 'docs/assets/styles.css').read_text()
         self.assertRegex(css, r'(?m)^\.cmd-table td:first-child, \.key-table td:first-child \{ white-space: nowrap; \}$')
 
+    def test_issue160_cmail_app_row_marks_local_file_asks_first(self):
+        # Issue #160: the app asks before it changes a config file, so the
+        # row's "Changes things?" cell reads "Local file, asks first", not "No".
+        docs = (ROOT / 'docs/docs.html').read_text()
+        match = re.search(r'<tr><td><code>cmail app</code></td>.*?</tr>', docs)
+        self.assertIsNotNone(match, 'the commands table lists cmail app')
+        cells = re.findall(r'<td>(.*?)</td>', match.group(0))
+        self.assertEqual(cells[2], 'Local file, asks first')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

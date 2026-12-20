@@ -99,6 +99,13 @@ fn editable<'a>(rules: &'a [Value], address: &str) -> RuleState<'a> {
     }
 }
 
+/// Whether the core would edit the rule for `address`: exactly one rule names it, as a single
+/// literal "to" matcher with one forward to one destination, created through the API. The list
+/// data carries this verdict, so a caller never offers a change the core would refuse.
+pub(crate) fn changeable(rules: &[Value], address: &str) -> bool {
+    matches!(editable(rules, address), RuleState::Editable { .. })
+}
+
 /// `value` as one shell word.
 pub fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -547,5 +554,67 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
                 .ctx
                 .warn(&format!("could not save DEST_EMAIL={dest}; set it with {cmail} config set DEST_EMAIL {dest}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The one rule the core edits: a single literal "to" matcher, one forward to one destination.
+    fn rule() -> Value {
+        json!({
+            "id": "r1", "enabled": true,
+            "matchers": [{"type": "literal", "field": "to", "value": "hello@example.com"}],
+            "actions": [{"type": "forward", "value": ["owner@example.net"]}],
+        })
+    }
+
+    #[test]
+    fn a_single_api_rule_with_one_forward_is_changeable() {
+        // No source reads as the API's, as editable() always has.
+        assert!(changeable(&[rule()], "hello@example.com"));
+        let mut api = rule();
+        api["source"] = json!("api");
+        assert!(changeable(&[api], "hello@example.com"));
+        // A disabled rule is still edited, with a warning.
+        let mut disabled = rule();
+        disabled["enabled"] = json!(false);
+        assert!(changeable(&[disabled], "hello@example.com"));
+        // The address matches case-insensitively, as rules_for always has.
+        assert!(changeable(&[rule()], "Hello@Example.com"));
+    }
+
+    #[test]
+    fn a_rule_the_core_would_refuse_is_not_changeable() {
+        // Not created through the API: a Worker-managed rule, or one made in the dashboard.
+        for source in ["worker", "dashboard"] {
+            let mut managed = rule();
+            managed["source"] = json!(source);
+            assert!(!changeable(&[managed], "hello@example.com"), "{source}");
+        }
+        // More than one rule names the address.
+        assert!(!changeable(&[rule(), rule()], "hello@example.com"));
+        // Several destinations, or an action other than one forward.
+        let mut several = rule();
+        several["actions"] = json!([{"type": "forward", "value": ["a@example.net", "b@example.net"]}]);
+        assert!(!changeable(&[several], "hello@example.com"));
+        let mut worker = rule();
+        worker["actions"] = json!([{"type": "worker", "value": ["parser"]}]);
+        assert!(!changeable(&[worker], "hello@example.com"));
+        // A custom matcher rather than one literal "to": a second matcher, or another field.
+        let mut two = rule();
+        two["matchers"] = json!([
+            {"type": "literal", "field": "to", "value": "hello@example.com"},
+            {"type": "literal", "field": "from", "value": "x@example.net"},
+        ]);
+        assert!(!changeable(&[two], "hello@example.com"));
+        let mut other_field = rule();
+        other_field["matchers"] = json!([{"type": "literal", "field": "from", "value": "hello@example.com"}]);
+        assert!(!changeable(&[other_field], "hello@example.com"));
+        // No rule names the address.
+        assert!(!changeable(&[rule()], "other@example.com"));
+        assert!(!changeable(&[], "hello@example.com"));
     }
 }
