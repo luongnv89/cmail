@@ -1280,12 +1280,14 @@ mod tests {
         assert_eq!(lock_directory_or_wait(&path, wait, report).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(reported.get(), 1);
         drop(held);
-        // The OS releases the flock on close, but under load the release can lag the drop;
-        // wait for it within a bound rather than assuming it is instant. This takes the lock
-        // with a no-op waiting callback, so `reported` is not incremented, and the temporary
-        // file is dropped at the end of the statement, releasing the lock again.
-        assert!(lock_directory(&path, Duration::from_secs(5)).unwrap().is_some());
-        drop(Locked::open_or_wait(&path, report).unwrap());
+        // The "only when held" half needs a lock that is verifiably free. Any drop-then-
+        // re-acquire on this directory races the OS flock release, which under load can lag
+        // the drop (the sibling test above documents the lag), so the re-acquire can observe
+        // a stale hold and fire `report`. A directory no one has locked has no release in
+        // flight, so its acquire cannot observe a hold and `reported` stays 1.
+        let free_dir = tempfile::tempdir().unwrap();
+        let free_path = private(free_dir.path(), "DOMAIN=example.org\n");
+        drop(Locked::open_or_wait(&free_path, report).unwrap());
         assert_eq!(reported.get(), 1);
     }
 
