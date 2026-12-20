@@ -1,6 +1,8 @@
 //! The command line's answers to [`Prompts`]: questions on stderr, replies from stdin.
 
 use crate::ui::Ui;
+use crate::wording::Commands;
+use cmail::error::Problem;
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 
 impl Prompts for Ui {
@@ -37,16 +39,18 @@ impl Prompts for Ui {
     }
 
     fn progress(&self, event: Progress<'_>) {
+        // Lines that can name a next step are worded here, as errors are in `Ui::report`.
+        let worded = |problem: &Problem| problem.sentence(&Commands(&self.options.program));
         match event {
             Progress::Step { title, place: Some((n, total)) } => self.step_of(n, total, title),
             Progress::Step { title, place: None } => self.step(title),
             Progress::Info(text) => self.log(text),
             Progress::Done(text) => self.ok(text),
-            Progress::Note(text) => self.note(text),
+            Progress::Note(problem) => self.note(&worded(problem)),
             Progress::Waiting(text) => self.wait_note(text),
-            Progress::Warn(text) => self.warn(text),
+            Progress::Warn(problem) => self.warn(&worded(problem)),
             Progress::Text(text) => self.always(text),
-            Progress::Result(text) => self.print(text),
+            Progress::Result(problem) => self.print(&worded(problem)),
         }
     }
 

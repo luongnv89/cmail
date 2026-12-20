@@ -118,17 +118,21 @@ impl<'a> Context<'a> {
         self.prompts.progress(Progress::Done(message));
     }
 
-    pub fn note(&self, message: &str) {
-        self.prompts.progress(Progress::Note(message));
+    pub fn note(&self, problem: impl Into<Problem>) {
+        let problem = problem.into();
+        self.prompts.progress(Progress::Note(&problem));
     }
 
     pub fn waiting(&self, message: &str) {
         self.prompts.progress(Progress::Waiting(message));
     }
 
-    pub fn warn(&self, message: &str) {
-        self.warnings.lock().unwrap_or_else(PoisonError::into_inner).push(message.to_string());
-        self.prompts.progress(Progress::Warn(message));
+    pub fn warn(&self, problem: impl Into<Problem>) {
+        let problem = problem.into();
+        // The hint a program attaches to what a failed read was missing keeps the message as
+        // written; a next step in it is worded where the line itself is shown.
+        self.warnings.lock().unwrap_or_else(PoisonError::into_inner).push(problem.message.clone());
+        self.prompts.progress(Progress::Warn(&problem));
     }
 
     /// How many warnings the run has reported, as a mark for [`Context::warnings_since`].
@@ -146,8 +150,9 @@ impl<'a> Context<'a> {
         self.prompts.progress(Progress::Text(text));
     }
 
-    pub fn result(&self, text: &str) {
-        self.prompts.progress(Progress::Result(text));
+    pub fn result(&self, problem: impl Into<Problem>) {
+        let problem = problem.into();
+        self.prompts.progress(Progress::Result(&problem));
     }
 
     /// Stop here with [`Error::Cancelled`] if the user asked to stop. Call it only where stopping

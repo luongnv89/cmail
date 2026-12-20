@@ -112,7 +112,7 @@ impl Enable {
         ctx.step(&format!("Cloudflare Email Sending: {domain}"));
         let entries = list_before_write(ctx, &cf, &zone)?;
         if find(&entries, &domain).map_err(unchanged)?.is_some_and(|(_, enabled)| enabled) {
-            ctx.result(&format!("sending already enabled for {domain}"));
+            ctx.result(format!("sending already enabled for {domain}"));
             return Ok(());
         }
         // The spike's order: the records Cloudflare adds first, then the DMARC decision.
@@ -123,7 +123,7 @@ impl Enable {
             (DmarcState::Missing, Dmarc::Reject) => Outcome::Reject,
             (DmarcState::Missing, Dmarc::Monitor) => Outcome::AddNone,
             (DmarcState::Missing, Dmarc::Auto) => {
-                ctx.warn(&format!("_dmarc.{domain} has no DMARC record"));
+                ctx.warn(format!("_dmarc.{domain} has no DMARC record"));
                 if ctx
                     .prompts
                     .confirm(&format!("Do you send as @{domain} from Gmail (cmail send-as) or any other service?"))
@@ -281,7 +281,7 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
         if !found.is_some_and(|(_, enabled)| enabled) {
             return cf.fail(ctx, "POST", &path, error);
         }
-        ctx.note(&format!(
+        ctx.note(format!(
             "Cloudflare answered HTTP {} to the request, but {domain} now reads back as enabled",
             error.status
         ));
@@ -301,7 +301,7 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
             // Onboarding is already confirmed; a failed record listing is reported, not fatal.
             let dns = format!("/zones/{zone}/email/sending/subdomains/{id}/dns");
             match cf.attempt(ctx, "GET", &dns, None, None) {
-                Err(failure) => ctx.warn(&format!(
+                Err(failure) => ctx.warn(format!(
                     "could not read the DNS records Cloudflare manages for sending ({}) — check DNS > Records in the dashboard",
                     failure_text(&failure)
                 )),
@@ -317,8 +317,8 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
             }
         }
     }
-    ctx.result(&lines.join("\n"));
-    ctx.note(&format!(
+    ctx.result(lines.join("\n"));
+    ctx.note(format!(
         "DNS can take 5–15 minutes to take effect; then test with {} notify --subject \"cmail test\" \"it works\"",
         cf.cmail()
     ));
@@ -372,7 +372,7 @@ fn list_after_write(
     match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
         Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
-            ctx.warn(&sending_hint(error.status, &error.codes, domain, cf.cmail()));
+            ctx.warn(sending_hint(error.status, &error.codes, domain, cf.cmail()));
             let reason = format!("Cloudflare API error: GET {path} (HTTP {}): {}", error.status, error.detail);
             die(unconfirmed(&reason, posted))
         }
@@ -492,7 +492,7 @@ fn wait_for_dmarc(ctx: &Context<'_>, domain: &str) -> Result<()> {
     let limit = ctx.wait_timeout;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(limit);
-    ctx.note(&format!("waiting for _dmarc.{domain} in public DNS (rechecking every 15s, up to {limit}s)…"));
+    ctx.note(format!("waiting for _dmarc.{domain} in public DNS (rechecking every 15s, up to {limit}s)…"));
     let mut errors = 0;
     let mut last_error = None;
     let rounds = limit.div_ceil(15).max(1);
@@ -520,7 +520,7 @@ fn wait_for_dmarc(ctx: &Context<'_>, domain: &str) -> Result<()> {
                 // Only promise a retry when another re-check will actually run.
                 let retry = round + 1 < rounds && Instant::now() < deadline;
                 let next = if retry { "retrying" } else { "no time left to retry" };
-                ctx.warn(&format!(
+                ctx.warn(format!(
                     "could not read _dmarc.{domain} from public DNS ({reason}) ({errors}/{DOH_RETRIES}) — {next}"
                 ));
                 last_error = Some(reason);
@@ -706,7 +706,7 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
                 return Ok(());
             }
             Err(error) if error.status == 401 || error.status == 403 => {
-                ctx.warn(&sending_hint(error.status, &error.codes, domain, cmail));
+                ctx.warn(sending_hint(error.status, &error.codes, domain, cmail));
             }
             Err(error) => return cf.fail(ctx, "GET", &path, error),
         }

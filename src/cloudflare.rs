@@ -360,7 +360,7 @@ impl Cf {
         let route = path.split('?').next().unwrap_or(path);
         if route.contains("/email/sending/") {
             // Sending routes use their own token and table; the receive-token hints below would mislead.
-            ctx.warn(&sending_hint(status, &codes, domain, &self.cmail));
+            ctx.warn(sending_hint(status, &codes, domain, &self.cmail));
             return die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"));
         }
         if status == 401 || status == 403 {
@@ -373,24 +373,24 @@ impl Cf {
             } else if route == "/accounts" {
                 account_recovery(ctx, domain);
             } else if route == "/zones" && method == "POST" {
-                ctx.warn(&format!(
+                ctx.warn(format!(
                     "this token cannot see {domain}. If it is already on Cloudflare, set Zone Resources -> Specific zone -> {domain} and Account Resources -> its owning account. Only to let cmail add it, grant Zone > Zone > Edit with Zone Resources: All zones from that account"
                 ));
             } else if route == "/zones" || route.starts_with("/zones/") {
-                ctx.warn(&format!("check Zone Resources includes {domain}; grant Zone > Zone > Read"));
+                ctx.warn(format!("check Zone Resources includes {domain}; grant Zone > Zone > Read"));
             } else if route == "/user/tokens/verify" {
                 ctx.warn("token rejected: replace CLOUDFLARE_API_TOKEN in your config with an active API token from https://dash.cloudflare.com/profile/api-tokens");
             } else {
-                ctx.warn(&format!("check token resource access and permissions for {path}"));
+                ctx.warn(format!("check token resource access and permissions for {path}"));
             }
         }
         if route.starts_with("/zones/") && route.ends_with("/email/routing/dns") {
-            ctx.warn(&format!(
+            ctx.warn(format!(
                 "open Cloudflare > {domain} > Email > Email Routing; check conflicting MX/TXT records. Do not delete an existing mail provider's records without planning the migration"
             ));
         }
         if status == 429 {
-            ctx.warn(&format!("Cloudflare rate limit reached — wait before rerunning {} setup", self.cmail));
+            ctx.warn(format!("Cloudflare rate limit reached — wait before rerunning {} setup", self.cmail));
         } else if (500..600).contains(&status) {
             ctx.warn("Cloudflare service error — check https://www.cloudflarestatus.com/ and retry later; inspect the dashboard first if a write was attempted");
         }

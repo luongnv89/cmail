@@ -111,10 +111,9 @@ pub fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// What every part of one run needs: who to tell, and the command to rerun.
+/// What every part of one run needs: who to tell, and what a next step reruns.
 struct Run<'a> {
     ctx: &'a Context<'a>,
-    cmail: &'a str,
     address: &'a str,
     domain: Option<&'a str>,
 }
@@ -122,10 +121,6 @@ struct Run<'a> {
 impl Run<'_> {
     fn rerun(&self, action: Action) -> Rerun {
         Rerun { address: self.address.to_string(), domain: self.domain.map(str::to_string), action }
-    }
-
-    fn command(&self, action: Action) -> String {
-        self.rerun(action).command(self.cmail)
     }
 }
 
@@ -158,21 +153,23 @@ fn unblock(problem: Problem, blocked: Option<(String, Option<Step>)>, after: &st
     }
 }
 
-/// How to save `inbox`, for a warning.
-fn save_steps(config: &Config, run: &Run<'_>, inbox: &str) -> String {
-    let command = run.command(Action::Save(inbox.to_string()));
+/// The warning that `old` is not saved for the address: how to save it, with what blocks saving
+/// first. The steps are typed, so each program names them itself.
+fn not_saved(config: &Config, run: &Run<'_>, old: &str) -> Problem {
+    let problem =
+        Problem::new(format!("{old} is not saved for {}. To switch back without typing it again, ", run.address));
+    let save = Step::Forward(run.rerun(Action::Save(old.to_string())));
     match save_blocked(config) {
-        Some((text, create)) => {
-            let init = create.map(|_| format!("{} config init", run.cmail)).unwrap_or_default();
-            format!("{text}{init}, then run: {command}")
-        }
-        None => format!("run: {command}"),
+        Some((text, Some(step))) => problem.and(text).step(step).and(", then run: ").step(save),
+        Some((text, None)) => problem.and(text).and(", then run: ").step(save),
+        None => problem.and("run: ").step(save),
     }
 }
 
 /// How to return to an inbox the configuration cannot hold.
-fn unsavable(inbox: &str, run: &Run<'_>) -> String {
-    format!("{inbox} cannot be saved. To return to it, run: {}", run.command(Action::Destination(inbox.to_string())))
+fn unsavable(inbox: &str, run: &Run<'_>) -> Problem {
+    Problem::new(format!("{inbox} cannot be saved. To return to it, run: "))
+        .step(Step::Forward(run.rerun(Action::Destination(inbox.to_string()))))
 }
 
 /// `--save`: keep `inbox` for this address, and `old` too, so switching back never
@@ -210,9 +207,9 @@ fn save(
     }
     if inboxes.len() == original_len {
         drop(locked);
-        run.ctx.result(&format!("{inbox} is already saved for {address}; nothing changed."));
+        run.ctx.result(format!("{inbox} is already saved for {address}; nothing changed."));
         if !old_savable {
-            run.ctx.warn(&unsavable(old, run));
+            run.ctx.warn(unsavable(old, run));
         }
         return Ok(());
     }
@@ -228,12 +225,15 @@ fn save(
         .iter()
         .map(|i| if i.eq_ignore_ascii_case(old) { format!("{i} ({label})") } else { i.clone() })
         .collect();
-    run.ctx.result(&format!("Saved inboxes for {address}: {}", list.join(", ")));
+    run.ctx.result(format!("Saved inboxes for {address}: {}", list.join(", ")));
     if !old_savable {
-        run.ctx.warn(&unsavable(old, run));
+        run.ctx.warn(unsavable(old, run));
     }
     if inboxes.iter().all(|i| i.eq_ignore_ascii_case(old)) {
-        run.ctx.result(&format!("Save another inbox to switch to: {}", run.command(Action::Save("EMAIL".into()))));
+        run.ctx.result(
+            Problem::new("Save another inbox to switch to: ")
+                .step(Step::Forward(run.rerun(Action::Save("EMAIL".into())))),
+        );
         return Ok(());
     }
     if !inbox.eq_ignore_ascii_case(old) {
@@ -247,7 +247,7 @@ fn save(
             ),
         });
     }
-    run.ctx.result(&format!("Switch with: {}", run.command(Action::Switch)));
+    run.ctx.result(Problem::new("Switch with: ").step(Step::Forward(run.rerun(Action::Switch))));
     Ok(())
 }
 
@@ -330,7 +330,7 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     }
     let address = format!("{local}@{domain}");
     let switched = !matches!(action, Action::Destination(_));
-    let run = Run { ctx, cmail: &cmail, address: &address, domain: other_domain.as_ref().map(|_| domain.as_str()) };
+    let run = Run { ctx, address: &address, domain: other_domain.as_ref().map(|_| domain.as_str()) };
     match &action {
         // Looser than --save: an inbox the configuration cannot hold still works here.
         Action::Destination(new) if !config::email_shaped(new) => {
@@ -380,12 +380,12 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
         RuleState::Editable { rule, current, enabled } => (rule.clone(), current, enabled),
     };
     let warn_disabled = || {
-        run.ctx.warn(&format!(
+        run.ctx.warn(format!(
             "the rule for {address} is disabled and stays disabled; enable it in Cloudflare > {domain} > Email > Email Routing > Routing rules"
         ));
     };
     if matches!(&action, Action::Destination(new) if old.eq_ignore_ascii_case(new)) {
-        run.ctx.result(&format!("{address} already forwards to {old}; nothing changed."));
+        run.ctx.result(format!("{address} already forwards to {old}; nothing changed."));
         return Ok(());
     }
 
@@ -402,7 +402,7 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     let still = current_target(&address, &old, enabled || !switched, false);
     let unchanged = current_target(&address, &old, enabled || !switched, true);
     let Some(dest) = destination(&destinations, &new) else {
-        run.ctx.warn(&format!(
+        run.ctx.warn(format!(
             "{new} is not a Cloudflare destination address yet; Cloudflare forwards only to verified destinations"
         ));
         if !ctx.prompts.confirm(&format!("Register {new} and send Cloudflare's verification email to it?")) {
@@ -446,20 +446,19 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     sync_config(&mut config, &rules, &rule, &new, switched, &run);
     if switched && !enabled {
         run.ctx
-            .result(&format!("The disabled rule for {address} now points to {new} (was {old}); it remains disabled."));
+            .result(format!("The disabled rule for {address} now points to {new} (was {old}); it remains disabled."));
     } else {
-        run.ctx.result(&format!("{address} now forwards to {new} (was {old})"));
-        run.ctx.result(&format!(
+        run.ctx.result(format!("{address} now forwards to {new} (was {old})"));
+        run.ctx.result(format!(
             "Test it: from a DIFFERENT mailbox (not {new}), send to {address} and check delivery (including Spam)."
         ));
     }
     if switched && !config::contains_email(&config.saved_inboxes(&address), &old) {
-        run.ctx.warn(&if config::field_valid("DEST_EMAIL", &old) {
-            let steps = save_steps(&config, &run, &old);
-            format!("{old} is not saved for {address}. To switch back without typing it again, {steps}")
+        if config::field_valid("DEST_EMAIL", &old) {
+            run.ctx.warn(not_saved(&config, &run, &old));
         } else {
-            unsavable(&old, &run)
-        });
+            run.ctx.warn(unsavable(&old, &run));
+        }
     }
     Ok(())
 }
@@ -467,7 +466,7 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
 /// Keep DEST_EMAIL only while it is the one inbox every configured address uses.
 /// A switch repeats often, so it gets one short line instead of the full warning.
 fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &str, switched: bool, run: &Run<'_>) {
-    let (address, cmail) = (run.address, run.cmail);
+    let address = run.address;
     if std::fs::symlink_metadata(&config.path).is_err() {
         return;
     }
@@ -480,7 +479,7 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
         (field("DOMAIN").to_ascii_lowercase(), field("ADDRESSES"), field("DEST_EMAIL"));
     let domain = config.get("DOMAIN").to_string();
     if file_domain != domain || file_addresses.is_empty() {
-        run.ctx.note(&format!("configuration not changed: {domain} is not the configured domain with ADDRESSES"));
+        run.ctx.note(format!("configuration not changed: {domain} is not the configured domain with ADDRESSES"));
         return;
     }
     let id = |r: &Value| r.get("id").filter(|v| !v.is_null()).or_else(|| r.get("tag")).cloned();
@@ -497,7 +496,7 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
     let configured: Vec<String> =
         config::address_list(&file_addresses).iter().map(|a| format!("{a}@{domain}").to_ascii_lowercase()).collect();
     if !configured.contains(&address.to_ascii_lowercase()) {
-        run.ctx.note(&format!("configuration not changed: {address} is not in ADDRESSES"));
+        run.ctx.note(format!("configuration not changed: {address} is not in ADDRESSES"));
         return;
     }
     let pending: Vec<&String> = configured
@@ -517,18 +516,32 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
     if !pending.is_empty() {
         let list = pending.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
         if switched {
-            run.ctx.note(&format!(
-                "DEST_EMAIL stays {shown}; {cmail} setup stops until every configured address forwards to one inbox"
-            ));
+            run.ctx.note(
+                Problem::new(format!("DEST_EMAIL stays {shown}; "))
+                    .step(Step::Setup)
+                    .and(" stops until every configured address forwards to one inbox"),
+            );
             return;
         }
-        run.ctx.warn(&format!(
-            "DEST_EMAIL in the configuration stays {shown} because these configured addresses forward elsewhere: {list}. {cmail} setup checks every address against DEST_EMAIL, so it will report them as conflicting until all addresses forward to one inbox (use {cmail} forward for each)"
-        ));
+        run.ctx.warn(
+            Problem::new(format!(
+                "DEST_EMAIL in the configuration stays {shown} because these configured addresses forward elsewhere: {list}. "
+            ))
+            .step(Step::Setup)
+            .and(
+                " checks every address against DEST_EMAIL, so it will report them as conflicting until all addresses forward to one inbox (use ",
+            )
+            .step(Step::ForwardEach)
+            .and(" for each)"),
+        );
     } else if !config::field_valid("DEST_EMAIL", dest) {
-        run.ctx.warn(&format!(
-            "the configuration cannot hold {dest}, so DEST_EMAIL stays {shown}. {cmail} setup needs every configured address to forward to DEST_EMAIL, so it will stop until they forward to an inbox the configuration can hold"
-        ));
+        run.ctx.warn(
+            Problem::new(format!("the configuration cannot hold {dest}, so DEST_EMAIL stays {shown}. "))
+                .step(Step::Setup)
+                .and(
+                    " needs every configured address to forward to DEST_EMAIL, so it will stop until they forward to an inbox the configuration can hold",
+                ),
+        );
     } else if !file_dest.eq_ignore_ascii_case(dest) {
         // Save it only if what it was decided from is still there.
         let same = |now: &Locked| ["DOMAIN", "ADDRESSES", "DEST_EMAIL"].iter().all(|key| now.get(key) == field(key));
@@ -537,9 +550,12 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
         let stored = match config.lock_or_wait(waiting) {
             Ok(now) if !same(&now) => {
                 drop(now);
-                run.ctx.warn(&format!(
-                    "the configuration changed in the meantime, so DEST_EMAIL was not updated; if every address in ADDRESSES forwards to {dest}, set it with {cmail} config set DEST_EMAIL {dest}"
-                ));
+                run.ctx.warn(
+                    Problem::new(format!(
+                        "the configuration changed in the meantime, so DEST_EMAIL was not updated; if every address in ADDRESSES forwards to {dest}, set it with "
+                    ))
+                    .step(Step::SetValue("DEST_EMAIL", dest.to_string())),
+                );
                 return;
             }
             Ok(now) => config.save(now, &[("DEST_EMAIL", dest)]),
@@ -550,9 +566,10 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
                 run.ctx.done(&format!("saved DEST_EMAIL={dest}: the rule for {address} remains disabled"))
             }
             Ok(()) => run.ctx.done(&format!("saved DEST_EMAIL={dest}: every configured address now forwards there")),
-            Err(_) => run
-                .ctx
-                .warn(&format!("could not save DEST_EMAIL={dest}; set it with {cmail} config set DEST_EMAIL {dest}")),
+            Err(_) => run.ctx.warn(
+                Problem::new(format!("could not save DEST_EMAIL={dest}; set it with "))
+                    .step(Step::SetValue("DEST_EMAIL", dest.to_string())),
+            ),
         }
     }
 }
