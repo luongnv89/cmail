@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The Addresses screen no longer offers a change the core would refuse (#157).
+  An address whose rule is not one `cmail forward` would edit — a Worker-managed
+  rule, more than one rule or destination, or an action other than one forward —
+  is marked not changeable in the panel's address list; choosing it says why and
+  keeps the Change, Save and Switch buttons off, naming the Cloudflare dashboard
+  as the place to change the rule. `cmail list --format json` carries the same
+  verdict as `changeable` on each address.
+
 - The README, setup guide, website and cmail-setup skill now cover both
   programs and several domains: the `cmail` CLI and the `cmail-app` desktop
   app in development for v0.8.0, and one configuration file per domain with
