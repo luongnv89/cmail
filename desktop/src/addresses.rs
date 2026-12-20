@@ -41,6 +41,16 @@ enum Outcome {
     Failed(Vec<String>),
 }
 
+/// How the panel's change has ended, once it has.
+pub enum Ended {
+    /// Nothing has ended yet; a question the change asks goes to the dialog.
+    Running,
+    /// A change ended. `listing` is the addresses read again after it, when that load
+    /// succeeded; `changed` is true when the change may have written to Cloudflare or the
+    /// configuration file, so the screens that read them show the new state when next opened.
+    Change { listing: Option<Listing>, changed: bool },
+}
+
 /// What the panel shows and what has been typed into it. It lives outside the listing, so a
 /// reload keeps it.
 #[derive(Default)]
@@ -73,25 +83,26 @@ impl Panel {
         }
     }
 
-    /// The addresses as they are after a change, once one has been made. A question the change
-    /// asks goes to the dialog.
-    pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) -> Option<Listing> {
-        let (answer, mut lines) = crate::ended(&mut self.running, dialog)?;
+    /// How the change in progress has ended, once it has. A question it asks goes to the dialog.
+    pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) -> Ended {
+        let Some((answer, mut lines)) = crate::ended(&mut self.running, dialog) else {
+            return Ended::Running;
+        };
         self.ended = true;
-        let (outcome, listing) = match answer {
-            Ok(Ok(listing)) => (Outcome::Done(lines), Some(listing)),
+        let (outcome, listing, changed) = match answer {
+            Ok(Ok(listing)) => (Outcome::Done(lines), Some(listing), true),
             Ok(Err(error)) => {
                 lines.push(format!("Could not load the addresses again: {}", describe(&error)));
-                (Outcome::Done(lines), None)
+                (Outcome::Done(lines), None, true)
             }
             Err(error) => {
                 // Said in words, not by colour, and read out with the message.
-                let (cue, outcome): (_, fn(_) -> _) = match error {
-                    Error::Pending(..) => ("Action needed", Outcome::Notice),
-                    _ => ("Not changed", Outcome::Failed),
+                let (cue, outcome, changed): (_, fn(_) -> _, bool) = match error {
+                    Error::Pending(..) => ("Action needed", Outcome::Notice, true),
+                    _ => ("Not changed", Outcome::Failed, false),
                 };
                 let lines = std::iter::once(format!("{cue}: {}", describe(&error))).chain(lines).collect();
-                (outcome(lines), None)
+                (outcome(lines), None, changed)
             }
         };
         // What was typed stays until it has been used, so a refused change can be corrected.
@@ -99,7 +110,7 @@ impl Panel {
             self.inbox.clear();
         }
         self.outcome = Some(outcome);
-        listing
+        Ended::Change { listing, changed }
     }
 
     /// A change is in progress.
@@ -143,7 +154,13 @@ impl Panel {
             .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for forwarding in &listing.addresses {
-                    ui.selectable_value(&mut self.chosen, Some(forwarding.address.clone()), &forwarding.address);
+                    // A rule the core would refuse is marked, so it is never chosen by surprise.
+                    let label = if forwarding.changeable {
+                        forwarding.address.clone()
+                    } else {
+                        format!("{} (not changeable)", forwarding.address)
+                    };
+                    ui.selectable_value(&mut self.chosen, Some(forwarding.address.clone()), label);
                 }
             });
         combo.response.labelled_by(label.id);
@@ -168,7 +185,7 @@ impl Panel {
         ui.add(field).labelled_by(label.id);
         let busy = self.busy();
         let mut pressed = None;
-        ui.add_enabled_ui(!busy, |ui| {
+        ui.add_enabled_ui(!busy && forwarding.changeable, |ui| {
             for name in [CHANGE, SAVE, SWITCH] {
                 let button = ui.button(name);
                 if self.ended && self.pressed == Some(name) && self.keyboard {
@@ -182,6 +199,13 @@ impl Panel {
         });
         if busy {
             ui.label("The buttons are off until the change in progress ends.");
+        } else if !forwarding.changeable {
+            // The core refuses this rule, so the panel says so before anything is tried, in the
+            // core's own words, and names where the rule can be changed.
+            ui.label(format!(
+                "{} has more than one rule, a custom matcher, a Worker-managed rule or an action other than one forward, so cmail will not edit it. Change it in Cloudflare > {} > Email > Email Routing > Routing rules",
+                forwarding.address, listing.domain
+            ));
         }
         let pressed = pressed?;
         self.pressed = Some(pressed);
@@ -383,7 +407,7 @@ mod tests {
         };
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
-                if let Some(listing) = window.panel.finished(&mut window.dialog) {
+                if let Ended::Change { listing: Some(listing), .. } = window.panel.finished(&mut window.dialog) {
                     window.state = State::Loaded(listing);
                 }
                 let (_, change) = screen(ui, &window.state, &mut false, &mut window.panel);
@@ -550,6 +574,47 @@ mod tests {
         assert_eq!(window.query_all_by_label(cancelled).count(), 0, "the last outcome goes when a change starts");
         press(&mut window, "No");
         announced(&window, cancelled);
+    }
+
+    /// A rule the core refuses: created outside the API, here by a Worker.
+    fn worker_rule() -> Value {
+        json!({
+            "id": "r2", "name": "worker rule", "enabled": true, "priority": 4, "source": "worker",
+            "matchers": [{"type": "literal", "field": "to", "value": "bot@example.com"}],
+            "actions": [{"type": "forward", "value": ["owner@example.net"]}],
+        })
+    }
+
+    #[test]
+    fn an_address_whose_rule_the_core_would_refuse_is_marked_and_not_offered() {
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            format!("GET /zones/{ZONE}/email/routing/rules?per_page=50&page=1"),
+            vec![Reply::Result(json!([rule("owner@example.net"), worker_rule()]))],
+        );
+        let mut window = open_answering(&[], "new@example.net", overrides);
+        let notice = "bot@example.com has more than one rule, a custom matcher, a Worker-managed rule or an \
+                      action other than one forward, so cmail will not edit it. Change it in Cloudflare > \
+                      example.com > Email > Email Routing > Routing rules";
+        // The combo marks the refused address and offers the changeable one unchanged.
+        window.get_by_role(Role::ComboBox).click();
+        window.run();
+        window.get_by_role_and_label(Role::Button, "bot@example.com (not changeable)");
+        window.get_by_role_and_label(Role::Button, "hello@example.com");
+        window.get_by_role_and_label(Role::Button, "bot@example.com (not changeable)").click();
+        window.run();
+        // The panel says why before anything is tried, and no button can start a change.
+        window.get_by_label(notice);
+        for button in [CHANGE, SAVE, SWITCH] {
+            assert!(window.get_by_label(button).accesskit_node().is_disabled(), "{button} must be off");
+        }
+        assert_eq!(writes(&window), Vec::<String>::new(), "nothing can be tried, so nothing is written");
+        // The changeable address keeps its plain label, its buttons and no notice.
+        choose(&mut window, "hello@example.com", "");
+        assert_eq!(window.query_all_by_label(notice).count(), 0, "the notice is only for a refused rule");
+        for button in [CHANGE, SAVE, SWITCH] {
+            assert!(!window.get_by_label(button).accesskit_node().is_disabled(), "{button} stays on");
+        }
     }
 
     #[test]
@@ -866,6 +931,33 @@ mod tests {
         assert!(window.get_by_label(heading).rect().top() > row.top(), "narrow: the panel must stack under the table");
         let status = window.get_by_label("Status").rect();
         assert!(status.right() <= 500.0, "the Status column must stay in the window: {status:?}");
+        // Narrower still, the columns overflow the table, and the keyboard still reaches every header.
+        window.set_size(egui::vec2(360.0, 800.0));
+        window.run();
+        // The panel's combo shares the "Address" label with the first column header, so each header
+        // is read inside the Addresses table, where its label is unique.
+        let header = |window: &Harness<'_, (State<Listing>, Panel)>, text: &str| {
+            window.get_by_role_and_label(Role::Table, "Addresses").get_by_label(text).rect()
+        };
+        let in_view = |rect: egui::Rect| rect.left() >= 8.0 && rect.right() <= 352.0;
+        let first = header(&window, "Address");
+        assert!(in_view(first), "the Address column header must start in view: {first:?}");
+        let status = header(&window, "Status");
+        assert!(!in_view(status), "at 360pt the table must be too narrow for every column: {status:?}");
+        window.key_press(egui::Key::ArrowRight);
+        window.run();
+        for text in ["Forwards to", "Status"] {
+            let rect = header(&window, text);
+            assert!(in_view(rect), "Right must bring the {text} column header into view: {rect:?}");
+        }
+        window.key_press(egui::Key::ArrowLeft);
+        window.run();
+        let back = header(&window, "Address");
+        assert_eq!(back.left(), first.left(), "Left must scroll back to the first column");
+        assert!(in_view(back), "Left must bring the Address column header back into view: {back:?}");
+        // Back to the narrow width, where the panel's controls stay reachable by keyboard.
+        window.set_size(egui::vec2(500.0, 800.0));
+        window.run();
         // The panel's controls stay reachable by keyboard at the narrow width.
         window.get_by_role(Role::ComboBox).click();
         window.run();
