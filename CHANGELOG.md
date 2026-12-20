@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The app words the lines `cmail forward` reports while saving, switching and
+  syncing the default inbox instead of showing the command line's commands:
+  "Switch with: Switch to a saved inbox on the Addresses screen" where the CLI
+  prints "Switch with: cmail forward hello@example.com". The lines travel as
+  typed next steps, so each program names them where it shows progress; CLI
+  output is unchanged (#156).
+
 - The app says "press" for a next step that names one of its own buttons — the
   Addresses panel's Change, Save and Switch and the Sending screen's Enable
   sending — instead of the command line's "run" or "rerun": "To save one, press
