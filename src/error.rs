@@ -95,8 +95,12 @@ pub enum Step {
     CreateSettings,
     /// Changing one setting, by its key.
     Set(&'static str),
+    /// Changing one setting to a value the message already names.
+    SetValue(&'static str, String),
     /// Changing where one address forwards.
     Forward(Rerun),
+    /// Changing where each of several addresses forwards, one by one.
+    ForwardEach,
     /// Registering an inbox so that Cloudflare can verify it.
     VerifyInbox,
     /// Giving an input another value. Unlike the others it is a verb phrase: `pass --to EMAIL`.
@@ -223,6 +227,12 @@ impl From<String> for Problem {
 impl From<&str> for Problem {
     fn from(message: &str) -> Problem {
         Problem::new(message)
+    }
+}
+
+impl From<&String> for Problem {
+    fn from(message: &String) -> Problem {
+        Problem::new(message.clone())
     }
 }
 

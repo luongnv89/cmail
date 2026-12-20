@@ -192,7 +192,7 @@ impl Notify {
 
         match &main {
             Some(cf) => check_recipient(ctx, cf, &account, to)?,
-            None => ctx.warn(&format!(
+            None => ctx.warn(format!(
                 "CLOUDFLARE_API_TOKEN is not set, so cmail can't check that {to} is a verified destination address; Cloudflare refuses an unverified recipient on the Workers Free plan (HTTP 403, error code 10208)"
             )),
         }
@@ -209,9 +209,9 @@ impl Notify {
                     Some(hint) => ctx.warn(&hint),
                     // Only an answer cmail has no documented hint for can mean "not onboarded".
                     None => {
-                        ctx.warn(&sending_hint(error.status, &error.codes, domain, cmail));
+                        ctx.warn(sending_hint(error.status, &error.codes, domain, cmail));
                         if onboarding == Onboarding::Missing && matches!(error.status, 403 | 404) {
-                            ctx.warn(&format!("onboard first: {cmail} sending enable"));
+                            ctx.warn(format!("onboard first: {cmail} sending enable"));
                         }
                     }
                 }
@@ -253,7 +253,7 @@ fn check_recipient(ctx: &Context<'_>, cf: &Cf, account: &str, to: &str) -> Resul
 fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str) -> Result<Onboarding> {
     const ANYWAY: &str = "trying the send anyway";
     let Some(zone) = zone else {
-        ctx.warn(&format!(
+        ctx.warn(format!(
             "CF_ZONE_ID is not set, so cmail can't check whether {domain} is onboarded to Email Sending — {ANYWAY}"
         ));
         return Ok(Onboarding::Unknown);
@@ -261,14 +261,14 @@ fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str)
     let entries = match sending.sending_subdomains(ctx, zone) {
         Ok(entries) => entries,
         Err(ListError::Failed { path, failure }) => {
-            ctx.warn(&format!(
+            ctx.warn(format!(
                 "couldn't read the Email Sending list (GET {path}: {}) — {ANYWAY}",
                 failure_text(&failure)
             ));
             return Ok(Onboarding::Unknown);
         }
         Err(ListError::Malformed(reason)) => {
-            ctx.warn(&format!("couldn't read the Email Sending list ({reason}) — {ANYWAY}"));
+            ctx.warn(format!("couldn't read the Email Sending list ({reason}) — {ANYWAY}"));
             return Ok(Onboarding::Unknown);
         }
     };
@@ -276,14 +276,14 @@ fn onboarding(ctx: &Context<'_>, sending: &Cf, zone: Option<&str>, domain: &str)
     match find(&entries, domain) {
         Ok(Some((_, true))) => Ok(Onboarding::Enabled),
         Ok(_) => {
-            ctx.warn(&format!(
+            ctx.warn(format!(
                 "{domain} is not onboarded to Email Sending — using Cloudflare's legacy routing path; run {} sending enable",
                 sending.cmail()
             ));
             Ok(Onboarding::Missing)
         }
         Err(reason) => {
-            ctx.warn(&format!("couldn't read the Email Sending list: {reason} — {ANYWAY}"));
+            ctx.warn(format!("couldn't read the Email Sending list: {reason} — {ANYWAY}"));
             Ok(Onboarding::Unknown)
         }
     }

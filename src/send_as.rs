@@ -167,7 +167,7 @@ check delivery, the From address, Spam and replies back to your alias.",
     #[must_use]
     pub fn run_in(&self, ctx: &Context<'_>) -> bool {
         ctx.step(TITLE);
-        ctx.result(&self.guide().text());
+        ctx.result(self.guide().text());
         for link in LINKS {
             ctx.prompts.open_link(link);
         }

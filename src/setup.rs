@@ -458,7 +458,7 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, given: bool
             if state == "active" {
                 break;
             }
-            ctx.warn(&format!("token is '{state}' — create an active replacement token"));
+            ctx.warn(format!("token is '{state}' — create an active replacement token"));
         }
         ctx.text(
             "Cloudflare has no self-service OAuth for scripts — a scoped API token is
@@ -627,7 +627,7 @@ fn manual_delegation(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str)
     let Some(nameservers) = valid_nameservers(&zone) else {
         return die(no_nameservers());
     };
-    ctx.warn(&format!(
+    ctx.warn(format!(
         "zone is '{status}' — update the nameservers at your domain registrar yourself (cmail does not change them)"
     ));
     let listed: String = nameservers.iter().map(|n| format!("  {n}\n")).collect();
@@ -734,7 +734,7 @@ pub fn destination_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: 
     let destination = match find(&cf.addresses(ctx, &account, None)?) {
         Some(found) => {
             if found["verified"].is_null() {
-                ctx.warn(&format!(
+                ctx.warn(format!(
                     "{dest} already registered but unverified — click the existing Cloudflare verification email"
                 ));
             }
@@ -747,14 +747,14 @@ pub fn destination_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: 
             {
                 return die("Cloudflare did not confirm destination registration");
             }
-            ctx.warn(&format!("verification email sent to {dest} — click the Cloudflare link"));
+            ctx.warn(format!("verification email sent to {dest} — click the Cloudflare link"));
             r.clone()
         }
     };
     let mut verified = nonempty_str(&destination["verified"]).is_some();
     if !verified {
-        ctx.note(&format!("Sign into the {dest} mailbox and check Inbox and Spam for Cloudflare's verification link."));
-        ctx.note(&format!(
+        ctx.note(format!("Sign into the {dest} mailbox and check Inbox and Spam for Cloudflare's verification link."));
+        ctx.note(format!(
             "Missing or expired link? Open Cloudflare > {domain} > Email > Email Routing > Destination addresses and resend verification."
         ));
         if dest.ends_with("@gmail.com") || dest.ends_with("@googlemail.com") {

@@ -21,7 +21,10 @@ impl Words for Commands<'_> {
             Step::Set(key) => {
                 format!("{cmail} config set {key} {}", if *key == "DEST_EMAIL" { "EMAIL" } else { "VALUE" })
             }
+            Step::SetValue(key, _) if is_secret(key) => format!("{cmail} config set {key} --stdin"),
+            Step::SetValue(key, value) => format!("{cmail} config set {key} {value}"),
             Step::Forward(rerun) => rerun.command(cmail),
+            Step::ForwardEach => format!("{cmail} forward"),
             Step::VerifyInbox => format!("{cmail} forward or {cmail} setup"),
             Step::Give(Input::Domain) => "pass --domain for another domain".into(),
             Step::Give(Input::Message) => "pass MESSAGE or pipe text to --stdin".into(),
@@ -68,6 +71,8 @@ mod tests {
             (Step::CreateSettings, "cmail config init"),
             (Step::Set("CF_SENDING_TOKEN"), "cmail config set CF_SENDING_TOKEN --stdin"),
             (Step::Set("DEST_EMAIL"), "cmail config set DEST_EMAIL EMAIL"),
+            (Step::SetValue("DEST_EMAIL", "new@example.org".into()), "cmail config set DEST_EMAIL new@example.org"),
+            (Step::ForwardEach, "cmail forward"),
             (Step::VerifyInbox, "cmail forward or cmail setup"),
             (Step::Give(Input::Domain), "pass --domain for another domain"),
             (Step::Give(Input::Message), "pass MESSAGE or pipe text to --stdin"),
@@ -87,6 +92,57 @@ mod tests {
             assert_eq!(Commands("cmail").step(&step), words);
         }
         assert_eq!(Commands("cmail --config 'a b'").step(&Step::Setup), "cmail --config 'a b' setup");
+    }
+
+    #[test]
+    fn the_test_support_wording_matches_the_command_line() {
+        // tests/support/mod.rs mirrors this wording for the integration tests, which cannot reach
+        // this module; the two must stay equal.
+        use crate::support::Commands as Support;
+        let rerun = |domain: Option<&str>, action| {
+            Step::Forward(Rerun { address: "hello@example.com".into(), domain: domain.map(String::from), action })
+        };
+        for step in [
+            Step::Setup,
+            Step::AnswerSetup,
+            Step::EnableSending,
+            Step::AnswerSending,
+            Step::StartSending,
+            Step::Settings,
+            Step::CreateSettings,
+            Step::Set("CF_SENDING_TOKEN"),
+            Step::Set("DEST_EMAIL"),
+            Step::SetValue("DEST_EMAIL", "new@example.org".into()),
+            Step::ForwardEach,
+            Step::VerifyInbox,
+            rerun(None, Action::Switch),
+            rerun(None, Action::Save("EMAIL".into())),
+            rerun(Some("example.com"), Action::Destination("o'brien@example.net".into())),
+            Step::Give(Input::Address),
+            Step::Give(Input::Domain),
+            Step::Give(Input::DomainAndToken),
+            Step::Give(Input::Destination),
+            Step::Give(Input::SavedInbox),
+            Step::Give(Input::Message),
+            Step::Give(Input::Subject),
+            Step::Give(Input::Recipient),
+            Step::Give(Input::Sender),
+        ] {
+            assert_eq!(Commands("cmail").step(&step), Support.step(&step), "{step:?}");
+        }
+        for input in [
+            Input::Address,
+            Input::Domain,
+            Input::DomainAndToken,
+            Input::Destination,
+            Input::SavedInbox,
+            Input::Message,
+            Input::Subject,
+            Input::Recipient,
+            Input::Sender,
+        ] {
+            assert_eq!(Commands("cmail").input(input), Support.input(input), "{input:?}");
+        }
     }
 
     #[test]

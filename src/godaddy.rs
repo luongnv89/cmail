@@ -268,7 +268,7 @@ pub fn register_if_new(ctx: &Context<'_>, config: &Config, domain: &str) -> Resu
     if gddy(ctx, config, &["domain", "get", domain, "--env", &env], Io::Silent).0 {
         return Ok(());
     }
-    ctx.warn(&format!(
+    ctx.warn(format!(
         "could not confirm {domain} in your GoDaddy account — check the dashboard, network and authentication before considering a purchase"
     ));
     if !gddy(ctx, config, &["domain", "available", domain, "--env", &env], Io::ToStderr).0 {
@@ -371,9 +371,9 @@ pub fn set_nameservers(ctx: &Context<'_>, config: &Config, nameservers: &[String
         ctx.done(&format!("nameservers already point at Cloudflare: {listed} — skipping update"));
         return Ok(());
     }
-    ctx.note(&format!("current nameservers: {}", serde_json::to_string(&current).unwrap_or_default()));
-    ctx.note(&format!("desired nameservers: {}", serde_json::to_string(&desired).unwrap_or_default()));
-    ctx.warn(&format!(
+    ctx.note(format!("current nameservers: {}", serde_json::to_string(&current).unwrap_or_default()));
+    ctx.note(format!("desired nameservers: {}", serde_json::to_string(&desired).unwrap_or_default()));
+    ctx.warn(format!(
         "this replaces ALL nameservers for {domain} — copy existing DNS records (web, mail/MX, TXT and other services) to Cloudflare first or those services may break"
     ));
     // DRY_RUN=1 never reaches this step: setup then runs the read-only plan instead.
