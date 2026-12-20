@@ -2100,13 +2100,13 @@ mod tests {
         (app, ctx, directory, environment)
     }
 
-    /// Run the panel's change to its end, answering every question yes.
-    fn run_change(app: &mut App, ctx: &egui::Context) {
+    /// Run the panel's change to its end, answering every question `answer`.
+    fn run_change(app: &mut App, ctx: &egui::Context, answer: Answer) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             app.panel_change(ctx);
             if let Some((question, _)) = app.dialog.take() {
-                question.answer(Answer::Yes);
+                question.answer(answer.clone());
             }
             if !app.panel.busy() && app.dialog.is_none() {
                 return;
@@ -2172,7 +2172,7 @@ mod tests {
                 action: Action::Destination("new@example.net".into()),
             },
         );
-        run_change(&mut app, &ctx);
+        run_change(&mut app, &ctx, Answer::Yes);
         // The Inboxes screen reads the new state the next time it is opened, without Reload.
         assert!(app.inboxes.is_none(), "the inboxes must be read again when their screen is next shown");
         app.load_inboxes(&ctx);
@@ -2225,7 +2225,7 @@ mod tests {
                 action: Action::Destination("ghost@example.io".into()),
             },
         );
-        run_change(&mut app, &ctx);
+        run_change(&mut app, &ctx, Answer::Yes);
         // The Addresses table shows the registered inbox as unverified, without Reload.
         assert!(app.loading.is_some(), "the addresses must be read again after the registration");
         settle_addresses(&mut app);
@@ -2238,5 +2238,38 @@ mod tests {
         let Some(State::Loaded(inboxes)) = &app.inboxes else { panic!("the inboxes did not load") };
         let ghost = inboxes.accounts[0].inboxes.iter().find(|inbox| inbox.email == "ghost@example.io").unwrap();
         assert_eq!(ghost.state, "unverified");
+    }
+
+    #[test]
+    fn a_refused_change_refreshes_no_screen() {
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        let verified = |email: &str| json!({"email": email, "verified": "2026-01-01T00:00:00Z"});
+        let mut routes = zone_routes("pending@example.org");
+        routes
+            .push((format!("GET {rules}?per_page=50&page=1"), vec![Reply::Result(json!([rule("owner@example.net")]))]));
+        routes.push((
+            format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
+            vec![Reply::Result(json!([
+                verified("owner@example.net"),
+                verified("new@example.net"),
+                {"email": "pending@example.org", "verified": null},
+            ]))],
+        ));
+        let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
+        // Refuse the change the panel asks for: nothing was written.
+        app.panel.start(
+            &app.workers,
+            &ctx,
+            app.config.clone(),
+            addresses::Change {
+                address: "hello@example.com".into(),
+                action: Action::Destination("new@example.net".into()),
+            },
+        );
+        run_change(&mut app, &ctx, Answer::No);
+        assert!(app.loading.is_none(), "a refused change loads the addresses again");
+        assert!(matches!(app.inboxes, Some(State::Loaded(_))), "a refused change invalidates the inboxes");
+        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        assert_eq!(listing.rows[0].target, "owner@example.net (verified)", "the table changed");
     }
 }
