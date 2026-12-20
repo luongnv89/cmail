@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -99,12 +100,30 @@ class Timing(unittest.TestCase):
     def test_interrupt_reports_130_and_elapsed(self):
         self.status('pending')
         master, slave = pty.openpty()
-        process = subprocess.Popen([str(BIN), 'setup', '--wait-timeout', '60'], stdin=slave, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, env=self.env, start_new_session=True)
+        process = subprocess.Popen([str(BIN), 'setup', '--wait-timeout', '60'], stdin=slave,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=self.env, start_new_session=True)
         try:
-            time.sleep(.5)
+            # Wait deterministically for the zone-activation step instead of a fixed
+            # sleep, so the interrupt cannot race load-dependent setup progress.
+            deadline = time.monotonic() + 30
+            err_bytes = b''
+            fd = process.stderr.fileno()
+            while b'Waiting for zone activation' not in err_bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.fail('setup did not reach Waiting for zone activation within 30s')
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    self.fail('setup did not reach Waiting for zone activation within 30s')
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                err_bytes += chunk
             os.killpg(process.pid, signal.SIGINT)
-            out, err = process.communicate(timeout=5)
+            out_b, rest_b = process.communicate(timeout=5)
+            out = out_b.decode()
+            err = (err_bytes + rest_b).decode()
             self.assertEqual(process.returncode, 130, err)
             self.assertEqual(out, '')
             self.assertIn('Setup stopped at: Waiting for zone activation', err)
