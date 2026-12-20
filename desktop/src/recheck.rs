@@ -422,6 +422,63 @@ mod tests {
         eframe::App::on_exit(&mut app, None);
     }
 
+    /// The whole app frame loop, as eframe drives it — `logic`, then `ui`, every frame — over a
+    /// loopback Cloudflare that moves example.com's zone from pending to active. The banner must
+    /// be drawn: deleting `self.recheck_domains(ctx)` from `logic()` or the `recheck::banner`
+    /// call from `ui()` leaves every other test green and turns this one red.
+    #[test]
+    fn the_app_frame_loop_draws_the_banner_when_a_pending_zone_becomes_active() {
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let directory = TempDir::new();
+        let config = directory.config(&format!(
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\n"
+        ));
+        let (url, pending) = cloudflare(routes("pending"));
+        std::env::set_var("CMAIL_CF_API", url);
+        // One step is one frame: logic, then ui, on the harness's own context, as eframe calls
+        // them. The frame is eframe's own test constructor, reached for directly rather than
+        // through egui_kittest's eframe feature so the change stays out of Cargo.toml; the app
+        // never reads it.
+        let ctx = egui::Context::default();
+        let app = crate::App::new(&ctx, config, Workers::default(), None, crate::Outcome::default());
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut window = crate::theme::harness().build_ui_state(
+            move |ui, app: &mut crate::App| {
+                eframe::App::logic(app, ui.ctx(), &mut frame);
+                eframe::App::ui(app, ui, &mut frame);
+            },
+            app,
+        );
+        window.set_size(egui::vec2(1040.0, 680.0));
+        let banner = "example.com is now active on Cloudflare. Continue setup to receive its mail.";
+        // The first read starts on the first frame and sees the zone pending: no banner.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while window.state().recheck.seen.is_empty() {
+            assert!(Instant::now() < deadline, "the first read never ended");
+            window.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.step();
+        assert_eq!(window.query_all_by_label(banner).count(), 0, "no banner while the zone is pending");
+        assert!(requests(&pending).contains(&format!("GET /zones/{ZONE}")), "the frame loop read the zone");
+        // The nameservers changed. due() asks for the read at the next frame, as after_setup
+        // does — INTERVAL is wall-clock — and the read still starts only inside logic().
+        let (url, active) = cloudflare(routes("active"));
+        std::env::set_var("CMAIL_CF_API", url);
+        window.state_mut().recheck.due();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while window.query_all_by_label(banner).count() == 0 {
+            assert!(Instant::now() < deadline, "the banner never appeared");
+            window.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.get_by_label(banner);
+        window.get_by_label(&continue_setup("example.com"));
+        assert!(requests(&active).contains(&format!("GET /zones/{ZONE}")), "the frame loop read the zone again");
+        eframe::App::on_exit(window.state_mut(), None);
+    }
+
     #[test]
     fn a_stopped_recheck_starts_no_read_until_it_is_due() {
         let (workers, window) = (Workers::default(), egui::Context::default());
