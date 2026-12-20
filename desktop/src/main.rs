@@ -342,6 +342,30 @@ impl App {
         self.recheck.due();
     }
 
+    /// The Addresses panel's change, once one has ended.
+    fn panel_change(&mut self, ctx: &egui::Context) {
+        let ended = self.panel.finished(&mut self.dialog);
+        if let addresses::Ended::Change { listing, changed } = ended {
+            self.after_change(ctx, listing, changed);
+        }
+    }
+
+    /// A change from the Addresses panel ended: the addresses read again after it replace the
+    /// table; when it wrote something but no listing came back — a registration waits for its
+    /// verification email, or the reload after a made change failed — the addresses load again
+    /// now. The inboxes are read again when their screen is next shown. A load in progress is
+    /// left to end.
+    fn after_change(&mut self, ctx: &egui::Context, listing: Option<Listing>, changed: bool) {
+        if let Some(listing) = listing {
+            self.state = State::Loaded(listing);
+        } else if changed && self.loading.is_none() {
+            self.load(ctx);
+        }
+        if changed && self.loading_inboxes.is_none() {
+            self.inboxes = None;
+        }
+    }
+
     /// Read pending domains again when due, whichever screen is shown; a Domains screen that has loaded
     /// shows what was read.
     fn recheck_domains(&mut self, ctx: &egui::Context) {
@@ -434,9 +458,7 @@ impl eframe::App for App {
         if let Some(answer) = finished(&mut self.loading_inboxes, &mut self.dialog) {
             self.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
-        if let Some(listing) = self.panel.finished(&mut self.dialog) {
-            self.state = State::Loaded(listing);
-        }
+        self.panel_change(ctx);
         if let Some(answer) = finished(&mut self.loading_domains, &mut self.dialog) {
             self.domains = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
@@ -998,8 +1020,9 @@ fn screen<T>(
         State::Failed(message) => (words.failed.to_owned(), message.clone()),
         State::Loaded(loaded) => title(loaded),
     };
-    // Every state draws these two first, so they keep their ids, and a screen reader
-    // reads out their new text when a load starts, finishes or fails.
+    // Every state draws these two first, so they keep their ids; a screen reader reads
+    // out the status's new text when a load starts, finishes or fails, and not the
+    // heading's, so a reload is announced once.
     // The heading and status on the left, Reload on the right once there is something to reload.
     let mut reload = None;
     ui.horizontal_top(|ui| {
@@ -1034,8 +1057,8 @@ fn rule(ui: &mut egui::Ui) {
     ui.add_space(theme::GAP * 1.5);
 }
 
-/// A screen's heading and the status under it, both read out when their text changes. It also
-/// names the window.
+/// A screen's heading and the status under it. The status is read out when its text
+/// changes and the heading is not, so a reload is announced once. It also names the window.
 fn headline(ui: &mut egui::Ui, heading: &str, status: &str) {
     headline_in(ui, heading, status, theme::MUTED);
 }
@@ -1046,12 +1069,12 @@ fn headline_in(ui: &mut egui::Ui, heading: &str, status: &str, tone: egui::Color
     let heading_id = ui.heading(heading).id;
     let status = ui.label(egui::RichText::new(status).color(tone)).id;
     ui.ctx().accesskit_node_builder(heading_id, |node| {
-        // A label's text is its value; a heading is named by its label.
+        // A label's text is its value; a heading is named by its label. It is not a live
+        // region: a load is announced once, through the status below.
         node.set_role(Role::Heading);
         node.clear_value();
         node.set_label(heading);
         node.set_level(1);
-        node.set_live(Live::Polite);
     });
     ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
 }
@@ -1791,19 +1814,25 @@ mod tests {
     #[test]
     fn a_screen_reader_is_told_when_a_load_finishes_or_fails() {
         let mut window = app(State::Loading);
+        // The status is the one live region, so a load is announced once through it.
         let live = |window: &Harness<'_, (State, bool)>, text: &str| {
             let node = window.get_by_label(text).accesskit_node();
             assert_eq!(node.live(), Live::Polite, "{text} must be live");
             node.id()
         };
-        let (heading, status) = (live(&window, "cmail"), live(&window, "Loading addresses…"));
+        let quiet = |window: &Harness<'_, (State, bool)>, text: &str| {
+            let node = window.get_by_label(text).accesskit_node();
+            assert_eq!(node.live(), Live::Off, "{text} must not be read out again");
+            node.id()
+        };
+        let (heading, status) = (quiet(&window, "cmail"), live(&window, "Loading addresses…"));
         window.state_mut().0 = State::Loaded(sample());
         window.run();
-        assert_eq!((live(&window, "example.com"), live(&window, "4 addresses, 3 enabled")), (heading, status));
+        assert_eq!((quiet(&window, "example.com"), live(&window, "4 addresses, 3 enabled")), (heading, status));
         window.state_mut().0 = State::Failed("cmail: a domain is required".into());
         window.run();
-        let failed = (live(&window, "Could not load addresses"), live(&window, "cmail: a domain is required"));
-        assert_eq!(failed, (heading, status), "the same nodes must change, so the change is read out");
+        let failed = (quiet(&window, "Could not load addresses"), live(&window, "cmail: a domain is required"));
+        assert_eq!(failed, (heading, status), "the same nodes must change, so the status change is read out");
     }
 
     #[test]
@@ -1964,6 +1993,44 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_phrase_answers_with_the_text_and_cancel_or_escape_with_no() {
+        let kind =
+            || Kind::TypePhrase { question: "Type the domain to remove it".into(), phrase: "example.com".into() };
+        // The hint says what to type, and OK answers with what was typed.
+        let mut window = question(&[], kind());
+        window.get_by_label("Type the domain to remove it");
+        window.get_by_label("Type example.com to continue");
+        window.get_by_role(Role::TextInput).type_text("example.com");
+        window.run();
+        window.get_by_label("OK").click();
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::Text("example.com".into())));
+        // Cancel and Escape answer no, as every cancel does.
+        let mut window = question(&[], kind());
+        window.get_by_label("Cancel").click();
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::No), "Cancel");
+        let mut window = question(&[], kind());
+        window.key_press(egui::Key::Escape);
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::No), "Escape");
+    }
+
+    #[test]
+    fn a_pause_continues_with_yes_and_cancels_with_no() {
+        let ask = || question(&[], Kind::Pause);
+        let window = ask();
+        window.get_by_label("Continue when you are ready.");
+        assert!(window.get_by_label("Cancel").is_focused(), "Cancel must be the default");
+        for (button, answer) in [("Continue", Answer::Yes), ("Cancel", Answer::No)] {
+            let mut window = ask();
+            window.get_by_label(button).click();
+            window.run();
+            assert_eq!(window.state(), &Some(answer), "{button}");
+        }
+    }
+
+    #[test]
     fn a_long_choice_scrolls_so_cancel_stays_in_the_window() {
         let lines: Vec<String> = (1..=40).map(|n| format!("Line {n} reported before the question.")).collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -2025,5 +2092,229 @@ mod tests {
             window.run();
             assert_eq!(window.state(), &Some(answer), "{button}");
         }
+    }
+
+    use crate::runner::tests::{rule, serving, Reply, ACCOUNT, ZONE};
+    use cmail::forward::Action;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    /// Poll the addresses load to its end, applying its answer as `logic()` does.
+    fn settle_addresses(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.loading.is_some() {
+            if let Some(answer) = finished(&mut app.loading, &mut app.dialog) {
+                app.state = answer.map_or_else(State::Failed, State::Loaded);
+            }
+            assert!(Instant::now() < deadline, "the addresses never loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Poll the inboxes load to its end, applying its answer as `logic()` does.
+    fn settle_inboxes(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.loading_inboxes.is_some() {
+            if let Some(answer) = finished(&mut app.loading_inboxes, &mut app.dialog) {
+                app.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
+            }
+            assert!(Instant::now() < deadline, "the inboxes never loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The app over a loopback Cloudflare, its addresses and its inboxes loaded.
+    fn loaded_app(routes: HashMap<String, Vec<Reply>>) -> (App, egui::Context, TempDir, Environment) {
+        let environment = environment();
+        drop_exported_settings();
+        let (url, _, _) = serving(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config(&format!(
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\n\
+             CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n"
+        ));
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config, Workers::default(), None, Outcome::default());
+        settle_addresses(&mut app);
+        assert!(matches!(app.state, State::Loaded(_)), "the addresses loaded");
+        app.load_inboxes(&ctx);
+        settle_inboxes(&mut app);
+        assert!(matches!(app.inboxes, Some(State::Loaded(_))), "the inboxes loaded");
+        (app, ctx, directory, environment)
+    }
+
+    /// Run the panel's change to its end, answering every question `answer`.
+    fn run_change(app: &mut App, ctx: &egui::Context, answer: Answer) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.panel_change(ctx);
+            if let Some((question, _)) = app.dialog.take() {
+                question.answer(answer.clone());
+            }
+            if !app.panel.busy() && app.dialog.is_none() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the change neither asked nor ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The zone and the catch-all of a loopback Cloudflare; each test adds its own rules list.
+    fn zone_routes(catch_all: &str) -> Vec<(String, Vec<Reply>)> {
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        vec![
+            (
+                format!("GET /zones/{ZONE}"),
+                vec![Reply::Result(json!({"id": ZONE, "name": "example.com", "account": {"id": ACCOUNT}}))],
+            ),
+            (
+                format!("GET {rules}/catch_all"),
+                vec![Reply::Result(json!({"enabled": true, "matchers": [{"type": "all"}],
+                    "actions": [{"type": "forward", "value": [catch_all]}]}))],
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_change_from_the_panel_is_shown_on_the_inboxes_screen_when_next_opened() {
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        let put = format!("PUT {rules}/r1");
+        let verified = |email: &str| json!({"email": email, "verified": "2026-01-01T00:00:00Z"});
+        let mut routes = zone_routes("pending@example.org");
+        routes.push((
+            format!("GET {rules}?per_page=50&page=1"),
+            vec![Reply::Changes {
+                after: put.clone(),
+                before: Box::new(Reply::Result(json!([rule("owner@example.net")]))),
+                then: Box::new(Reply::Result(json!([rule("new@example.net")]))),
+            }],
+        ));
+        routes.push((
+            format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
+            vec![Reply::Result(json!([
+                verified("owner@example.net"),
+                verified("new@example.net"),
+                verified("work@example.org"),
+                {"email": "pending@example.org", "verified": null},
+            ]))],
+        ));
+        routes.push((put.clone(), vec![Reply::Result(rule("new@example.net"))]));
+        routes.push((format!("GET {rules}/r1"), vec![Reply::Result(rule("new@example.net"))]));
+        let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
+        // The Inboxes screen was opened earlier and shows the old forwarding.
+        let Some(State::Loaded(before)) = &app.inboxes else { panic!("the inboxes did not load") };
+        let owner = before.accounts[0].inboxes.iter().find(|inbox| inbox.email == "owner@example.net").unwrap();
+        assert_eq!(owner.used_by, ["hello@example.com"]);
+        // Change where hello@example.com forwards, from the Addresses panel.
+        app.panel.start(
+            &app.workers,
+            &ctx,
+            app.config.clone(),
+            addresses::Change {
+                address: "hello@example.com".into(),
+                action: Action::Destination("new@example.net".into()),
+            },
+        );
+        run_change(&mut app, &ctx, Answer::Yes);
+        // The Inboxes screen reads the new state the next time it is opened, without Reload.
+        assert!(app.inboxes.is_none(), "the inboxes must be read again when their screen is next shown");
+        app.load_inboxes(&ctx);
+        settle_inboxes(&mut app);
+        let Some(State::Loaded(after)) = &app.inboxes else { panic!("the inboxes did not load") };
+        let new = after.accounts[0].inboxes.iter().find(|inbox| inbox.email == "new@example.net").unwrap();
+        assert_eq!(new.used_by, ["hello@example.com"], "the Inboxes screen shows the new forwarding");
+    }
+
+    #[test]
+    fn a_registration_reads_the_addresses_again_and_shows_the_inbox_as_unverified() {
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        let addresses = format!("/accounts/{ACCOUNT}/email/routing/addresses");
+        let post = format!("POST {addresses}");
+        let verified = |email: &str| json!({"email": email, "verified": "2026-01-01T00:00:00Z"});
+        let mut routes = zone_routes("ghost@example.io");
+        routes
+            .push((format!("GET {rules}?per_page=50&page=1"), vec![Reply::Result(json!([rule("owner@example.net")]))]));
+        routes.push((
+            format!("GET {addresses}?per_page=50&page=1"),
+            vec![Reply::Changes {
+                after: post.clone(),
+                before: Box::new(Reply::Result(json!([
+                    verified("owner@example.net"),
+                    verified("new@example.net"),
+                    verified("work@example.org"),
+                    {"email": "pending@example.org", "verified": null},
+                ]))),
+                then: Box::new(Reply::Result(json!([
+                    verified("owner@example.net"),
+                    verified("new@example.net"),
+                    verified("work@example.org"),
+                    {"email": "pending@example.org", "verified": null},
+                    {"email": "ghost@example.io", "verified": null},
+                ]))),
+            }],
+        ));
+        routes.push((post.clone(), vec![Reply::Result(json!({"email": "ghost@example.io", "verified": null}))]));
+        let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
+        // The catch-all forwards to an inbox Cloudflare does not list yet.
+        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        assert_eq!(listing.catch_all.as_ref().map(|row| row.target.as_str()), Some("ghost@example.io (unregistered)"));
+        // Register the inbox from the Addresses panel.
+        app.panel.start(
+            &app.workers,
+            &ctx,
+            app.config.clone(),
+            addresses::Change {
+                address: "hello@example.com".into(),
+                action: Action::Destination("ghost@example.io".into()),
+            },
+        );
+        run_change(&mut app, &ctx, Answer::Yes);
+        // The Addresses table shows the registered inbox as unverified, without Reload.
+        assert!(app.loading.is_some(), "the addresses must be read again after the registration");
+        settle_addresses(&mut app);
+        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        assert_eq!(listing.catch_all.as_ref().map(|row| row.target.as_str()), Some("ghost@example.io (unverified)"));
+        // A registration refreshes the Inboxes screen too, when next opened.
+        assert!(app.inboxes.is_none(), "the inboxes must be read again when their screen is next shown");
+        app.load_inboxes(&ctx);
+        settle_inboxes(&mut app);
+        let Some(State::Loaded(inboxes)) = &app.inboxes else { panic!("the inboxes did not load") };
+        let ghost = inboxes.accounts[0].inboxes.iter().find(|inbox| inbox.email == "ghost@example.io").unwrap();
+        assert_eq!(ghost.state, "unverified");
+    }
+
+    #[test]
+    fn a_refused_change_refreshes_no_screen() {
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        let verified = |email: &str| json!({"email": email, "verified": "2026-01-01T00:00:00Z"});
+        let mut routes = zone_routes("pending@example.org");
+        routes
+            .push((format!("GET {rules}?per_page=50&page=1"), vec![Reply::Result(json!([rule("owner@example.net")]))]));
+        routes.push((
+            format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
+            vec![Reply::Result(json!([
+                verified("owner@example.net"),
+                verified("new@example.net"),
+                {"email": "pending@example.org", "verified": null},
+            ]))],
+        ));
+        let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
+        // Refuse the change the panel asks for: nothing was written.
+        app.panel.start(
+            &app.workers,
+            &ctx,
+            app.config.clone(),
+            addresses::Change {
+                address: "hello@example.com".into(),
+                action: Action::Destination("new@example.net".into()),
+            },
+        );
+        run_change(&mut app, &ctx, Answer::No);
+        assert!(app.loading.is_none(), "a refused change loads the addresses again");
+        assert!(matches!(app.inboxes, Some(State::Loaded(_))), "a refused change invalidates the inboxes");
+        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        assert_eq!(listing.rows[0].target, "owner@example.net (verified)", "the table changed");
     }
 }

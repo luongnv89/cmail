@@ -652,11 +652,14 @@ impl Cf {
                     .iter()
                     .find(|m| m["type"] == "literal" && m["field"] == "to")
                     .map_or(Value::Null, |m| m["value"].clone());
+                // The same verdict `cmail forward` refuses with, so a caller never offers the change.
+                let changeable = address.as_str().is_some_and(|a| crate::forward::changeable(&rules, a));
                 json!({
                     "address": address, "rule_id": rule_id(r),
                     "name": if truthy(&r["name"]) { r["name"].clone() } else { json!("") },
                     "enabled": r["enabled"] == true, "priority": r.get("priority").cloned().unwrap_or(Value::Null),
                     "matchers": Value::Array(matchers(r)), "actions": actions(r),
+                    "changeable": changeable,
                 })
             })
             .collect();

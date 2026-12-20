@@ -26,6 +26,8 @@ pub struct Forwarding {
     pub inboxes: Vec<(String, String)>,
     /// The inboxes saved for it in SAVED_INBOXES, to switch between.
     pub saved: Vec<String>,
+    /// Whether the core would edit its rule; a no is marked in the panel and not offered.
+    pub changeable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,7 +82,13 @@ fn listing(data: &Value) -> std::result::Result<Listing, ()> {
     for rule in rules {
         let Some(address) = rule["address"].as_str() else { continue };
         if !addresses.iter().any(|known| known.address.eq_ignore_ascii_case(address)) {
-            addresses.push(Forwarding { address: address.to_string(), inboxes: inboxes(rule), saved: Vec::new() });
+            addresses.push(Forwarding {
+                address: address.to_string(),
+                inboxes: inboxes(rule),
+                saved: Vec::new(),
+                // The core always sends the verdict; a list without it fails closed.
+                changeable: rule["changeable"] == true,
+            });
         }
     }
     Ok(Listing { domain, rows, catch_all, addresses })
@@ -134,14 +142,15 @@ fn target(action: &Value) -> String {
 pub mod tests {
     use super::*;
 
-    /// What `cmail list --format json` puts in `data`.
+    /// What `cmail list --format json` puts in `data`. The `changeable` verdicts match what the
+    /// core computes for these shapes: a worker action, two destinations and no address are refused.
     pub const SAMPLE: &str = r#"{"domain":"example.com","addresses":[
-        {"address":"bot@example.com","enabled":true,"actions":[{"type":"worker","value":["parser"]}]},
-        {"address":"contact@example.com","enabled":false,"actions":[{"type":"forward","destinations":[
+        {"address":"bot@example.com","enabled":true,"changeable":false,"actions":[{"type":"worker","value":["parser"]}]},
+        {"address":"contact@example.com","enabled":false,"changeable":false,"actions":[{"type":"forward","destinations":[
             {"email":"pending@example.org","state":"unverified"},{"email":"ghost@example.io","state":"unregistered"}]}]},
-        {"address":"hello@example.com","enabled":true,"actions":[{"type":"forward","destinations":[
+        {"address":"hello@example.com","enabled":true,"changeable":true,"actions":[{"type":"forward","destinations":[
             {"email":"owner@example.net","state":"verified"}]}]},
-        {"address":null,"name":"odd rule","enabled":true,"actions":[]}],
+        {"address":null,"name":"odd rule","enabled":true,"changeable":false,"actions":[]}],
         "catch_all":{"enabled":false,"actions":[{"type":"drop","value":[]}]}}"#;
 
     pub fn parse(json: &str) -> Listing {
@@ -183,6 +192,25 @@ pub mod tests {
             "the catch-all and the custom matcher name no address"
         );
         assert!(listing.addresses.iter().all(|f| f.saved.is_empty()), "saved inboxes come from the file");
+    }
+
+    #[test]
+    fn each_address_carries_whether_the_core_would_edit_its_rule() {
+        let listing = parse(SAMPLE);
+        let shown: Vec<_> = listing.addresses.iter().map(|f| (f.address.as_str(), f.changeable)).collect();
+        assert_eq!(
+            shown,
+            [("bot@example.com", false), ("contact@example.com", false), ("hello@example.com", true)],
+            "a worker action and two destinations are refused; one forward to one inbox is not"
+        );
+    }
+
+    #[test]
+    fn an_address_without_the_verdict_reads_as_not_changeable() {
+        // The core always sends the verdict, so a list without it fails closed rather than offering.
+        let json = SAMPLE.replace(r#""changeable":true,"#, "");
+        let listing = parse(&json);
+        assert!(listing.addresses.iter().all(|f| !f.changeable), "{listing:?}");
     }
 
     #[test]
