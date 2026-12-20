@@ -242,6 +242,13 @@
   (#194): the ring is painted through a clip rect grown to fit it, so a button at
   the left edge of a scrolling screen shows the ring on all four sides.
 
+- In the desktop app, the screens that show inboxes refresh themselves after a
+  change made from the Addresses panel (#152). Changing, switching or registering
+  an inbox used to leave an Inboxes screen opened earlier showing the old inboxes
+  until Reload was pressed, and a registration left the Addresses table showing
+  the inbox as unregistered; both now show the new state the next time they are
+  opened, without Reload.
+
 ## v0.7.0 — 2026-12-16
 
 - `cmail forward` can switch an address back and forth between saved inboxes
