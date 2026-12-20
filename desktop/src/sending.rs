@@ -1282,4 +1282,195 @@ pub mod tests {
         assert_eq!(window.query_all_by_label("Pass --dmarc none or --dmarc reject to decide now.").count(), 0);
         assert!(!window.get_by_label(ENABLE).accesskit_node().is_disabled());
     }
+
+    #[test]
+    fn enable_is_refused_with_the_config_reason_when_domain_or_zone_id_is_not_set() {
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let directory = TempDir::new();
+        // DOMAIN missing: no lookup runs, so no server is needed.
+        let no_domain = format!(
+            "DEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\nCF_SENDING_TOKEN=synthetic-sending-token\n"
+        );
+        let without_domain = plan(&Context::new(&Silent), directory.config(&no_domain), Dmarc::Auto).unwrap();
+        assert_eq!(without_domain.domain, "");
+        let window = drawn(without_domain);
+        window.get_by_label("Sending (DOMAIN not set)");
+        window.get_by_label("blocked: DOMAIN is not set.");
+        assert!(window.get_by_label(ENABLE).accesskit_node().is_disabled(), "no DOMAIN, no Enable");
+        window.get_by_label("Enable sending needs DOMAIN and CF_ZONE_ID set first, as the plan says.");
+
+        // CF_ZONE_ID missing: the _dmarc lookup still runs, over the loopback DNS.
+        serve(routes(vec![missing()], false));
+        let no_zone = format!(
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ACCOUNT_ID={ACCOUNT}\nCF_SENDING_TOKEN=synthetic-sending-token\n"
+        );
+        let without_zone = plan(&Context::new(&Silent), directory.config(&no_zone), Dmarc::Auto).unwrap();
+        let window = drawn(without_zone);
+        window.get_by_label("Sending for example.com");
+        window.get_by_label("blocked: CF_ZONE_ID is not set.");
+        assert!(window.get_by_label(ENABLE).accesskit_node().is_disabled(), "no CF_ZONE_ID, no Enable");
+        window.get_by_label("Enable sending needs DOMAIN and CF_ZONE_ID set first, as the plan says.");
+    }
+
+    #[test]
+    fn the_path_hint_shows_only_when_cmail_is_not_on_the_apps_path() {
+        let hint = "cmail is not on this app's PATH, and cron runs with a short one: write cmail's full path instead.";
+        let without = read_plan(true, Dmarc::Auto);
+        let with = read_plan(true, Dmarc::Auto);
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let directory = TempDir::new();
+        // A send that ends at once, driven through Page::finished as the app drives it.
+        let send = |plan: Plan| {
+            let mut page = Page {
+                plan: Some(State::Loaded(plan)),
+                outgoing: Some((Message::default(), directory.0.join("cmail.env"))),
+                sending: Some(Operation::start(&Workers::default(), &egui::Context::default(), move |_| {
+                    Ok((
+                        Sent { message_id: Some("m1".into()), delivered: Vec::new(), queued: Vec::new() },
+                        "owner@example.net".to_string(),
+                    ))
+                })),
+                ..Page::default()
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while page.busy() {
+                page.finished(&mut None);
+                assert!(Instant::now() < deadline, "the send never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            page
+        };
+        // No cmail on PATH: the command cannot name its full path, and the hint shows, read out.
+        std::env::set_var("PATH", &directory.0);
+        let page = send(without);
+        let (line, full) = page.cron.clone().expect("a cron command once the message is sent");
+        assert!(!full, "no cmail on PATH, so the command cannot name its full path");
+        assert!(line.starts_with("cmail "), "{line}");
+        let window = shown(page);
+        assert_eq!(window.get_by_label(hint).accesskit_node().live(), Live::Polite, "{hint}");
+
+        // A cmail executable on PATH: the command names its full path and no hint shows.
+        use std::os::unix::fs::PermissionsExt;
+        let cmail = directory.0.join("cmail");
+        std::fs::write(&cmail, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&cmail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let page = send(with);
+        let (line, full) = page.cron.clone().expect("a cron command once the message is sent");
+        assert!(full, "cmail is on PATH now");
+        assert!(line.starts_with(&cmail.display().to_string()), "{line}");
+        let window = shown(page);
+        assert_eq!(window.query_all_by_label(hint).count(), 0, "no hint when cmail is on PATH");
+    }
+
+    #[test]
+    fn could_not_read_the_plan_again_is_the_outcome_when_the_replan_fails() {
+        let loaded = read_plan(true, Dmarc::Auto);
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let directory = TempDir::new();
+        // A real read failure: a config file the plan read refuses (not mode 600).
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = directory.0.join("unreadable.env");
+        std::fs::write(&unreadable, "DOMAIN=example.com\n").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = match plan(&Context::new(&Silent), unreadable, Dmarc::Auto) {
+            Err(error) => error,
+            Ok(_) => panic!("a file the read refuses, no plan"),
+        };
+        let expected = format!("Could not read the plan again: {}", describe(&error));
+        let mut page = Page {
+            plan: Some(State::Loaded(loaded)),
+            enabling: Some(Operation::start(&Workers::default(), &egui::Context::default(), move |_| Ok(Err(error)))),
+            ..Page::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while page.busy() {
+            page.finished(&mut None);
+            assert!(Instant::now() < deadline, "the enable never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lines = page.enabled.clone().expect("an outcome once the enable ended");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0], expected, "{lines:?}");
+        let window = shown(page);
+        assert_eq!(window.get_by_label(&expected).accesskit_node().live(), Live::Polite, "{expected}");
+    }
+
+    /// Prompts whose every wait elapses at once, so a none-mode wait times out in a test.
+    struct Elapsed;
+
+    impl cmail::prompt::Prompts for Elapsed {
+        fn confirm(&self, question: &str) -> bool {
+            panic!("asked {question}")
+        }
+        fn type_phrase(&self, question: &str, _phrase: &str) -> Option<String> {
+            panic!("asked {question}")
+        }
+        fn choose(&self, question: &str, _options: &[String]) -> Option<usize> {
+            panic!("asked {question}")
+        }
+        fn ask(&self, question: &str, _secret: bool) -> Option<String> {
+            panic!("asked {question}")
+        }
+        fn pause(&self) -> bool {
+            panic!("paused")
+        }
+        fn wait(&self, _wait: &cmail::prompt::Wait<'_>) -> cmail::prompt::Waited {
+            cmail::prompt::Waited::Elapsed
+        }
+        fn open_link(&self, url: &str) {
+            panic!("opened {url}")
+        }
+        fn progress(&self, _event: cmail::prompt::Progress<'_>) {}
+    }
+
+    #[test]
+    fn a_none_mode_wait_that_times_out_shows_the_action_needed_outcome() {
+        // The real none-mode timeout: the loopback DNS never shows the record, and every wait elapses.
+        let error = {
+            let _environment = environment();
+            crate::drop_exported_settings();
+            serve(routes(vec![missing()], false));
+            let directory = TempDir::new();
+            let prompts = Elapsed;
+            let mut ctx = Context::new(&prompts);
+            ctx.wait_timeout = 1;
+            match enable(&ctx, directory.config(&file(true)), Dmarc::Monitor) {
+                Err(error) => error,
+                Ok(_) => panic!("none mode never onboards while _dmarc is missing"),
+            }
+        };
+        assert!(matches!(error, Error::Pending(..)), "{error:?}");
+        let loaded = read_plan(true, Dmarc::Auto);
+        let expected = format!("Action needed: {}", describe(&error));
+        let mut page = Page {
+            plan: Some(State::Loaded(loaded)),
+            enabling: Some(Operation::start(&Workers::default(), &egui::Context::default(), move |_| Err(error))),
+            ..Page::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while page.busy() {
+            page.finished(&mut None);
+            assert!(Instant::now() < deadline, "the enable never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lines = page.enabled.clone().expect("an outcome once the enable ended");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0], expected, "{lines:?}");
+        assert!(lines[0].contains("_dmarc.example.com is still missing after 1s"), "{lines:?}");
+        let window = shown(page);
+        assert_eq!(window.get_by_label(&expected).accesskit_node().live(), Live::Polite, "{expected}");
+    }
+
+    #[test]
+    fn the_heading_and_the_summary_fall_back_when_the_plan_has_no_domain_and_no_checks() {
+        let empty = Plan { domain: String::new(), dmarc: None, actions: Vec::new() };
+        assert_eq!(heading(&empty), "Sending (DOMAIN not set)");
+        assert_eq!(summary(&empty), "Read-only Email Sending plan");
+        let named = Plan { domain: "example.com".into(), dmarc: None, actions: Vec::new() };
+        assert_eq!(heading(&named), "Sending for example.com");
+        assert_eq!(summary(&named), "Read-only Email Sending plan");
+    }
 }
