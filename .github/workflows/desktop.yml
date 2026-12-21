@@ -3,7 +3,7 @@ name: Desktop trial
 # Separate from "CLI checks", and only for changes that can affect the desktop crate.
 on:
   push:
-    branches: [main, next]
+    branches: [main]
     paths:
       - 'desktop/**'
       - 'src/**'

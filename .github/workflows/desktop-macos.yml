@@ -2,11 +2,11 @@ name: Desktop on macOS
 
 # The desktop crate's tests, the parity tests with cmail included, on macOS. Never on pull
 # requests: a macOS runner GitHub does not hand out would hold up every pull request (#103), so
-# this runs after a merge to main or next, or by hand. The window check needs the Accessibility
+# this runs after a merge to main, or by hand. The window check needs the Accessibility
 # permission, which hosted runners do not have, so it runs on Linux only (desktop.yml).
 on:
   push:
-    branches: [main, next]
+    branches: [main]
     paths:
       - 'desktop/**'
       - 'src/**'

@@ -193,7 +193,7 @@ does both. They need `python3`: [`tests/tty_answer.py`](tests/tty_answer.py) giv
 `cmail` the terminal it asks at. CI runs the desktop tests, parity tests included, on
 Linux for every pull request that changes the app or the core
 ([`desktop.yml`](../.github/workflows/desktop.yml)), and on macOS after a push to
-`main` or `next`, or when started by hand
+`main`, or when started by hand
 ([`desktop-macos.yml`](../.github/workflows/desktop-macos.yml)).
 
 `window_check.py` needs the CLI built (`cargo build`) only to compare versions. It
