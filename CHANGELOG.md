@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The app keeps every question on screen until the user answers it: when a
+  second operation asks while one question is open, its question waits its
+  turn instead of replacing the open one, which was then lost and counted as
+  no (#167).
+
 - The app words the lines `cmail forward` reports while saving, switching and
   syncing the default inbox instead of showing the command line's commands:
   "Switch with: Switch to a saved inbox on the Addresses screen" where the CLI
