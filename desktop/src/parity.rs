@@ -494,9 +494,9 @@ enum Sends {
 struct SendCase {
     name: &'static str,
     app: Sends,
-    /// The app's answers to its questions, in order, as typed at `cmail›'s terminal in `typed›.
+    /// The app's answers to its questions, in order, as typed at `cmail`'s terminal in `typed`.
     answers: &'static [bool],
-    /// `cmail› arguments after `--config FILE›.
+    /// `cmail` arguments after `--config FILE`.
     cli: Vec<String>,
     typed: &'static str,
     /// What public DNS answers for _dmarc.example.com, in turn.
@@ -568,7 +568,7 @@ fn sending_cases() -> Vec<SendCase> {
     ]
 }
 
-/// Run `run› as a screen runs it, answering its questions with `answers› in turn; the questions
+/// Run `run` as a screen runs it, answering its questions with `answers` in turn; the questions
 /// it asked.
 fn answering<T: Send + 'static>(
     answers: &[bool],
@@ -589,7 +589,7 @@ fn answering<T: Send + 'static>(
     }
 }
 
-/// `case› taken by the app, then by `cmail›, each with its own Cloudflare, public DNS and copy of
+/// `case` taken by the app, then by `cmail`, each with its own Cloudflare, public DNS and copy of
 /// the file.
 fn both_send(case: &SendCase) -> (Run, Run) {
     let start = sending::tests::file(true);
