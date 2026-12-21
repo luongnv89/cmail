@@ -36,6 +36,7 @@ cmail config set ADDRESSES hello,contact   # optional; default is hello
 
 The installer downloads the prebuilt cmail binary for your system, checks its SHA-256 checksum and puts it in
 `~/.local/bin` without sudo (set `CMAIL_BIN_DIR` to choose another directory). It never runs setup.
+When the release includes the cmail-app desktop app, it installs that next to cmail too; add `--cli-only` to skip it.
 Add the `export PATH` line to your shell profile to keep it.
 
 Use Homebrew? `brew install luongnv89/tap/cmail` installs cmail, the cmail-app desktop app and the shell completions instead.

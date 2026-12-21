@@ -12,20 +12,31 @@ cleanup() { [ -z "$SERVER_PID" ] || kill "$SERVER_PID" 2>/dev/null || true; rm -
 trap cleanup EXIT
 
 case "$(uname -s):$(uname -m)" in
-  Linux:x86_64) NATIVE=x86_64-unknown-linux-musl ;;
-  Linux:aarch64) NATIVE=aarch64-unknown-linux-musl ;;
-  Darwin:x86_64) NATIVE=x86_64-apple-darwin ;;
-  Darwin:arm64) NATIVE=aarch64-apple-darwin ;;
+  Linux:x86_64) NATIVE=x86_64-unknown-linux-musl APP_NATIVE=x86_64-unknown-linux-gnu ;;
+  Linux:aarch64) NATIVE=aarch64-unknown-linux-musl APP_NATIVE=aarch64-unknown-linux-gnu ;;
+  Darwin:x86_64) NATIVE=x86_64-apple-darwin APP_NATIVE=x86_64-apple-darwin ;;
+  Darwin:arm64) NATIVE=aarch64-apple-darwin APP_NATIVE=aarch64-apple-darwin ;;
   *) printf 'SKIP: no release target for this machine\n'; exit 0 ;;
 esac
 
-# Fake release: tarballs for the native and a remapped target, plus SHA256SUMS.
+# Fake release: CLI and app tarballs for the native target, a remapped macOS one
+# and Linux x86_64 (faked with uname below), plus SHA256SUMS. The app is a stub
+# carrying the usage line the installer recognises.
 RELEASE="$TMP/release"
 mkdir -p "$RELEASE/stage"
 cp "$BIN" "$RELEASE/stage/cmail"
+cat > "$RELEASE/stage/cmail-app" <<'EOF'
+#!/bin/sh
+# Usage: cmail-app [--config FILE]
+case "$1" in --version|-V) echo "cmail-app 0.0.0-test" ;; esac
+EOF
+chmod 755 "$RELEASE/stage/cmail-app"
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
-for target in "$NATIVE" aarch64-apple-darwin; do
+for target in "$NATIVE" aarch64-apple-darwin x86_64-unknown-linux-musl; do
   tar -czf "$RELEASE/cmail-$target.tar.gz" -C "$RELEASE/stage" cmail
+done
+for target in "$APP_NATIVE" aarch64-apple-darwin x86_64-unknown-linux-gnu; do
+  tar -czf "$RELEASE/cmail-app-$target.tar.gz" -C "$RELEASE/stage" cmail-app
 done
 : > "$RELEASE/SHA256SUMS"
 for file in "$RELEASE"/*.tar.gz; do printf '%s  %s\n' "$(sum "$file")" "${file##*/}" >> "$RELEASE/SHA256SUMS"; done
@@ -62,17 +73,20 @@ run() {
   env -i PATH="${TEST_PATH:-$PATH}" HOME="$TMP/home" CMAIL_RELEASE_URL="$URL" "$@" > "$TMP/out" 2>&1
 }
 installed="$TMP/home/.local/bin/cmail"
+installed_app="$TMP/home/.local/bin/cmail-app"
 
 fresh
 run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'release install'
 [ -x "$installed" ] || fail 'binary installed'
 [ "$("$installed" --version)" = "$("$BIN" --version)" ] || fail 'installed version runs'
+[ "$("$installed_app" --version)" = 'cmail-app 0.0.0-test' ] || fail 'app installed next to cmail'
 [ "$(tail -n 1 "$TMP/out")" = '[ OK ]  Installation complete!' ] || fail 'last line'
 grep -q 'Checksum verified' "$TMP/out" || fail 'checksum reported'
+grep -q "Checksum verified (cmail-app-$APP_NATIVE.tar.gz)" "$TMP/out" || fail 'app checksum reported'
 grep -q 'is not on your PATH' "$TMP/out" || fail 'PATH hint'
 grep -q '^\[INFO\]  Proxy: cmail does not use HTTPS_PROXY' "$TMP/out" || fail 'proxy note'
 [ ! -e "$TMP/home/.config/cmail" ] || fail 'config untouched'
-pass 'release install verifies checksum, installs and reports'
+pass 'release install verifies checksums, installs both programs and reports'
 
 run env PATH="$TMP/home/.local/bin:$PATH" "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'reinstall'
 grep -q 'already on your PATH' "$TMP/out" || fail 'PATH detected'
@@ -169,6 +183,7 @@ printf '#!/bin/sh\necho 0\n' > "$TMP/fake/sysctl"
 chmod 755 "$TMP/fake/uname" "$TMP/fake/sysctl"
 TEST_PATH="$TMP/fake:$PATH" run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'macos arm64 mapping'
 grep -q 'cmail-aarch64-apple-darwin.tar.gz' "$TMP/out" || fail 'aarch64-apple-darwin asset'
+grep -q 'cmail-app-aarch64-apple-darwin.tar.gz' "$TMP/out" || fail 'aarch64-apple-darwin app asset'
 printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo riscv64 ;; esac\n' > "$TMP/fake/uname"
 mkdir -p "$TMP/nocargo"
 for tool in bash sh env cat tr cut awk grep mktemp rm mkdir dirname tail head; do
@@ -179,8 +194,151 @@ grep -q 'no prebuilt binary for this platform and cargo is missing' "$TMP/out" |
 pass 'platform detection and unsupported-platform guidance'
 
 fresh
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --cli-only || fail 'cli-only install'
+[ -x "$installed" ] || fail 'cli-only installs cmail'
+[ ! -e "$installed_app" ] || fail 'cli-only installed the app'
+grep -q 'cli-only: the desktop app was not installed' "$TMP/out" || fail 'cli-only message'
+if grep -q 'cmail-app-' "$TMP/out"; then fail 'cli-only downloaded the app'; fi
+pass '--cli-only installs only the CLI'
+
+# Releases before 0.8.0 have no app: SHA256SUMS without an app line.
+fresh
+cp "$RELEASE/SHA256SUMS" "$TMP/sums"
+grep -v 'cmail-app-' "$TMP/sums" > "$RELEASE/SHA256SUMS"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || { cp "$TMP/sums" "$RELEASE/SHA256SUMS"; fail 'release without app'; }
+cp "$TMP/sums" "$RELEASE/SHA256SUMS"
+[ -x "$installed" ] || fail 'release without app installs cmail'
+[ ! -e "$installed_app" ] || fail 'release without app installed an app'
+grep -q 'This release has no desktop app' "$TMP/out" || fail 'no-app message'
+[ "$(tail -n 1 "$TMP/out")" = '[ OK ]  Installation complete!' ] || fail 'no-app last line'
+pass 'a release without an app file installs only the CLI'
+
+fresh
+cp "$RELEASE/SHA256SUMS" "$TMP/sums"
+# Corrupt only the app lines; the CLI's checksum stays right.
+awk '/cmail-app-/ { $1 = (substr($1, 1, 1) == "0" ? "1" : "0") substr($1, 2) } { print }' "$TMP/sums" > "$RELEASE/SHA256SUMS"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || { cp "$TMP/sums" "$RELEASE/SHA256SUMS"; fail 'app checksum mismatch keeps the CLI'; }
+cp "$TMP/sums" "$RELEASE/SHA256SUMS"
+grep -q 'checksum mismatch for cmail-app-.*desktop app was not installed' "$TMP/out" || fail 'app mismatch message'
+[ -x "$installed" ] || fail 'app mismatch installs cmail'
+[ ! -e "$installed_app" ] || fail 'app mismatch installed the app'
+pass 'an app checksum mismatch skips the app and keeps the CLI'
+
+fresh
+mkdir -p "$TMP/home/.local/bin"
+printf '#!/bin/sh\necho other tool\n' > "$installed_app"; chmod 755 "$installed_app"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'unrelated cmail-app keeps the CLI'
+grep -q 'is not cmail-app' "$TMP/out" || fail 'unrelated app message'
+grep -q 'other tool' "$installed_app" || fail 'unrelated cmail-app changed'
+[ -x "$installed" ] || fail 'unrelated cmail-app still installs cmail'
+pass 'an unrelated cmail-app is never replaced'
+
+# Linux without the app's graphics libraries: both install, and the script names them.
+fresh
+printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n' > "$TMP/fake/uname"
+cat > "$TMP/fake/ldconfig" <<'EOF'
+#!/bin/sh
+printf '2 libs found in cache\n'
+printf '\tlibX11.so.6 (libc6,x86-64) => /usr/lib/libX11.so.6\n'
+printf '\tlibEGL.so.1 (libc6,x86-64) => /usr/lib/libEGL.so.1\n'
+EOF
+chmod 755 "$TMP/fake/ldconfig"
+TEST_PATH="$TMP/fake:$PATH" run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'linux install without libraries'
+grep -q 'cmail-app-x86_64-unknown-linux-gnu.tar.gz' "$TMP/out" || fail 'linux app uses the glibc target'
+"$installed" --version >/dev/null || fail 'linux CLI installed'
+grep -q 'needs libraries this system lacks: libX11-xcb.so.1 libXcursor.so.1 libXi.so.6 libxkbcommon-x11.so.0$' "$TMP/out" \
+  || fail 'missing libraries named'
+grep -q 'sudo apt install libx11-6 libx11-xcb1' "$TMP/out" || fail 'packages named'
+[ "$(tail -n 1 "$TMP/out")" = '[ OK ]  Installation complete!' ] || fail 'linux last line'
+cat > "$TMP/fake/ldconfig" <<'EOF'
+#!/bin/sh
+for lib in libX11.so.6 libX11-xcb.so.1 libXcursor.so.1 libXi.so.6 libxkbcommon-x11.so.0 libGL.so.1; do
+  printf '\t%s (libc6,x86-64) => /usr/lib/%s\n' "$lib" "$lib"
+done
+EOF
+TEST_PATH="$TMP/fake:$PATH" run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'linux install with libraries'
+if grep -q 'lacks' "$TMP/out"; then fail 'no warning when libraries exist'; fi
+rm -f "$TMP/fake/ldconfig"
+pass 'missing Linux libraries keep the CLI and name what the app needs'
+
+# Warning branches of the app steps: each keeps the CLI and installs no app.
+cp "$RELEASE/cmail-app-$APP_NATIVE.tar.gz" "$TMP/app.tar.gz"
+cp "$RELEASE/SHA256SUMS" "$TMP/app-sums"
+# Serve $1 as the native app archive, packed under the name $2, with a matching SHA256SUMS line.
+serve_app() {
+  rm -rf "$TMP/bad-app"; mkdir -p "$TMP/bad-app"
+  cp "$1" "$TMP/bad-app/$2"; chmod 755 "$TMP/bad-app/$2"
+  tar -czf "$RELEASE/cmail-app-$APP_NATIVE.tar.gz" -C "$TMP/bad-app" "$2"
+  awk -v name="cmail-app-$APP_NATIVE.tar.gz" -v hash="$(sum "$RELEASE/cmail-app-$APP_NATIVE.tar.gz")" \
+    '$2 == name { $1 = hash } { print }' "$TMP/app-sums" > "$RELEASE/SHA256SUMS"
+}
+restore_app() { cp "$TMP/app.tar.gz" "$RELEASE/cmail-app-$APP_NATIVE.tar.gz"; cp "$TMP/app-sums" "$RELEASE/SHA256SUMS"; }
+# $1: case name, $2: extended regex the warning must match.
+app_skipped() {
+  [ -x "$installed" ] || fail "$1: cmail installed"
+  [ ! -e "$installed_app" ] || fail "$1: app installed"
+  grep -Eq "$2" "$TMP/out" || fail "$1: message"
+  [ "$(tail -n 1 "$TMP/out")" = '[ OK ]  Installation complete!' ] || fail "$1: last line"
+}
+
+fresh
+rm -f "$RELEASE/cmail-app-$APP_NATIVE.tar.gz"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'app download failure keeps the CLI'
+restore_app
+app_skipped 'app download failure' "download failed: $URL/cmail-app-$APP_NATIVE.tar.gz; the desktop app was not installed"
+pass 'an app listed in SHA256SUMS but not served keeps the CLI'
+
+fresh
+printf '#!/bin/sh\necho unrelated\n' > "$TMP/other"
+serve_app "$TMP/other" other
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'archive without cmail-app keeps the CLI'
+restore_app
+app_skipped 'archive without cmail-app' "cmail-app-$APP_NATIVE.tar.gz does not contain a cmail-app binary"
+pass 'an app archive without cmail-app keeps the CLI'
+
+fresh
+printf '#!/bin/sh\n# Usage: cmail-app [--config FILE]\nexit 1\n' > "$TMP/broken-app"
+serve_app "$TMP/broken-app" cmail-app
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'app that does not run keeps the CLI'
+app_skipped 'app that does not run' 'the desktop app does not run on this machine'
+printf '#!/bin/sh\n# Usage: cmail-app [--config FILE]\necho other 1.0\n' > "$TMP/broken-app"
+serve_app "$TMP/broken-app" cmail-app
+fresh
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'unexpected app keeps the CLI'
+restore_app
+app_skipped 'unexpected app' "unexpected desktop app binary \(it printed 'other 1.0'\)"
+pass 'an app whose --version fails or is wrong keeps the CLI'
+
+fresh
+mkdir -p "$TMP/home/.local/bin"
+ln -s /bin/sh "$installed_app"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'cmail-app symlink keeps the CLI'
+[ -L "$installed_app" ] && [ "$(readlink "$installed_app")" = /bin/sh ] || fail 'cmail-app symlink changed'
+[ -x "$installed" ] || fail 'cmail-app symlink still installs cmail'
+grep -q "$installed_app is a symlink (another package manager?); the desktop app was not installed" "$TMP/out" \
+  || fail 'cmail-app symlink message'
+pass 'a symlink at cmail-app is never replaced'
+
+# Linux without ldconfig: the installer cannot check and lists the packages.
+# install.sh also looks in /sbin and /usr/sbin, so this needs a host without them.
+if [ -z "$(PATH="$TMP/fake:$PATH" command -v ldconfig 2>/dev/null || true)" ] \
+  && [ ! -x /sbin/ldconfig ] && [ ! -x /usr/sbin/ldconfig ]; then
+  fresh
+  printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n' > "$TMP/fake/uname"
+  TEST_PATH="$TMP/fake:$PATH" run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'linux install without ldconfig'
+  "$installed" --version >/dev/null || fail 'linux CLI installed without ldconfig'
+  grep -q "Could not check the desktop app's graphics libraries; on Ubuntu or Debian it needs: libx11-6 libx11-xcb1" "$TMP/out" \
+    || fail 'could-not-check note names the packages'
+  [ "$(tail -n 1 "$TMP/out")" = '[ OK ]  Installation complete!' ] || fail 'no-ldconfig last line'
+  pass 'Linux without ldconfig says it could not check and names the packages'
+else
+  printf 'SKIP: an ldconfig is on this host, so the no-ldconfig case cannot run\n'
+fi
+
+fresh
 run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --help || fail 'help'
 grep -q 'bash install.sh --local' "$TMP/out" || fail 'help mentions --local'
+grep -q -- '--cli-only' "$TMP/out" || fail 'help mentions --cli-only'
 run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --bogus && fail 'unknown argument'
 run "$SHELL_UNDER_TEST" -c "cat '$ROOT/install.sh' | $SHELL_UNDER_TEST -s -- --local" && fail 'piped --local must fail'
 grep -q 'needs a cloned checkout' "$TMP/out" || fail 'piped --local message'
@@ -191,7 +349,13 @@ if [ "${INSTALL_TEST_LOCAL:-1}" = 1 ] && command -v cargo >/dev/null; then
   run env PATH="$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
     "$SHELL_UNDER_TEST" "$ROOT/install.sh" --local || fail 'local build install'
   "$installed" --version >/dev/null || fail 'local binary runs'
-  pass '--local builds and installs the checkout'
+  "$installed_app" --version | grep -q '^cmail-app ' || fail 'local app runs'
+  # A second run replaces the real app binary, which must be recognised as ours.
+  run env PATH="$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+    "$SHELL_UNDER_TEST" "$ROOT/install.sh" --local || fail 'local reinstall'
+  if grep -q 'is not cmail-app' "$TMP/out"; then fail 'real app recognised on reinstall'; fi
+  grep -q 'cmail-app .* installed to' "$TMP/out" || fail 'local app reinstalled'
+  pass '--local builds and installs both programs from the checkout'
 fi
 
 printf 'PASS: %s installer checks (%s)\n' "$passed" "$SHELL_UNDER_TEST"

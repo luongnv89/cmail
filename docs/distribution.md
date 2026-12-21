@@ -10,7 +10,7 @@ installs the desktop app, `cmail-app`, beside it.
 
 | Route | Command | What it trusts |
 |---|---|---|
-| One-line installer | `curl -fsSL https://raw.githubusercontent.com/luongnv89/cmail/main/install.sh \| bash` | `install.sh` on `main`, the release archive, and the release's `SHA256SUMS` |
+| One-line installer | `curl -fsSL https://raw.githubusercontent.com/luongnv89/cmail/main/install.sh \| bash` | `install.sh` on `main`, the release archives, and the release's `SHA256SUMS`; installs `cmail` and, when the release has it, `cmail-app` |
 | Homebrew tap | `brew install luongnv89/tap/cmail` | the formula in the tap and the tag's source archive (pinned by SHA-256); builds `cmail` and `cmail-app` with Rust |
 | Reviewed checkout | `bash install.sh --local` or `cargo install --path .` | the checkout you reviewed and crates.io (pinned by `Cargo.lock`) |
 
@@ -67,15 +67,35 @@ the binary runs, and then renames it into `~/.local/bin/cmail`
 (`CMAIL_BIN_DIR` overrides). Nothing is installed if any step fails, and a
 previous `cmail` keeps working.
 
+It then installs the desktop app the same way, as `cmail-app` next to
+`cmail`, where `cmail app` finds it. The app is optional, so none of its
+failures stop the install or touch the CLI:
+
+- `--cli-only` skips it.
+- A release without a `cmail-app-<target>.tar.gz` line in `SHA256SUMS` (every
+  release before 0.8.0) installs the CLI only, without trying the download.
+  The script is served live from `main`, so it has to keep working with them.
+- A failed download or checksum, an app that does not run (the Linux app needs
+  glibc 2.39 or later), or an unrelated file or symlink at
+  `~/.local/bin/cmail-app` prints a warning and skips the app.
+- On Linux it looks up the window libraries in `ldconfig -p`. When some are
+  missing it names them and the Ubuntu packages to install (see
+  [Linux libraries](https://github.com/luongnv89/cmail/blob/main/desktop/README.md#linux-libraries)); the app stays
+  installed, and the CLI works without them.
+
+Other installer details:
+
 - HTTPS only, including redirects. No sudo, no package manager, no shell
   profile edits; it prints the `PATH` line to add when needed.
 - It replaces only a previous cmail (binary or the 0.3 Bash launcher). It
   refuses symlinks and unrelated files at the destination.
 - Platforms without a prebuilt binary fall back to `cargo install --git`
-  (`--from-source` forces this).
+  (`--from-source` forces this). That builds the CLI only; it says so and
+  points to a release install or `--local` for the app.
 - `--local` builds the checkout that contains the script with
-  `cargo build --release --locked`; it needs a clone, so it does not work
-  through `curl | bash`.
+  `cargo build --release --locked`, then `desktop/` the same way, and
+  installs both (a failed app build is a warning). It needs a clone, so it
+  does not work through `curl | bash`.
 - Bash parses the whole script before running it, so a download cut short
   runs nothing. It works with macOS's Bash 3.2.
 
