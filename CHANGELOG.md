@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Sending screen shows the DNS record to add while Enable sending waits
+  for a missing _dmarc record: the DMARC preview and the add-this-record
+  instructions stay on screen during the wait, where before they came only
+  with the next question or the result (#172).
+
 - The app drops a domain's activation notice when its setup finishes in the
   app, instead of leaving a banner that still asks the user to continue a
   setup that is done, and it does not announce the domain again when its zone
