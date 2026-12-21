@@ -83,6 +83,8 @@ failures stop the install or touch the CLI:
   [Linux libraries](https://github.com/luongnv89/cmail/blob/main/desktop/README.md#linux-libraries)); the app stays
   installed, and the CLI works without them.
 
+Other installer details:
+
 - HTTPS only, including redirects. No sudo, no package manager, no shell
   profile edits; it prints the `PATH` line to add when needed.
 - It replaces only a previous cmail (binary or the 0.3 Bash launcher). It
