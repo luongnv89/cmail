@@ -167,8 +167,8 @@
   happens to DMARC, for the DMARC choice picked there (`auto`, `none` or
   `reject`, as `--dmarc` offers them). Nothing is written before that plan is
   shown. **Enable sending** onboards the domain as `cmail sending enable` does,
-  with the same questions; the records and the DMARC outcome come again with the
-  question that approves the write. It needs `CF_SENDING_TOKEN` set on the
+  with the same questions, each dialog showing what the core printed since the
+  previous one. It needs `CF_SENDING_TOKEN` set on the
   Settings screen first. **Send test message** sends as `cmail notify` does, then
   offers the crontab command that sends the same message, with cmail's full path
   when the app finds it on its `PATH`, the configuration file and `%` escaped for
