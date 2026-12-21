@@ -2499,14 +2499,12 @@ mod tests {
 
     /// The screenshot a frame asked for, which a backend completes with the rendered frame.
     fn requested_screenshot(output: &egui::FullOutput) -> Option<egui::ScreenshotCallback> {
-        output
-            .viewport_output
-            .values()
-            .flat_map(|viewport| viewport.commands.iter())
-            .find_map(|command| match command {
+        output.viewport_output.values().flat_map(|viewport| viewport.commands.iter()).find_map(
+            |command| match command {
                 egui::ViewportCommand::Screenshot(callback) => Some(callback.clone()),
                 _ => None,
-            })
+            },
+        )
     }
 
     /// Whether a frame asked to close the window.
@@ -2524,10 +2522,8 @@ mod tests {
         drop_exported_settings();
         let rules = format!("/zones/{ZONE}/email/routing/rules");
         let mut routes = zone_routes("pending@example.org");
-        routes.push((
-            format!("GET {rules}?per_page=50&page=1"),
-            vec![Reply::Result(json!([rule("owner@example.net")]))],
-        ));
+        routes
+            .push((format!("GET {rules}?per_page=50&page=1"), vec![Reply::Result(json!([rule("owner@example.net")]))]));
         routes.push((
             format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
             vec![Reply::Result(json!([{"email": "owner@example.net", "verified": "2026-01-01T00:00:00Z"}]))],
@@ -2565,8 +2561,12 @@ mod tests {
         let callback = loop {
             let output = run_frame(&mut app, &mut frame);
             let requested = requested_screenshot(&output);
-            // The run waits for the shown screen and the addresses: no screenshot before both.
-            if app.send_as.is_none() || matches!(app.state, State::Loading) {
+            // The run waits for the shown screen and the addresses: no screenshot while either is
+            // still loading, so a screen whose load never ends keeps the run waiting here.
+            let loading = matches!(app.state, State::Loading)
+                || app.send_as.is_none()
+                || matches!(app.send_as, Some(State::Loading));
+            if loading {
                 assert!(requested.is_none(), "the screenshot was requested before the shown screen loaded");
             }
             if let Some(callback) = requested {
@@ -2576,7 +2576,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         // A backend completes the request with the rendered frame; the app then saves it and closes.
-        callback.complete(std::sync::Arc::new(egui::ColorImage::new([320, 240], vec![egui::Color32::WHITE; 320 * 240])));
+        callback
+            .complete(std::sync::Arc::new(egui::ColorImage::new([320, 240], vec![egui::Color32::WHITE; 320 * 240])));
         let output = run_frame(&mut app, &mut frame);
         assert!(asked_to_close(&output), "the window was not asked to close after the screenshot");
         let printed = match outcome.lock().unwrap().take() {
