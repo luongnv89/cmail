@@ -661,6 +661,14 @@ mod tests {
     }
 
     #[test]
+    fn a_save_that_fails_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = Store::new().write(&dir.path().join("missing/domains.json")).unwrap_err();
+        assert_eq!(error.code(), 1, "{error:?}");
+        assert_eq!(error.problem().unwrap().message, "could not save domains.json");
+    }
+
+    #[test]
     fn a_default_that_names_no_configured_domain_is_reported() {
         let store = |default: &str| {
             parse(&format!(r#"{{"version": 1, {default} "domains": {{"example.com": {{}}, "bad.example": 7}}}}"#))

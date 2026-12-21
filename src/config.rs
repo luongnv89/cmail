@@ -834,7 +834,8 @@ fn try_write(path: &Path) -> std::io::Result<()> {
 
 /// Atomically replace settings, for the holder of the lock: the other lines are copied.
 fn write_settings(path: &Path, changes: &[(&str, &str)]) -> std::io::Result<()> {
-    replace_file(path, &with_settings(&fs::read(path)?, changes))
+    let (current, _) = read_regular(path, u64::MAX).ok_or(std::io::ErrorKind::InvalidInput)?;
+    replace_file(path, &with_settings(&current, changes))
 }
 
 /// Atomically replace a file with a private one, for the holder of the lock.
@@ -1304,6 +1305,19 @@ mod tests {
         let free_path = private(free_dir.path(), "DOMAIN=example.org\n");
         drop(Locked::open_or_wait(&free_path, report).unwrap());
         assert_eq!(reported.get(), 1);
+    }
+
+    #[test]
+    fn a_symlink_put_in_place_of_the_file_after_the_lock_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "DOMAIN=example.com\n");
+        let locked = Locked::open(&path).unwrap();
+        let target = dir.path().join("target");
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(locked.write(&[("DOMAIN", "example.org")]).is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"DOMAIN=example.com\n");
     }
 
     #[test]
