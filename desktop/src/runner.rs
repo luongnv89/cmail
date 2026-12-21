@@ -107,6 +107,8 @@ struct Shared {
     step: Mutex<Option<String>>,
     /// Every line the operation reported so far, questions or not.
     log: Mutex<Vec<String>>,
+    /// The lines reported since the last question, so a screen can show them while a wait runs.
+    pending: Mutex<Vec<String>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -172,6 +174,7 @@ impl<T: Send + 'static> Operation<T> {
             ctx.capture_tool_output = true;
             let result = run(&ctx);
             let lines = std::mem::take(&mut *locked(&dialogs.lines));
+            locked(&dialogs.shared.pending).clear();
             let _ = dialogs.messages.send(Message::Done(result, lines));
             dialogs.window.request_repaint();
         });
@@ -207,6 +210,12 @@ impl<T> Operation<T> {
         locked(&self.shared.log).clone()
     }
 
+    /// The lines reported since the last question, so a screen can show them while a wait runs:
+    /// what a wait is waiting for is often a record the run printed just before waiting.
+    pub fn pending(&self) -> Vec<String> {
+        locked(&self.shared.pending).clone()
+    }
+
     /// Stop: a wait ends at once, a GoDaddy sign-in with it, and a run that checks between its
     /// steps stops at the next check.
     pub fn stop_waiting(&self) {
@@ -234,6 +243,7 @@ impl<T> Asks<T> {
     fn ask_window(&self, kind: Kind) -> Option<Answer> {
         let (reply, answer) = channel();
         let shown = std::mem::take(&mut *locked(&self.lines));
+        locked(&self.shared.pending).clear();
         let question = Question { shown, kind, reply, shared: Arc::clone(&self.shared) };
         self.messages.send(Message::Ask(question)).ok()?;
         self.window.request_repaint();
@@ -242,6 +252,7 @@ impl<T> Asks<T> {
 
     fn line(&self, text: String) {
         locked(&self.shared.log).push(text.clone());
+        locked(&self.shared.pending).push(text.clone());
         locked(&self.lines).push(text);
         self.window.request_repaint();
     }
@@ -811,6 +822,28 @@ pub mod tests {
         let (result, lines) = done(&operation);
         assert_eq!(describe(&result.unwrap_err()), "Cloudflare API error");
         assert_eq!(lines, ["Warning: check token access", "a\nb"]);
+    }
+
+    #[test]
+    fn pending_lines_are_those_reported_since_the_last_question() {
+        let (release, released) = channel::<()>();
+        let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| {
+            ctx.text("before the question");
+            assert!(ctx.prompts.confirm("continue?"), "the answer is yes");
+            ctx.text("after the question");
+            released.recv().unwrap();
+            Ok(())
+        });
+        let asked = question(&operation);
+        assert_eq!(asked.shown, ["before the question"]);
+        assert_eq!(operation.pending(), Vec::<String>::new(), "the question took the pending lines");
+        asked.answer(Answer::Yes);
+        until(|| operation.pending() == ["after the question"]);
+        release.send(()).unwrap();
+        let (result, lines) = done(&operation);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(lines, ["after the question"], "the result still brings them");
+        assert_eq!(operation.pending(), Vec::<String>::new(), "the result took the pending lines");
     }
 
     #[test]

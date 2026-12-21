@@ -279,6 +279,16 @@ impl Page {
         loading.or_else(|| self.enabling.as_ref().and_then(Operation::waiting))
     }
 
+    /// The lines Enable sending has reported since its last question, shown while it waits: what
+    /// it waits for is often a record it printed just before waiting, and those lines would
+    /// otherwise come only with the next question or the result.
+    pub fn waiting_lines(&self) -> Vec<String> {
+        match self.enabling.as_ref() {
+            Some(operation) if operation.waiting().is_some() => operation.pending(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn stop_waiting(&self) {
         self.loading.iter().for_each(Operation::stop_waiting);
         self.enabling.iter().for_each(Operation::stop_waiting);
@@ -369,6 +379,7 @@ impl Page {
         let mut asked = None;
         let (busy, writing) = (self.busy(), self.writing());
         let ended = self.pressed.filter(|_| self.ended);
+        let waiting_lines = self.waiting_lines();
         let Page { plan, choice, planned, enabled, message, sent, cron, cron_declined, copied, .. } = self;
         let reload = crate::screen(
             ui,
@@ -382,6 +393,7 @@ impl Page {
                         choice,
                         planned: *planned,
                         enabled,
+                        waiting_lines: &waiting_lines,
                         message,
                         sent,
                         cron,
@@ -413,6 +425,8 @@ struct Form<'a> {
     choice: &'a mut usize,
     planned: usize,
     enabled: &'a Option<Vec<String>>,
+    /// The lines the waiting enable has reported since its last question.
+    waiting_lines: &'a [String],
     message: &'a mut Message,
     sent: &'a Option<Vec<String>>,
     cron: &'a Option<(String, bool)>,
@@ -455,6 +469,11 @@ impl Form<'_> {
             ui.label(refused);
         } else if self.busy {
             ui.label("The buttons are off until the operation in progress ends.");
+        }
+        // While Enable sending waits for something such as a _dmarc record added by hand, what it
+        // reported since its last question — the record to add — stays on screen.
+        for line in self.waiting_lines {
+            ui.label(line);
         }
         let shown = announce(ui, self.enabled);
         if self.ended == Some(ENABLE) {
@@ -1462,6 +1481,57 @@ pub mod tests {
         assert!(lines[0].contains("_dmarc.example.com is still missing after 1s"), "{lines:?}");
         let window = shown(page);
         assert_eq!(window.get_by_label(&expected).accesskit_node().live(), Live::Polite, "{expected}");
+    }
+
+    #[test]
+    fn the_record_to_add_is_on_screen_while_enable_waits_for_it() {
+        // The auto choice with Yes to the Gmail question and no _dmarc record: the enable prints
+        // the record to add and then waits for it, and the record stays on screen during the wait.
+        let mut window = open(vec![missing()]);
+        press(&mut window, ENABLE);
+        window.get_by_label("Do you send as @example.com from Gmail (cmail send-as) or any other service?");
+        window.get_by_label("Yes").click();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // One frame at a time: a wait repaints like a spinner, which run() refuses.
+            window.step();
+            if window.state().page.waiting().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the enable never waited for the _dmarc record");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.step();
+        window.get_by_label("  DMARC: _dmarc.example.com is missing — add a p=none record by hand first (below)");
+        window.get_by_label_contains("Type: TXT   Name: _dmarc   Content: v=DMARC1; p=none;");
+        // Stopping the wait ends the enable, and the record comes with the outcome as before.
+        window.state_mut().page.stop_waiting();
+        settle(&mut window);
+        assert!(!window.state().page.busy(), "the stopped wait ends the enable");
+    }
+
+    #[test]
+    fn the_record_to_add_is_on_screen_while_none_waits_for_it() {
+        // The none choice with no _dmarc record waits without asking first; the record it printed
+        // before waiting stays on screen during the wait.
+        let mut window = open(vec![missing()]);
+        press(&mut window, &format!("none: {}", CHOICES[1].does));
+        window.get_by_label(ENABLE).click();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // One frame at a time: a wait repaints like a spinner, which run() refuses.
+            window.step();
+            if window.state().page.waiting().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the enable never waited for the _dmarc record");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.step();
+        window.get_by_label_contains("Type: TXT   Name: _dmarc   Content: v=DMARC1; p=none;");
+        window.state_mut().page.stop_waiting();
+        settle(&mut window);
+        assert!(!window.state().page.busy(), "the stopped wait ends the enable");
     }
 
     #[test]
