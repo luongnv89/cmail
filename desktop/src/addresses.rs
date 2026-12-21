@@ -74,7 +74,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    /// Start `change`, unless one is in progress: there is one dialog for its questions.
+    /// Start `change`, unless one is in progress: the panel runs one change at a time.
     pub fn start(&mut self, workers: &Workers, window: &egui::Context, path: PathBuf, change: Change) {
         if self.running.is_none() {
             // The last outcome goes, so a screen reader does not read it out again with the new question.

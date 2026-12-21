@@ -616,7 +616,7 @@ impl eframe::App for App {
                 Screen::SendAs => self.load_send_as(ui.ctx()),
             }
         }
-        // One change at a time: there is one dialog for its question.
+        // One change at a time: a settings change waits for the load in progress to end.
         if let Some(action) = change.filter(|_| self.loading_settings.is_none()) {
             self.change_settings(ui.ctx(), action);
         }
@@ -1985,7 +1985,7 @@ mod tests {
             ended(&mut first, &mut dialogs);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // A second operation asks while the first is open: its question waits its turn.
+        // Further operations ask while it is open: their questions wait their turn, oldest first.
         let mut second = asking("Second?");
         while dialogs.len() < 2 {
             assert!(std::time::Instant::now() < deadline, "the second question never arrived");
@@ -1993,25 +1993,47 @@ mod tests {
             ended(&mut second, &mut dialogs);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let kind = |dialogs: &Dialogs| dialogs.front().map(|(question, _)| question.kind.clone());
-        assert_eq!(kind(&dialogs), Some(Kind::Confirm("First?".into())), "the first question stays on screen");
-        // Neither question is answered for the user: both operations still wait for their own answer.
+        let mut third = asking("Third?");
+        while dialogs.len() < 3 {
+            assert!(std::time::Instant::now() < deadline, "the third question never arrived");
+            ended(&mut first, &mut dialogs);
+            ended(&mut second, &mut dialogs);
+            ended(&mut third, &mut dialogs);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let kinds = |dialogs: &Dialogs| dialogs.iter().map(|(question, _)| question.kind.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(&dialogs),
+            vec![Kind::Confirm("First?".into()), Kind::Confirm("Second?".into()), Kind::Confirm("Third?".into())],
+            "the questions wait their turn, oldest first"
+        );
+        // No question is answered for the user: every operation still waits for its own answer.
         for _ in 0..20 {
             ended(&mut first, &mut dialogs);
             ended(&mut second, &mut dialogs);
+            ended(&mut third, &mut dialogs);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(first.is_some() && second.is_some(), "no operation ended before its question was answered");
-        assert_eq!(dialogs.len(), 2, "no question was lost");
-        // Answering the open question shows the one that waited, and both operations then end.
-        dialogs.pop_front().unwrap().0.answer(Answer::No);
-        assert_eq!(kind(&dialogs), Some(Kind::Confirm("Second?".into())), "the second question shows next");
+        assert!(
+            first.is_some() && second.is_some() && third.is_some(),
+            "no operation ended before its question was answered"
+        );
+        // Answering the open question shows the one that waited, and every operation then ends.
+        for expected in ["Second?", "Third?"] {
+            dialogs.pop_front().unwrap().0.answer(Answer::No);
+            assert_eq!(
+                dialogs.front().map(|(question, _)| question.kind.clone()),
+                Some(Kind::Confirm(expected.into())),
+                "the next question shows"
+            );
+        }
         dialogs.pop_front().unwrap().0.answer(Answer::No);
         assert!(dialogs.is_empty());
-        while first.is_some() || second.is_some() {
+        while first.is_some() || second.is_some() || third.is_some() {
             assert!(std::time::Instant::now() < deadline, "the operations never ended");
             ended(&mut first, &mut dialogs);
             ended(&mut second, &mut dialogs);
+            ended(&mut third, &mut dialogs);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
