@@ -14,7 +14,7 @@
 //! the screen says why and what to change.
 
 use crate::addresses::program;
-use crate::runner::{describe, AppWords, Operation, Question, Workers};
+use crate::runner::{describe, AppWords, Operation, Workers};
 use crate::State;
 use cmail::context::Context;
 use cmail::error::{Error, Result, Step, Words};
@@ -285,8 +285,8 @@ impl Page {
         self.sending.iter().for_each(Operation::stop_waiting);
     }
 
-    /// Take what has ended. A question an operation asks goes to the dialog.
-    pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) {
+    /// Take what has ended. A question an operation asks joins the dialogs waiting.
+    pub fn finished(&mut self, dialog: &mut crate::Dialogs) {
         if let Some(answer) = crate::finished(&mut self.loading, dialog) {
             self.plan = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
@@ -951,7 +951,7 @@ pub mod tests {
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while page.busy() {
-            page.finished(&mut None);
+            page.finished(&mut crate::Dialogs::new());
             assert!(Instant::now() < deadline, "the send never ended");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1009,10 +1009,10 @@ pub mod tests {
         assert_eq!(top(&window), start, "End in a text field must not scroll");
     }
 
-    /// The Sending screen as the app drives it, with its dialog, over a loopback Cloudflare.
+    /// The Sending screen as the app drives it, with its dialogs, over a loopback Cloudflare.
     struct Window {
         page: Page,
-        dialog: Option<(Question, String)>,
+        dialog: crate::Dialogs,
         workers: Workers,
         path: PathBuf,
         requests: Log<String>,
@@ -1029,7 +1029,7 @@ pub mod tests {
         let path = directory.config(&file(true));
         let window = Window {
             page: Page::default(),
-            dialog: None,
+            dialog: crate::Dialogs::new(),
             workers: Workers::default(),
             path,
             requests,
@@ -1044,12 +1044,12 @@ pub mod tests {
                     window.page.load(&window.workers, ui.ctx(), window.path.clone(), false);
                 }
                 window.page.view(ui, &mut false, &window.workers, &window.path);
-                let answer = match &mut window.dialog {
+                let answer = match window.dialog.front_mut() {
                     Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
                     None => None,
                 };
                 if let Some(answer) = answer {
-                    if let Some((question, _)) = window.dialog.take() {
+                    if let Some((question, _)) = window.dialog.pop_front() {
                         question.answer(answer);
                     }
                 }
@@ -1067,7 +1067,7 @@ pub mod tests {
         loop {
             let settled = window.run_ok().is_some();
             let state = window.state();
-            if settled && (state.dialog.is_some() || !state.page.busy()) {
+            if settled && (!state.dialog.is_empty() || !state.page.busy()) {
                 return;
             }
             assert!(Instant::now() < deadline, "the operation neither asked nor ended, or the window never settled");
@@ -1336,7 +1336,7 @@ pub mod tests {
             };
             let deadline = Instant::now() + Duration::from_secs(10);
             while page.busy() {
-                page.finished(&mut None);
+                page.finished(&mut crate::Dialogs::new());
                 assert!(Instant::now() < deadline, "the send never ended");
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1387,7 +1387,7 @@ pub mod tests {
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while page.busy() {
-            page.finished(&mut None);
+            page.finished(&mut crate::Dialogs::new());
             assert!(Instant::now() < deadline, "the enable never ended");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1452,7 +1452,7 @@ pub mod tests {
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while page.busy() {
-            page.finished(&mut None);
+            page.finished(&mut crate::Dialogs::new());
             assert!(Instant::now() < deadline, "the enable never ended");
             std::thread::sleep(Duration::from_millis(5));
         }
