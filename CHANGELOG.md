@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.8.0 — 2026-12-21
+
 - `install.sh` installs both programs: `cmail` and, next to it, the
   `cmail-app` desktop app, so `cmail app` works after a one-line install.
   `--cli-only` installs only the CLI. The app is optional: a release without

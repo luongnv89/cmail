@@ -17,6 +17,22 @@
     <p class="lead">The highlights of each release. Full details are in <a href="https://github.com/luongnv89/cmail/blob/main/CHANGELOG.md">CHANGELOG.md</a>.</p>
   </div>
 
+  <article class="release" aria-labelledby="v080">
+    <div><h2 id="v080">v0.8.0</h2><p class="meta">21 December 2026 · <a href="https://github.com/luongnv89/cmail/releases/tag/v0.8.0">release</a></p></div>
+    <div>
+      <ul>
+        <li><span class="badge">New</span>A desktop app, <code>cmail-app</code>, ships beside the CLI. Its screens cover what the CLI does: set up a domain at any registrar (GoDaddy included), see every domain and inbox, change where an address forwards, enable sending, follow the Gmail “Send as” steps, run the health checks and change settings. <code>cmail app</code> opens it.</li>
+        <li><span class="badge">New</span>The one-line installer and <code>brew install luongnv89/tap/cmail</code> install both programs. <code>--cli-only</code> installs only the CLI, and <code>brew upgrade cmail</code> from 0.7.0 adds the app.</li>
+        <li><span class="badge">New</span>Manage several domains. Each further domain keeps its own configuration file, <code>cmail domains</code> lists, adds, imports and removes them, and every command that works on a domain accepts <code>--domain</code>.</li>
+        <li><span class="badge">New</span>On macOS, <code>cmail app --install-launcher</code> adds a launcher to <code>~/Applications</code> that keeps working across <code>brew upgrade</code>.</li>
+        <li><span class="badge">Changed</span><code>cmail setup --domain</code> for a further domain now creates a file for it instead of replacing the domain in the default file. An existing configuration keeps working unchanged.</li>
+        <li><span class="badge">Changed</span><code>cmail list --format json</code> says whether each address can be changed by <code>cmail forward</code>.</li>
+        <li><span class="badge">Fixed</span>Programs that change the same configuration file at the same time, such as two terminals, the app and the cmail-setup skill, no longer lose each other’s changes.</li>
+        <li><span class="badge">Fixed</span><code>cmail setup</code> checks that it can save the configuration before it contacts Cloudflare or GoDaddy.</li>
+      </ul>
+    </div>
+  </article>
+
   <article class="release" aria-labelledby="v070">
     <div><h2 id="v070">v0.7.0</h2><p class="meta">16 December 2026 · <a href="https://github.com/luongnv89/cmail/releases/tag/v0.7.0">release</a></p></div>
     <div>
