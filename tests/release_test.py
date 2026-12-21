@@ -92,6 +92,8 @@ class PublishedCrate(unittest.TestCase):
         files = result.stdout.splitlines()
         self.assertIn('.env.example', files)
         self.assertIn('secrets.env.example', files)
+        # The skill has a LICENSE and a README.md too: only those of the crate itself belong in it.
+        self.assertEqual([f for f in files if '/' in f and not f.startswith('src/')], [])
 
 
 if __name__ == '__main__':
