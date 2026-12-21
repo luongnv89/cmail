@@ -20,6 +20,7 @@ pub mod prompt;
 pub mod send_as;
 pub mod sending;
 pub mod setup;
+pub mod store;
 pub mod style;
 
 // The test helpers are shared with the binary and the integration tests, which call this crate `cmail`.
