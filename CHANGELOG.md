@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A follow-on question opens in its final place immediately, and its buttons
+  accept a click without waiting for the dialog to settle: each question now
+  has its own modal instead of inheriting the previous question's position
+  (#189).
+
 - The Sending screen shows the DNS record to add while Enable sending waits
   for a missing _dmarc record: the DMARC preview and the add-this-record
   instructions stay on screen during the wait, where before they came only

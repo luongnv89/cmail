@@ -415,7 +415,7 @@ mod tests {
                     window.panel.start(&window.workers, ui.ctx(), window.path.clone(), change);
                 }
                 let answer = match window.dialog.front_mut() {
-                    Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
+                    Some((question, typed)) => crate::dialog(ui.ctx(), question, typed),
                     None => None,
                 };
                 if let Some(answer) = answer {
