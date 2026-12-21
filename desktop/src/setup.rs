@@ -686,6 +686,16 @@ pub mod tests {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
+    /// Mark the wizard's last run as a setup that finished `domain`, for a test of what follows a
+    /// finished setup.
+    pub fn finished_setup(wizard: &mut Wizard, domain: &str) {
+        wizard.outcome = Some(Outcome::Finished(Summary {
+            domain: domain.into(),
+            destination: String::new(),
+            addresses: Vec::new(),
+        }));
+    }
+
     /// Cloudflare for example.com: its zone is `status`, Email Routing is on, owner@example.net is
     /// verified, and no address forwards yet. Setup then creates only the rule of hello@example.com.
     pub fn cloudflare(status: &str) -> HashMap<String, Value> {
@@ -809,6 +819,22 @@ pub mod tests {
 
     pub fn shown(window: &Harness<'_, Window>, text: &str) -> bool {
         tree_text(window).iter().any(|shown| shown.contains(text))
+    }
+
+    #[test]
+    fn the_domain_of_a_finished_setup_is_named() {
+        let mut wizard = Wizard::default();
+        assert_eq!(wizard.finished_domain(), None, "nothing has run");
+        wizard.outcome = Some(Outcome::Failed("it failed".into()));
+        assert_eq!(wizard.finished_domain(), None, "a failed run set up nothing");
+        wizard.outcome = Some(Outcome::Chosen("example.com".into()));
+        assert_eq!(wizard.finished_domain(), None, "a chosen domain is not set up yet");
+        wizard.outcome = Some(Outcome::Finished(Summary {
+            domain: "example.com".into(),
+            destination: "owner@example.net".into(),
+            addresses: vec!["hello@example.com".into()],
+        }));
+        assert_eq!(wizard.finished_domain(), Some("example.com"));
     }
 
     #[test]
