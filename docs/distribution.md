@@ -2,6 +2,8 @@
 
 cmail ships as one self-contained binary per platform, built from the Rust crate
 in this repository and published on [GitHub Releases](https://github.com/luongnv89/cmail/releases).
+Each release also carries the desktop app, `cmail-app`, for the same four
+platforms.
 There are three supported ways to install it; all put a `cmail` command on PATH
 and none of them runs setup, creates configuration, or touches DNS. Homebrew also
 installs the desktop app, `cmail-app`, beside it.
@@ -29,6 +31,31 @@ archives plus `SHA256SUMS` on the tag's GitHub release:
 Each archive is `cmail-<target>.tar.gz` and contains `cmail`, `LICENSE` and
 `README.md`. TLS is built in (rustls with bundled root certificates), so the
 binary needs no OpenSSL or system libraries.
+
+The same workflow builds the desktop app from `desktop/` with its own
+`Cargo.lock`, checks that `cmail-app --version` prints the tag's version, and
+publishes one archive per platform:
+
+| Target | Built on | Notes |
+|---|---|---|
+| `x86_64-unknown-linux-gnu` | ubuntu-latest | x86_64 Linux; built against glibc 2.39 (Ubuntu 24.04) |
+| `aarch64-unknown-linux-gnu` | ubuntu-24.04-arm | arm64 Linux; built against glibc 2.39 (Ubuntu 24.04) |
+| `x86_64-apple-darwin` | macos-latest | Intel Macs |
+| `aarch64-apple-darwin` | macos-latest | Apple silicon |
+
+Each app archive is `cmail-app-<target>.tar.gz` and contains `cmail-app`,
+`LICENSE` and `README.md`. The app links the cmail core and needs no `cmail`
+beside it. Its Linux builds use glibc rather than the CLI's static musl, because
+the app loads the X11, Wayland and OpenGL libraries of the desktop when it
+starts, which a static program cannot do; desktop/README.md lists them.
+`SHA256SUMS` lists every archive of both programs. The release is published
+only when all eight builds succeed, so a failure in either program publishes
+nothing.
+
+`--locked` builds the app against `desktop/Cargo.lock`, which records the cmail
+version too. When you change the version in `Cargo.toml` and `VERSION`, also
+run `cargo update -p cmail --offline` in `desktop/`; the workflow and
+`tests/release_test.py` refuse a lock file that names another version.
 
 ## The installer
 
@@ -82,7 +109,8 @@ builds from v0.8.0 on.
 
 Publishing a release to the tap:
 
-1. Push the `vX.Y.Z` tag and wait for the release workflow to publish binaries.
+1. Push the `vX.Y.Z` tag and wait for the release workflow to publish the
+   binaries of both programs.
 2. Run `scripts/update-formula.sh vX.Y.Z` to set the formula's `url` and
    `sha256` from the tag's source archive.
 3. Copy `packaging/homebrew/cmail.rb` to `Formula/cmail.rb` in
