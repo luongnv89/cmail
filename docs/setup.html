@@ -357,7 +357,7 @@ Then:
     <h2 id="domains-programs">Several domains, two programs</h2>
     <div class="prose">
       <p>This guide sets up one domain with the <code>cmail</code> CLI. cmail manages several domains at once: each further domain keeps its own configuration file, <code>~/.config/cmail/domains/&lt;domain&gt;.env</code> beside the default <code>~/.config/cmail/.env</code>. Run <code>cmail setup --domain example.org</code> to set up another domain, and <code>cmail domains list</code> to see every file and whether it is ready; <code>cmail domains add</code>, <code>import</code> and <code>remove</code> manage the files and never contact Cloudflare.</p>
-      <p>The repository also develops a second program beside the CLI: <code>cmail-app</code>, a desktop app that shares the CLI’s core and configuration files and is planned for v0.8.0. It is not released yet; once it is installed next to <code>cmail</code> or on <code>PATH</code>, <code>cmail app</code> opens it. The steps above are the CLI’s.</p>
+      <p>cmail also ships a second program beside the CLI: <code>cmail-app</code>, a desktop app that shares the CLI’s core and configuration files. The installer and Homebrew install it beside <code>cmail</code>, and <code>cmail app</code> opens it. The steps above are the CLI’s.</p>
     </div>
   </section>
 

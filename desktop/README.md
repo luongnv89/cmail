@@ -22,8 +22,7 @@ shown or read back. **Import** copies existing `.env-*` files, given by their fu
 paths, as `cmail domains import` does, into `domains/` beside your config. Each
 change asks first, and No changes nothing. **Setup** sets up receiving for a domain
 at any registrar in the nine steps of `cmail setup`, without a terminal; see
-[The Setup screen](#the-setup-screen). It is part of v0.8.0 (#73) and is not
-released yet.
+[The Setup screen](#the-setup-screen).
 **Sending** first shows the read-only plan
 of `cmail sending enable --dry-run`: the DNS records Cloudflare adds and what happens
 to DMARC, for the DMARC choice picked there (`auto`, `none` or `reject`, as
@@ -37,14 +36,12 @@ command**. That command names `cmail` by its full path when the app finds it on 
 `PATH`, always names the configuration file, and escapes `%`, because cron runs with
 a short `PATH`, no `XDG_CONFIG_HOME`, and turns `%` into a line break. A message that
 cannot be scheduled as typed — a line break in it, or a backslash right before a `%` —
-gets no command, and the screen says why and what to change. It is part of
-v0.8.0 (#73) and is not released yet.
+gets no command, and the screen says why and what to change.
 **Send as** shows the steps of `cmail send-as` as a checklist to tick, for sending from
 your custom address in Gmail, with the pages to open and what to do when a step is
 blocked. Above them it shows Google's notice that it will remove third-party "Send as"
 starting January 2027. The steps come from the core, so they are the ones
-`cmail send-as` prints, and the screen changes nothing. It is part of v0.8.0 (#73) and
-is not released yet.
+`cmail send-as` prints, and the screen changes nothing.
 
 The app links the cmail core (the `cmail` library crate) and loads every screen in its
 own process. It uses only its configuration files, the one given and the domain
