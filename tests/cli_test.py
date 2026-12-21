@@ -969,6 +969,39 @@ esac''')
         self.assertEqual(data['secrets']['CF_SENDING_TOKEN'],'set')
         self.assertNotIn(value,result.stdout+result.stderr)
 
+    def test_named_tokens_are_secrets_read_from_the_file_only(self):
+        name='CLOUDFLARE_API_TOKEN__CLIENT'
+        exported={name:'envnamed'}
+        settings=FIXTURE.replace('owner@example.net','filenamed@example.net')+'NOTIFY_FROM=envnamed\n'
+        # A public value that holds a secret is redacted, which shows whether cmail took the value as one.
+        for saved,destination in ((name+'=filenamed\n','<redacted>'),('','filenamed@example.net')):
+            self.config.write_text(settings+saved)
+            with self.subTest(saved=saved):
+                result=self.invoke('config','show','--format=json',env=exported)
+                self.assertEqual(result.returncode,0,result.stderr)
+                data=json.loads(result.stdout)['data']['settings']
+                self.assertEqual(data['DEST_EMAIL'],destination)
+                self.assertEqual(data['NOTIFY_FROM'],'envnamed')
+        self.config.write_text(settings+name+'=filenamed\n')
+        for args in (('config','show'),('config','check'),('config','set','NOTIFY_FROM','hello'),('doctor',)):
+            with self.subTest(args=args):
+                result=self.invoke(*args)
+                self.assertNotIn('filenamed',result.stdout+result.stderr)
+        self.assertIn(name+'=filenamed\n',self.config.read_text())
+
+    def test_an_exported_named_token_is_not_the_shared_one(self):
+        self.config.write_text(FIXTURE.replace('CLOUDFLARE_API_TOKEN=synthetic-token\n',''))
+        result=self.invoke('config','check',env={'CLOUDFLARE_API_TOKEN__CLIENT':'envnamed'})
+        self.assertEqual(result.returncode,3)
+        self.assertIn('CLOUDFLARE_API_TOKEN is required',result.stderr)
+
+    def test_a_key_with_another_suffix_is_refused_with_its_line_number(self):
+        self.config.write_text(FIXTURE+'DOMAIN__CLIENT=pasted-secret\n')
+        result=self.invoke('config','check')
+        self.assertEqual(result.returncode,3)
+        self.assertIn('line 6: unsupported key',result.stderr)
+        self.assertNotIn('pasted-secret',result.stdout+result.stderr)
+
     def test_bare_sending_prints_its_help(self):
         result=self.invoke('sending')
         self.assertEqual(result.returncode,0,result.stderr)

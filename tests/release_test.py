@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Check the release workflow builds and gates both programs offline (#98)."""
+"""Check the release workflow and the published crate offline (#98, #260)."""
 from pathlib import Path
 import re
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,6 +81,17 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertEqual(lock_version('cmail'), version,
                          'run: cd desktop && cargo update -p cmail --offline')
         self.assertIn('desktop/Cargo.lock', job(self.text, 'build-app'))
+
+
+class PublishedCrate(unittest.TestCase):
+    def test_the_crate_contains_both_templates(self):
+        # src/config.rs includes both files, so the crate does not build without them.
+        result = subprocess.run(['cargo', 'package', '--list', '--allow-dirty', '--locked', '--offline'],
+                                cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = result.stdout.splitlines()
+        self.assertIn('.env.example', files)
+        self.assertIn('secrets.env.example', files)
 
 
 if __name__ == '__main__':
