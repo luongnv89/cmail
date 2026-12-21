@@ -24,8 +24,8 @@ setup still includes the Gmail guide and lacks `send-as`; its post-receiving
 pause is accepted only by gate 8's exact checks.
 The repository holds two programs that share one core and the same
 configuration files: the `cmail` CLI, which this skill drives, and the
-`cmail-app` desktop app, in development for v0.8.0 and not released yet
-(`cmail app` opens it once it is installed next to `cmail` or on `PATH`).
+`cmail-app` desktop app, released in v0.8.0 (`cmail app` opens it once it
+is installed next to `cmail` or on `PATH`).
 cmail also manages several domains: the default configuration file plus one
 `domains/<domain>.env` per further domain, listed by `cmail domains list`
 and selected with `--domain`; `references/configuration.md` says which file

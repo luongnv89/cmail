@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="cmail 0.7.0 command-line reference: install, commands, configuration, registrar modes, previews, JSON output, exit codes and shell completions.">
+  <meta name="description" content="cmail 0.8.0 command-line reference: install, commands, configuration, registrar modes, previews, JSON output, exit codes and shell completions.">
   <title>CLI docs — cmail</title>
   <link rel="stylesheet" href="assets/styles.css">
 </head>
@@ -12,7 +12,7 @@
 <header><a class="brand" href="index.html">cmail</a><nav aria-label="Main"><a href="index.html">Home</a><a href="setup.html">Setup guide</a><a href="docs.html" aria-current="page">Docs</a><a href="changelog.html">Changelog</a><a href="privacy.html">Privacy</a><a href="https://github.com/luongnv89/cmail">GitHub</a></nav></header>
 <main id="main">
   <div class="page-intro">
-    <p class="kicker">Reference · cmail 0.7.0</p>
+    <p class="kicker">Reference · cmail 0.8.0</p>
     <h1>Command-line docs</h1>
     <p class="lead">Every command, setting and output format. New here? Start with the <a href="setup.html">setup guide</a>.</p>
   </div>
@@ -139,7 +139,7 @@ cmail config check</code></pre>
         </table></div>
         <p><strong>Precedence:</strong> command option → environment variable → config file → default. Pick another file with <code>--config PATH</code> or <code>CMAIL_CONFIG</code>.</p>
         <p><strong>More than one domain:</strong> give each further domain its own file, <code>~/.config/cmail/domains/&lt;domain&gt;.env</code>, with <code>cmail domains add DOMAIN</code> or <code>cmail domains import FILE</code>. <code>cmail setup --domain DOMAIN</code> creates it too. Every command uses it with <code>--domain</code>, and cmail names exported variables that replace a value in it.</p>
-        <p><strong>Two programs:</strong> the repository also develops <code>cmail-app</code>, a desktop app that shares the CLI’s core and configuration files and is planned for v0.8.0. It is not released yet; <code>cmail app</code> opens it once it is installed next to <code>cmail</code> or on <code>PATH</code>.</p>
+        <p><strong>Two programs:</strong> cmail also ships <code>cmail-app</code>, a desktop app that shares the CLI’s core and configuration files. The installer and Homebrew install it beside <code>cmail</code> (<code>--cli-only</code> skips it), and <code>cmail app</code> opens it.</p>
         <p class="callout">Values are plain literals. Shell commands and <code>$(…)</code> expansions are rejected. Secrets never go on the command line.</p>
       </section>
 
@@ -215,6 +215,6 @@ cmail completion fish &gt; ~/.config/fish/completions/cmail.fish</code></pre>
     </div>
   </div>
 </main>
-<footer><span>cmail 0.7.0 reference</span><nav aria-label="Footer"><a href="index.html">Home</a><a href="setup.html">Setup</a><a href="changelog.html">Changelog</a><a href="privacy.html">Privacy</a><a href="https://github.com/luongnv89/cmail/issues">Report an issue</a></nav></footer>
+<footer><span>cmail 0.8.0 reference</span><nav aria-label="Footer"><a href="index.html">Home</a><a href="setup.html">Setup</a><a href="changelog.html">Changelog</a><a href="privacy.html">Privacy</a><a href="https://github.com/luongnv89/cmail/issues">Report an issue</a></nav></footer>
 </body>
 </html>
