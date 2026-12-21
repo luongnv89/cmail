@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `install.sh` installs both programs: `cmail` and, next to it, the
+  `cmail-app` desktop app, so `cmail app` works after a one-line install.
+  `--cli-only` installs only the CLI. The app is optional: a release without
+  an app archive in `SHA256SUMS` (such as 0.7.0), a failed download or
+  checksum, or an app that does not run installs the CLI only, with a note.
+  On Linux the installer names the graphics libraries the app is missing and
+  the Ubuntu packages that provide them. `--local` builds both programs
+  (#99).
+
 - Each release publishes the desktop app beside the CLI:
   `cmail-app-<target>.tar.gz` for Intel and ARM on macOS and Linux, listed in
   `SHA256SUMS`. The Linux app is built with glibc, because the static musl

@@ -241,7 +241,9 @@ The one-line install command needs no clone and no sudo. The installer detects y
 downloads the matching prebuilt binary from the
 [latest GitHub release](https://github.com/luongnv89/cmail/releases/latest),
 verifies its SHA-256 checksum, and installs it as `~/.local/bin/cmail`
-(override with `CMAIL_BIN_DIR`). It never runs setup or changes DNS. If
+(override with `CMAIL_BIN_DIR`). When the release includes the `cmail-app`
+desktop app, it installs that next to `cmail` too; pass `--cli-only`
+(`curl ... | bash -s -- --cli-only`) to skip it. It never runs setup or changes DNS. If
 `~/.local/bin` is not on your `PATH`, it prints the line to add:
 
 ```bash
@@ -260,7 +262,7 @@ brew install luongnv89/tap/cmail
 ```bash
 git clone https://github.com/luongnv89/cmail
 cd cmail
-bash install.sh --local      # builds this checkout and installs it to ~/.local/bin
+bash install.sh --local      # builds both programs from this checkout into ~/.local/bin
 # or: cargo install --path .
 ```
 

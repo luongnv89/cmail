@@ -12,7 +12,7 @@ cmail config init
 cmail setup
 ```
 
-The one-line command downloads the prebuilt cmail binary for your OS and architecture (macOS or Linux, x86_64 or arm64) from the GitHub release, verifies its SHA-256 checksum, and installs it to `~/.local/bin/cmail` without a clone or sudo. Set `CMAIL_BIN_DIR` to install elsewhere, and put that directory on PATH. The installer never runs setup, contacts no email provider, and does not edit shell profiles.
+The one-line command downloads the prebuilt cmail binary for your OS and architecture (macOS or Linux, x86_64 or arm64) from the GitHub release, verifies its SHA-256 checksum, and installs it to `~/.local/bin/cmail` without a clone or sudo. When the release includes the `cmail-app` desktop app, it installs that next to `cmail` as well; `--cli-only` skips it, and on Linux the installer names any graphics libraries the app is missing. Set `CMAIL_BIN_DIR` to install elsewhere, and put that directory on PATH. The installer never runs setup, contacts no email provider, and does not edit shell profiles.
 
 With Homebrew, which also installs the `cmail-app` desktop app and shell completions:
 
@@ -26,7 +26,7 @@ To build a reviewed checkout instead (needs Rust and cargo), run this inside it:
 bash install.sh --local      # or: cargo install --path .
 ```
 
-`--local` builds this checkout and installs it to the same place, without provider access or configuration changes. Rerun the installer, `brew upgrade cmail`, or `--local` after pulling to update; existing configuration is preserved.
+`--local` builds this checkout, the CLI and the desktop app, and installs both to the same place, without provider access or configuration changes. Rerun the installer, `brew upgrade cmail`, or `--local` after pulling to update; existing configuration is preserved.
 
 cmail does not use proxy settings (`HTTPS_PROXY`, `ALL_PROXY`) yet. It connects directly to `api.cloudflare.com` over HTTPS, so it needs direct internet access. The installer's download does follow your proxy settings.
 
