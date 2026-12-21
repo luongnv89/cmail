@@ -5,7 +5,9 @@
 //! leaves the other domains usable. Errors name a domain and a field but never a value, because a
 //! token may have been pasted in the wrong place.
 
-use crate::config::{domain_valid, field_valid, format_saved, local_valid, read_regular, replace_file};
+use crate::config::{
+    domain_valid, field_valid, format_saved, local_valid, read_regular, replace_file, token_name_byte,
+};
 use crate::error::{config_error, die, Problem, Result};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -282,10 +284,6 @@ fn saved_valid(entries: &[(String, Vec<String>)]) -> bool {
     let email = |value: &String| field_valid("DEST_EMAIL", value);
     let each = entries.iter().all(|(address, inboxes)| email(address) && inboxes.iter().all(email));
     entries.is_empty() || (each && field_valid("SAVED_INBOXES", &format_saved(entries)))
-}
-
-fn token_name_byte(byte: u8) -> bool {
-    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
 }
 
 fn check_domain(domain: &str) -> Result<()> {

@@ -35,14 +35,34 @@ pub const KEYS: [&str; 13] = [
     "DRY_RUN",
 ];
 
+/// A file with every setting of one domain.
 pub const TEMPLATE: &str = include_str!("../.env.example");
 
+/// A file with tokens only, for the domains in `domains.json` beside it.
+pub const SECRETS_TEMPLATE: &str = include_str!("../secrets.env.example");
+
+/// Whether a file may set `key`: one of [`KEYS`], or a named token.
 pub fn key_valid(key: &str) -> bool {
-    KEYS.contains(&key)
+    KEYS.contains(&key) || is_named_token(key)
 }
 
 pub fn is_secret(key: &str) -> bool {
-    matches!(key, "CLOUDFLARE_API_TOKEN" | "CF_SENDING_TOKEN" | "GDDY_PAT")
+    matches!(key, "CLOUDFLARE_API_TOKEN" | "CF_SENDING_TOKEN" | "GDDY_PAT") || is_named_token(key)
+}
+
+/// Whether `key` is a secret with a name after it, such as `CF_SENDING_TOKEN__CLIENT`: a token for the
+/// domains that name it. These are not in [`KEYS`], so cmail reads them from files only, never from
+/// the environment.
+fn is_named_token(key: &str) -> bool {
+    let name_valid = |name: &str| {
+        !name.is_empty() && name.bytes().all(|b| !b.is_ascii_lowercase() && token_name_byte(b.to_ascii_lowercase()))
+    };
+    key.split_once("__").is_some_and(|(shared, name)| is_secret(shared) && name_valid(name))
+}
+
+/// A byte of a token's name as `domains.json` has it; the key in `.env` has the name in uppercase.
+pub(crate) fn token_name_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
 }
 
 fn nonempty_env(key: &str) -> Option<String> {
@@ -182,12 +202,13 @@ pub struct Overrides {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub path: PathBuf,
-    values: HashMap<&'static str, Option<String>>,
+    /// Every one of [`KEYS`], and the named tokens of the file.
+    values: HashMap<String, Option<String>>,
 }
 
 /// Every setting without a value.
-fn unset() -> HashMap<&'static str, Option<String>> {
-    KEYS.into_iter().map(|key| (key, None)).collect()
+fn unset() -> HashMap<String, Option<String>> {
+    KEYS.into_iter().map(|key| (key.to_string(), None)).collect()
 }
 
 /// Whether anything has this name, a broken symlink included.
@@ -464,8 +485,7 @@ pub fn field_valid(key: &str, value: &str) -> bool {
         "GDDY_ENV" => matches!(value, "prod" | "ote"),
         "CF_ACCOUNT_ID" | "CF_ZONE_ID" => value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit()),
         "DRY_RUN" => matches!(value, "0" | "1"),
-        "CLOUDFLARE_API_TOKEN" | "CF_SENDING_TOKEN" | "GDDY_PAT" => value.bytes().all(printable),
-        _ => false,
+        _ => is_secret(key) && value.bytes().all(printable),
     }
 }
 
@@ -474,7 +494,7 @@ impl Config {
     /// problems fail here; field checks are in [`Config::validate`].
     pub fn read(path: PathBuf, overrides: &Overrides) -> Result<Config> {
         let exported = |key| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned());
-        Config::merge(path, KEYS.into_iter().map(|key| (key, exported(key))).collect(), overrides)
+        Config::merge(path, KEYS.into_iter().map(|key| (key.to_string(), exported(key))).collect(), overrides)
     }
 
     /// What the file itself says, with defaults but without the environment.
@@ -482,23 +502,14 @@ impl Config {
         Config::merge(path, unset(), &Overrides::default())
     }
 
-    fn merge(
-        path: PathBuf,
-        mut values: HashMap<&'static str, Option<String>>,
-        overrides: &Overrides,
-    ) -> Result<Config> {
+    fn merge(path: PathBuf, mut values: HashMap<String, Option<String>>, overrides: &Overrides) -> Result<Config> {
         let mut file_domain = String::new();
         if exists_or_link(&path) {
             for (key, value) in read_file(&path)? {
-                let key = KEYS.iter().find(|k| **k == key).copied().unwrap();
                 if key == "DOMAIN" {
                     file_domain = value.clone();
                 }
-                values.entry(key).and_modify(|v| {
-                    if v.is_none() {
-                        *v = Some(value.clone());
-                    }
-                });
+                values.entry(key).or_default().get_or_insert(value);
             }
         }
         let mut config = Config { path, values };
@@ -558,9 +569,7 @@ impl Config {
     }
 
     pub fn put(&mut self, key: &str, value: &str) {
-        if let Some(slot) = self.values.iter_mut().find(|(k, _)| **k == key).map(|(_, v)| v) {
-            *slot = Some(value.to_string());
-        }
+        self.values.insert(key.to_string(), Some(value.to_string()));
     }
 
     pub fn registrar(&self) -> &str {
@@ -586,7 +595,9 @@ impl Config {
 
     /// Empty fields are allowed while setup collects input.
     pub fn validate(&self) -> Result<()> {
-        for key in KEYS {
+        let mut named: Vec<&str> = self.values.keys().map(String::as_str).filter(|key| is_named_token(key)).collect();
+        named.sort_unstable(); // the same error every time
+        for key in KEYS.into_iter().chain(named) {
             let value = self.get(key);
             if !value.is_empty() && !field_valid(key, value) {
                 return config_error(format!("{key} has an invalid value"));
@@ -959,10 +970,8 @@ pub fn public_value(config: &Config, key: &str) -> String {
             run >= 32
         })
     };
-    let leaks = KEYS.iter().filter(|key| is_secret(key)).any(|secret| {
-        let token = config.get(secret);
-        !token.is_empty() && value.contains(token)
-    });
+    let mut tokens = config.values.iter().filter(|(key, _)| is_secret(key)).filter_map(|(_, token)| token.as_deref());
+    let leaks = tokens.any(|token| !token.is_empty() && value.contains(token));
     if opaque || leaks {
         "<redacted>".into()
     } else {
@@ -1145,7 +1154,7 @@ mod tests {
         );
         let mut config = Config { path: path.clone(), values: HashMap::new() };
         for key in KEYS {
-            config.values.insert(key, None);
+            config.values.insert(key.to_string(), None);
         }
         config.put("DOMAIN", "example.com");
         config.set("GDDY_PAT", "it's secret").unwrap();
@@ -1340,7 +1349,7 @@ mod tests {
     fn redaction() {
         let mut config = Config { path: PathBuf::new(), values: HashMap::new() };
         for key in KEYS {
-            config.values.insert(key, None);
+            config.values.insert(key.to_string(), None);
         }
         config.put("ADDRESSES", &"a".repeat(40));
         assert_eq!(public_value(&config, "ADDRESSES"), "<redacted>");
@@ -1366,6 +1375,88 @@ mod tests {
         assert!(key_valid("CF_SENDING_TOKEN") && is_secret("CF_SENDING_TOKEN"));
         assert!(field_valid("CF_SENDING_TOKEN", "abc_DEF-123"));
         assert!(!field_valid("CF_SENDING_TOKEN", "a\tb"));
+    }
+
+    #[test]
+    fn a_named_token_is_a_secret_key() {
+        for good in ["CLOUDFLARE_API_TOKEN__CLIENT", "CF_SENDING_TOKEN__CLIENT_2", "GDDY_PAT__3", "GDDY_PAT___"] {
+            assert!(key_valid(good) && is_secret(good), "{good}");
+            assert!(field_valid(good, "it's \"<b>\" 1") && !field_valid(good, "a\tb"), "{good}");
+            assert!(!KEYS.contains(&good), "{good}");
+        }
+        // Config::set gets keys that no parser has checked.
+        for bad in ["GDDY_PAT__client", "GDDY_PAT__É", "GDDY_PAT__A B", "GDDY_PAT__A=B", "GDDY_PAT__A\n"] {
+            assert!(!key_valid(bad) && !is_secret(bad) && !field_valid(bad, "x"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_with_any_other_suffix_is_refused_with_its_line_number() {
+        let refused = |line: &str| match parse(format!("DOMAIN=example.com\n{line}=pasted-secret\n").as_bytes()) {
+            Err(Error::Config(problem)) => problem.message,
+            other => panic!("{line}: {other:?}"),
+        };
+        for key in [
+            "CLOUDFLARE_API_TOKEN__",
+            "CLOUDFLARE_API_TOKEN_",
+            "CLOUDFLARE_API_TOKEN_CLIENT",
+            "CLOUDFLARE_API_TOKENS__CLIENT",
+            "__CLIENT",
+            "DOMAIN__CLIENT",
+            "GDDY_ENV__CLIENT",
+        ] {
+            assert_eq!(refused(key), "line 2: unsupported key", "{key}");
+        }
+        for key in ["GDDY_PAT__client", "GDDY_PAT__CLIENT-2", "GDDY_PAT__É"] {
+            assert_eq!(refused(key), "line 2: use NAME=value, no spaces around '='", "{key}");
+        }
+    }
+
+    #[test]
+    fn named_tokens_are_read_and_saved_apart_from_the_shared_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "GDDY_PAT=shared\nGDDY_PAT__CLIENT='it'\\''s'\nGDDY_PAT__CLIENT_2=second\n");
+        let mut config = Config::saved(path.clone()).unwrap();
+        config.validate().unwrap();
+        let values = |config: &Config| {
+            ["GDDY_PAT", "GDDY_PAT__CLIENT", "GDDY_PAT__CLIENT_2", "CF_SENDING_TOKEN__NEW"]
+                .map(|key| config.get(key).to_string())
+        };
+        assert_eq!(values(&config), ["shared", "it's", "second", ""]);
+        config.set("GDDY_PAT__CLIENT", "a 'new' one").unwrap();
+        config.set("GDDY_PAT", "other").unwrap();
+        config.set("CF_SENDING_TOKEN__NEW", "added").unwrap();
+        let expected = ["other", "a 'new' one", "second", "added"];
+        assert_eq!(values(&config), expected);
+        assert_eq!(values(&Config::saved(path.clone()).unwrap()), expected);
+        let before = fs::read(&path).unwrap();
+        assert!(config.set("GDDY_PAT__client", "x").is_err() && config.set("DOMAIN__CLIENT", "x").is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_invalid_named_token_is_named_without_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = private(dir.path(), "GDDY_PAT__B='pasted\tsecret'\nGDDY_PAT__A='pasted\tsecret'\n");
+        let Err(Error::Config(problem)) = Config::saved(path).unwrap().validate() else { panic!("expected an error") };
+        assert_eq!(problem.message, "GDDY_PAT__A has an invalid value");
+    }
+
+    #[test]
+    fn the_secrets_template_holds_only_empty_shared_tokens() {
+        let shared = ["CLOUDFLARE_API_TOKEN", "CF_SENDING_TOKEN", "GDDY_PAT"];
+        assert_eq!(parse(SECRETS_TEMPLATE.as_bytes()).unwrap(), shared.map(|key| (key.to_string(), String::new())));
+        // The names it shows as examples can be used as they are.
+        let shown: String = SECRETS_TEMPLATE
+            .lines()
+            .filter_map(|l| l.strip_prefix('#'))
+            .filter(|l| l.contains("__"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(parse(shown.as_bytes()).unwrap(), shared.map(|key| (format!("{key}__CLIENT"), String::new())));
+        // The other template has every setting; SAVED_INBOXES and DRY_RUN only as comments.
+        let full = parse(TEMPLATE.as_bytes()).unwrap();
+        assert!(KEYS.iter().all(|key| full.iter().any(|(k, _)| k == key) || TEMPLATE.contains(&format!("\n#{key}="))));
     }
 
     #[test]

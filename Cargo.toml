@@ -9,7 +9,7 @@ repository = "https://github.com/luongnv89/cmail"
 readme = "README.md"
 keywords = ["email", "cloudflare", "cli", "dns", "forwarding"]
 categories = ["command-line-utilities", "email"]
-include = ["src/**/*", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", ".env.example"]
+include = ["src/**/*", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", ".env.example", "/secrets.env.example"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
