@@ -14,7 +14,7 @@ cmail setup
 
 The one-line command downloads the prebuilt cmail binary for your OS and architecture (macOS or Linux, x86_64 or arm64) from the GitHub release, verifies its SHA-256 checksum, and installs it to `~/.local/bin/cmail` without a clone or sudo. Set `CMAIL_BIN_DIR` to install elsewhere, and put that directory on PATH. The installer never runs setup, contacts no email provider, and does not edit shell profiles.
 
-With Homebrew, which also installs shell completions:
+With Homebrew, which also installs the `cmail-app` desktop app and shell completions:
 
 ```bash
 brew install luongnv89/tap/cmail

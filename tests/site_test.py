@@ -285,6 +285,28 @@ class SiteTests(unittest.TestCase):
         self.assertIn('send-as', help_result.stdout)
         self.assertNotIn('./cmail', help_result.stdout)
 
+    def test_homebrew_formula_installs_and_tests_both_programs(self):
+        # Issue #97: one formula installs the CLI and the app; keeping the class and
+        # file name keeps `brew upgrade cmail` working from the CLI-only 0.7.0.
+        formula = (ROOT / 'packaging' / 'homebrew' / 'cmail.rb').read_text()
+        self.assertIn('class Cmail < Formula', formula)
+        self.assertNotIn('keg_only', formula)
+        install = formula.split('def install', 1)[1].split('def caveats', 1)[0]
+        self.assertIn('system "cargo", "install", *std_cargo_args\n', install)
+        self.assertIn('system "cargo", "install", *std_cargo_args(path: "desktop")', install)
+        linux = formula.split('on_linux do', 1)[1].split('\n  end', 1)[0]
+        for library in ['libx11', 'libxcursor', 'libxi', 'libxkbcommon', 'mesa', 'wayland']:
+            self.assertIn('depends_on "%s"' % library, linux)
+        # #110: on Intel the linker signs nothing, so cmail is signed before the bundle.
+        self.assertLess(install.index('contents/"MacOS/cmail"'),
+                        install.index('contents.parent'))
+        self.assertNotIn('io.github.luongnv89.cmail<', formula)  # the launcher's identifier
+        test = formula.split('test do', 1)[1]
+        for check in ['#{bin}/cmail --version', '#{bin}/cmail-app --version', '#{bin}/cmail-app --help',
+                      '"codesign", "--verify"']:
+            self.assertIn(check, test)
+        self.assertIn('cmail app', formula.split('def caveats', 1)[1])
+
     def test_readme_documents_config_location_and_migration(self):
         readme = (ROOT / 'README.md').read_text()
         self.assertIn('`~/.config/cmail/.env`', readme)
