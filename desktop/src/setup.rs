@@ -221,6 +221,16 @@ impl Wizard {
         ran
     }
 
+    /// The domain of the setup that finished, once one has; None when the last run stopped, failed
+    /// or chose nothing. A domain set up in the app no longer needs the banner's notice telling the
+    /// user to continue its setup, and its activation is not announced again.
+    pub fn finished_domain(&self) -> Option<&str> {
+        match &self.outcome {
+            Some(Outcome::Finished(summary)) => Some(&summary.domain),
+            _ => None,
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.running.is_some()
     }

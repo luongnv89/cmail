@@ -9,6 +9,8 @@
 //!
 //! A zone seen pending or initializing and then active is announced in a banner above every screen,
 //! which a screen reader reads out, and the Domains screen shows its new row without loading again.
+//! A domain whose setup finished in the app is the exception: the setup announced its activation
+//! itself, so its notice is dropped and it is not announced again.
 //! Every request is a read. What was seen is kept in memory only: a domain that became active while
 //! the app was closed shows as active, without a banner.
 
@@ -43,6 +45,9 @@ pub struct Recheck {
     running: Option<Operation<Vec<(PathBuf, Row)>>>,
     /// Shown until dismissed, oldest first.
     notices: Vec<Notice>,
+    /// Domains whose setup finished in the app: the setup announced their activation itself, so
+    /// the first read that sees one active forgets it, without a notice.
+    set_up: HashSet<String>,
     /// Dismiss had the keyboard focus when pressed: the next frame gives it to the screen below.
     refocus: bool,
 }
@@ -50,7 +55,14 @@ pub struct Recheck {
 impl Recheck {
     /// The first read starts at once.
     pub fn new() -> Recheck {
-        Recheck { next: Some(Instant::now()), seen: HashMap::new(), running: None, notices: Vec::new(), refocus: false }
+        Recheck {
+            next: Some(Instant::now()),
+            seen: HashMap::new(),
+            running: None,
+            notices: Vec::new(),
+            set_up: HashSet::new(),
+            refocus: false,
+        }
     }
 
     /// Read again at the next frame, such as after setup changed a file. Settled zones are forgotten,
@@ -64,6 +76,14 @@ impl Recheck {
     /// Stop: the read in progress is dropped, and no other starts until [`Recheck::due`].
     pub fn stop(&mut self) {
         (self.running, self.next) = (None, None);
+    }
+
+    /// Forget `domain`: its setup finished in the app, so the banner drops its notice and the
+    /// first read that sees its zone active treats it as first sight, without announcing it
+    /// again. Other domains keep their notices.
+    pub fn setup_finished(&mut self, domain: &str) {
+        self.notices.retain(|notice| notice.domain != domain);
+        self.set_up.insert(domain.to_string());
     }
 
     /// Take the read that ended, and show its rows in `overview` when the Domains screen has loaded;
@@ -120,7 +140,13 @@ impl Recheck {
             let Lookup::Found(status) = &row.zone else { continue };
             let before = self.seen.insert(path.clone(), status.clone());
             let waited = before.is_some_and(|before| Activation::of(&before) == Activation::Waiting);
-            if waited && Activation::of(status) == Activation::Active {
+            let active = Activation::of(status) == Activation::Active;
+            // A domain set up in the app was announced by that setup itself: the first read that
+            // sees its zone active forgets it, without a notice.
+            if active && self.set_up.remove(&row.domain) {
+                continue;
+            }
+            if waited && active {
                 let routing = matches!(row.routing, Lookup::Found(Routing { enabled: true, .. }));
                 let unfinished = row.setup != Setup::Ready || !routing;
                 self.notices.retain(|notice| notice.domain != row.domain);
