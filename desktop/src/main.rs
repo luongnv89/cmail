@@ -1262,6 +1262,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::App as _;
     use egui_kittest::{
         kittest::{NodeT, Queryable},
         Harness,
@@ -2494,5 +2495,99 @@ mod tests {
         assert!(matches!(app.inboxes, Some(State::Loaded(_))), "a refused change invalidates the inboxes");
         let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
         assert_eq!(listing.rows[0].target, "owner@example.net (verified)", "the table changed");
+    }
+
+    /// The screenshot a frame asked for, which a backend completes with the rendered frame.
+    fn requested_screenshot(output: &egui::FullOutput) -> Option<egui::ScreenshotCallback> {
+        output.viewport_output.values().flat_map(|viewport| viewport.commands.iter()).find_map(
+            |command| match command {
+                egui::ViewportCommand::Screenshot(callback) => Some(callback.clone()),
+                _ => None,
+            },
+        )
+    }
+
+    /// Whether a frame asked to close the window.
+    fn asked_to_close(output: &egui::FullOutput) -> bool {
+        output
+            .viewport_output
+            .values()
+            .flat_map(|viewport| viewport.commands.iter())
+            .any(|command| matches!(command, egui::ViewportCommand::Close))
+    }
+
+    #[test]
+    fn a_screenshot_run_with_a_screen_that_loads_on_demand_finishes_once_it_loads() {
+        let _environment = environment();
+        drop_exported_settings();
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        let mut routes = zone_routes("pending@example.org");
+        routes
+            .push((format!("GET {rules}?per_page=50&page=1"), vec![Reply::Result(json!([rule("owner@example.net")]))]));
+        routes.push((
+            format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
+            vec![Reply::Result(json!([{"email": "owner@example.net", "verified": "2026-01-01T00:00:00Z"}]))],
+        ));
+        let (url, _, _) = serving(routes.into_iter().collect());
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config(&format!(
+            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\n\
+             CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n"
+        ));
+        let png = directory.0.join("send-as.png");
+        let ctx = egui::Context::default();
+        let outcome = Outcome::default();
+        let mut app = App::new(&ctx, config, Workers::default(), Some(png.clone()), outcome.clone());
+        // What main() sets from --screen send-as; ui() loads the screen on demand.
+        app.screen = Screen::SendAs;
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1040.0, 680.0))),
+            ..Default::default()
+        };
+        // One frame as eframe runs it: logic() first, then ui(), so the real on-demand load and
+        // the real wait in take_screenshot() are what this test drives. No renderer runs here,
+        // so the font texture delta a frame uploads is discarded, not applied.
+        let run_frame = |app: &mut App, frame: &mut eframe::Frame| {
+            let mut output = ctx.run_ui(input(), |ui| {
+                app.logic(ui, frame);
+                app.ui(ui, frame);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let callback = loop {
+            let output = run_frame(&mut app, &mut frame);
+            let requested = requested_screenshot(&output);
+            // The run waits for the shown screen and the addresses: no screenshot while either is
+            // still loading, so a screen whose load never ends keeps the run waiting here.
+            let loading = matches!(app.state, State::Loading)
+                || app.send_as.is_none()
+                || matches!(app.send_as, Some(State::Loading));
+            if loading {
+                assert!(requested.is_none(), "the screenshot was requested before the shown screen loaded");
+            }
+            if let Some(callback) = requested {
+                break callback;
+            }
+            assert!(Instant::now() < deadline, "the run never finished: the Send as screen never loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // A backend completes the request with the rendered frame; the app then saves it and closes.
+        callback
+            .complete(std::sync::Arc::new(egui::ColorImage::new([320, 240], vec![egui::Color32::WHITE; 320 * 240])));
+        let output = run_frame(&mut app, &mut frame);
+        assert!(asked_to_close(&output), "the window was not asked to close after the screenshot");
+        let printed = match outcome.lock().unwrap().take() {
+            Some(Ok(printed)) => printed,
+            other => panic!("the run did not finish with the addresses summary: {other:?}"),
+        };
+        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        assert_eq!(printed, summary(listing));
+        assert!(matches!(app.send_as, Some(State::Loaded(_))), "the Send as screen did not load");
+        let data = std::fs::read(&png).expect("the screenshot was not saved");
+        assert!(data.starts_with(b"\x89PNG") && data.len() > 100, "the saved screenshot is not a PNG");
     }
 }
