@@ -28,8 +28,8 @@ released yet.
 of `cmail sending enable --dry-run`: the DNS records Cloudflare adds and what happens
 to DMARC, for the DMARC choice picked there (`auto`, `none` or `reject`, as
 `--dmarc` offers them). **Enable sending** then onboards the domain as
-`cmail sending enable` does, asking the same questions, with the records and the DMARC
-outcome shown again in the question that approves the write. It needs
+`cmail sending enable` does, asking the same questions, each dialog showing what the
+core printed since the previous one. It needs
 `CF_SENDING_TOKEN` set on the Settings screen first; `cmail sending enable` in a
 terminal can also create one. **Send test message** sends a message as `cmail notify`
 does, and then shows the crontab command that sends it again, with **Copy cron
