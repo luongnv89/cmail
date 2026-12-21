@@ -12,7 +12,7 @@ use crate::context::Context;
 use crate::error::{config_error, die, Error, Problem, Result, Step};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -284,13 +284,25 @@ pub fn read_file(path: &Path) -> Result<Vec<(String, String)>> {
 
 /// The content and the mode of a regular file the user owns, whatever its mode is.
 pub fn read_owned(path: &Path) -> Result<(Vec<u8>, u32)> {
-    let meta = fs::symlink_metadata(path);
-    let owned = meta.as_ref().is_ok_and(|m| m.file_type().is_file() && m.uid() == unsafe { libc::geteuid() });
-    let bytes = if owned { fs::read(path).ok() } else { None };
-    let Some(bytes) = bytes else {
-        return config_error("selected config must be a readable user-owned regular file, not a symlink");
-    };
-    Ok((bytes, meta.map(|m| m.mode() & 0o7777).unwrap_or(0)))
+    match read_regular(path, u64::MAX) {
+        Some(read) => Ok(read),
+        None => config_error("selected config must be a readable user-owned regular file, not a symlink"),
+    }
+}
+
+/// At most `max` bytes and the mode of a regular file the user owns; `None` for anything else. The checks
+/// are on the open file, so no other program can put a different one in its place after them.
+pub(crate) fn read_regular(path: &Path, max: u64) -> Option<(Vec<u8>, u32)> {
+    // Without O_NONBLOCK, opening a FIFO waits for a writer.
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes).ok()?;
+    Some((bytes, meta.mode() & 0o7777))
 }
 
 /// Every assignment in the content of a configuration file.
@@ -812,7 +824,7 @@ pub fn with_settings(current: &[u8], changes: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// Create and remove the kind of file [`write_settings`] replaces `path` with. Its name is unique,
+/// Create and remove the kind of file [`replace_file`] replaces `path` with. Its name is unique,
 /// so no lock is needed.
 fn try_write(path: &Path) -> std::io::Result<()> {
     let tmp = temp_path(path.parent().unwrap_or(Path::new("/")));
@@ -822,12 +834,15 @@ fn try_write(path: &Path) -> std::io::Result<()> {
 
 /// Atomically replace settings, for the holder of the lock: the other lines are copied.
 fn write_settings(path: &Path, changes: &[(&str, &str)]) -> std::io::Result<()> {
-    let body = with_settings(&fs::read(path)?, changes);
-    let dir = path.parent().unwrap_or(Path::new("/"));
-    let tmp = temp_path(dir);
+    replace_file(path, &with_settings(&fs::read(path)?, changes))
+}
+
+/// Atomically replace a file with a private one, for the holder of the lock.
+pub(crate) fn replace_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_path(path.parent().unwrap_or(Path::new("/")));
     let result = (|| {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        file.write_all(&body)?;
+        file.write_all(body)?;
         file.sync_all()?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         fs::rename(&tmp, path)
