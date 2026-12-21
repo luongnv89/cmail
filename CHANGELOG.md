@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The app drops a domain's activation notice when its setup finishes in the
+  app, instead of leaving a banner that still asks the user to continue a
+  setup that is done, and it does not announce the domain again when its zone
+  became active while that setup was running (#182).
+
 - The app keeps every question on screen until the user answers it: when a
   second operation asks while one question is open, its question waits its
   turn instead of replacing the open one, which was then lost and counted as
