@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The Sending screen shows the DNS record to add while Enable sending waits
+  for a missing _dmarc record: the DMARC preview and the add-this-record
+  instructions stay on screen during the wait, where before they came only
+  with the next question or the result (#172).
+
 - The app keeps every question on screen until the user answers it: when a
   second operation asks while one question is open, its question waits its
   turn instead of replacing the open one, which was then lost and counted as
