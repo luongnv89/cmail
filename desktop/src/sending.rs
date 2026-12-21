@@ -1,14 +1,14 @@
 //! The Sending screen: Cloudflare Email Sending for the domain of the configuration file, as
-//! `cmail sending enable› and `cmail notify› do it.
+//! `cmail sending enable` and `cmail notify` do it.
 //!
-//! The screen first shows the read-only plan of `cmail sending enable --dry-run›: the DNS records
+//! The screen first shows the read-only plan of `cmail sending enable --dry-run`: the DNS records
 //! Cloudflare adds and what happens to DMARC, for the DMARC choice made on the screen. Nothing is
 //! written before that plan is on screen. Enable sending then runs the core's own enable through
-//! [`crate::runner›], so it asks what the CLI asks, each dialog showing what the core printed since
+//! [`crate::runner`], so it asks what the CLI asks, each dialog showing what the core printed since
 //! the previous one. It needs CF_SENDING_TOKEN set first, on the Settings
 //! screen: without it the core would save a pasted token before it shows anything.
 //!
-//! A test message is sent as `cmail notify› sends it, which asks nothing. Once it has been sent, the
+//! A test message is sent as `cmail notify` sends it, which asks nothing. Once it has been sent, the
 //! screen gives the crontab command that sends the same message, to copy. A message that cannot be
 //! scheduled as typed — a line break in it, or a backslash right before a % — gets no command, and
 //! the screen says why and what to change.
@@ -31,7 +31,7 @@ pub const ENABLE: &str = "Enable sending";
 pub const SEND: &str = "Send test message";
 pub const COPY: &str = "Copy cron command";
 
-/// A DMARC choice of `cmail sending enable --dmarc›: its name there, and what it does, in the CLI's
+/// A DMARC choice of `cmail sending enable --dmarc`: its name there, and what it does, in the CLI's
 /// own words.
 pub struct Choice {
     pub dmarc: Dmarc,
@@ -39,7 +39,7 @@ pub struct Choice {
     pub does: &'static str,
 }
 
-/// What to do when _dmarc has no record, as `--dmarc› offers it; the first is its default.
+/// What to do when _dmarc has no record, as `--dmarc` offers it; the first is its default.
 pub const CHOICES: [Choice; 3] = [
     Choice { dmarc: Dmarc::Auto, name: "auto", does: "Ask whether you send as @DOMAIN from Gmail or another service" },
     Choice {
@@ -50,7 +50,7 @@ pub const CHOICES: [Choice; 3] = [
     Choice { dmarc: Dmarc::Reject, name: "reject", does: "Cloudflare adds v=DMARC1; p=reject;" },
 ];
 
-/// A test message as typed. An empty subject, recipient or sender takes the default `cmail notify›
+/// A test message as typed. An empty subject, recipient or sender takes the default `cmail notify`
 /// takes: "cmail notification", DEST_EMAIL, and NOTIFY_FROM or the first address.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -76,7 +76,7 @@ impl Message {
         [("--subject", given(&self.subject)), ("--to", given(&self.to)), ("--from", given(&self.from))]
     }
 
-    /// The `cmail notify› arguments that send this message as the screen sends it.
+    /// The `cmail notify` arguments that send this message as the screen sends it.
     pub fn args(&self) -> Vec<String> {
         let mut args = vec!["notify".to_string()];
         for (flag, value) in self.given() {
@@ -107,8 +107,8 @@ const CRON_LINE_BREAK: &str =
 const CRON_BACKSLASH_PERCENT: &str =
     "a backslash right before % cannot be escaped reliably in crontab; remove the backslash or the % and send again to get a cron command";
 
-/// The crontab command that sends `message› as the screen sent it, through the file at `path›, or
-/// why none is offered. `cmail› is the program cron runs: give its full path, because cron runs
+/// The crontab command that sends `message` as the screen sent it, through the file at `path`, or
+/// why none is offered. `cmail` is the program cron runs: give its full path, because cron runs
 /// with a short PATH. The file is always named, because cron does not set XDG_CONFIG_HOME, and
 /// every % is escaped, because cron turns an unescaped one into a line break. A message with a line
 /// break, or with a backslash right before a %, is declined with the reason instead: a line break
@@ -131,19 +131,19 @@ pub fn cron(cmail: &str, path: &Path, message: &Message) -> std::result::Result<
     Ok(words.join(" ").replace('%', "\\%"))
 }
 
-/// The read-only plan for `dmarc›, as `cmail sending enable --dry-run --dmarc NAME› makes it.
+/// The read-only plan for `dmarc`, as `cmail sending enable --dry-run --dmarc NAME` makes it.
 pub(crate) fn plan(ctx: &Context<'_>, path: PathBuf, dmarc: Dmarc) -> Result<Plan> {
     Enable::load(path.clone(), dmarc)?.with_cmail(&program(&path)).plan(ctx)
 }
 
-/// Onboard the domain as `cmail sending enable --dmarc NAME› does, then make the plan again. An
+/// Onboard the domain as `cmail sending enable --dmarc NAME` does, then make the plan again. An
 /// error when nothing was enabled.
 pub(crate) fn enable(ctx: &Context<'_>, path: PathBuf, dmarc: Dmarc) -> Result<Result<Plan>> {
     Enable::load(path.clone(), dmarc)?.with_cmail(&program(&path)).run_in(ctx)?;
     Ok(plan(ctx, path, dmarc))
 }
 
-/// Send `message› as `cmail notify› sends it: what Cloudflare answered, and the recipient.
+/// Send `message` as `cmail notify` sends it: what Cloudflare answered, and the recipient.
 pub(crate) fn notify(ctx: &Context<'_>, path: PathBuf, message: Message) -> Result<(Sent, String)> {
     let [(_, subject), (_, to), (_, from)] = message.given();
     let options = Options::new(subject, to, from)?;
@@ -152,7 +152,7 @@ pub(crate) fn notify(ctx: &Context<'_>, path: PathBuf, message: Message) -> Resu
     Ok((sent, notify.recipient().to_string()))
 }
 
-/// The plan's check named `name›, if it has one.
+/// The plan's check named `name`, if it has one.
 fn check<'a>(plan: &'a Plan, name: &str) -> Option<&'a Check> {
     plan.actions.iter().find(|check| check.name == name)
 }
@@ -209,7 +209,7 @@ pub struct Page {
     plan: Option<State<Plan>>,
     /// Reading the plan.
     loading: Option<Operation<Plan>>,
-    /// The DMARC choice, an index into [`CHOICES›].
+    /// The DMARC choice, an index into [`CHOICES`].
     choice: usize,
     /// The choice the plan on screen, or the one being read, was made for.
     planned: usize,
@@ -251,7 +251,7 @@ impl Page {
         }
     }
 
-    /// Read the plan again, for the DMARC choice on screen. `keep› keeps the plan shown until the new
+    /// Read the plan again, for the DMARC choice on screen. `keep` keeps the plan shown until the new
     /// one is read.
     pub fn load(&mut self, workers: &Workers, window: &egui::Context, path: PathBuf, keep: bool) {
         if !keep || self.plan.is_none() {
@@ -698,7 +698,7 @@ pub mod tests {
     }
 
     /// Cloudflare and public DNS for example.com. Email Sending lists the domain once it is onboarded,
-    /// or from the start when `onboarded›; `dmarc› answers the _dmarc lookups in turn. The account has
+    /// or from the start when `onboarded`; `dmarc` answers the _dmarc lookups in turn. The account has
     /// owner@example.net verified, and a message sent to it is delivered.
     pub fn routes(dmarc: Vec<Reply>, onboarded: bool) -> HashMap<String, Vec<Reply>> {
         let entry = json!({"name": "example.com", "enabled": true, "id": "s1"});
@@ -728,7 +728,7 @@ pub mod tests {
         ])
     }
 
-    /// example.com's file, ready for sending once `token› sets CF_SENDING_TOKEN.
+    /// example.com's file, ready for sending once `token` sets CF_SENDING_TOKEN.
     pub fn file(token: bool) -> String {
         let token = if token { "CF_SENDING_TOKEN=synthetic-sending-token\n" } else { "" };
         format!(
@@ -737,7 +737,7 @@ pub mod tests {
         )
     }
 
-    /// Serve `routes›, and point both Cloudflare and public DNS at them.
+    /// Serve `routes`, and point both Cloudflare and public DNS at them.
     pub fn serve(routes: HashMap<String, Vec<Reply>>) -> (Log<String>, Log<(String, String)>) {
         let (url, requests, bodies) = serving(routes);
         std::env::set_var("CMAIL_CF_API", &url);
@@ -892,12 +892,12 @@ pub mod tests {
         plan(&Context::new(&Silent), directory.config(&file(token)), dmarc).unwrap()
     }
 
-    /// The screen with `plan› read, drawn as the app draws it but starting nothing.
+    /// The screen with `plan` read, drawn as the app draws it but starting nothing.
     fn drawn(plan: Plan) -> Harness<'static, Page> {
         shown(Page { plan: Some(State::Loaded(plan)), ..Page::default() })
     }
 
-    /// `page›, drawn as the app draws it but starting nothing.
+    /// `page`, drawn as the app draws it but starting nothing.
     fn shown(page: Page) -> Harness<'static, Page> {
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, page: &mut Page| {
@@ -1103,7 +1103,7 @@ pub mod tests {
         assert_eq!(window.get_by_label(text).accesskit_node().live(), Live::Polite, "{text}");
     }
 
-    /// `text› is scrolled into view, above Reload.
+    /// `text` is scrolled into view, above Reload.
     fn in_view(window: &Harness<'_, Window>, text: &str) {
         let (shown, reload) = (window.get_by_label(text).rect(), window.get_by_label("Reload").rect());
         let bottom = window.ctx.content_rect().bottom();
