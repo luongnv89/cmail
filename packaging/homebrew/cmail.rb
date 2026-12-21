@@ -5,7 +5,8 @@
 # The class and file name stay Cmail and cmail.rb, so `brew upgrade cmail` from a
 # CLI-only release picks up the app too.
 #
-# Publishing a release (keep `version` in Cargo.toml, VERSION and the tag in sync):
+# Publishing a release (keep `version` in Cargo.toml, VERSION, desktop/Cargo.lock and
+# the tag in sync):
 #   1. Tag and push the release: git tag vX.Y.Z && git push origin vX.Y.Z
 #      (.github/workflows/release.yml then publishes the prebuilt binaries).
 #   2. Point `url` and `sha256` at the tag: scripts/update-formula.sh vX.Y.Z

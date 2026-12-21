@@ -1,7 +1,8 @@
 name: Release binaries
 
-# Builds cmail for every installer target when a version tag is pushed, then
-# publishes the archives and SHA256SUMS on the GitHub release for that tag.
+# Builds cmail and the cmail-app desktop app for every installer platform when a
+# version tag is pushed, then publishes the archives and SHA256SUMS on the GitHub
+# release for that tag. A failed build of either program publishes nothing.
 on:
   push:
     tags: ['v*.*.*']
@@ -67,8 +68,68 @@ jobs:
           path: cmail-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
+  # The desktop app, from desktop/ (its own crate and Cargo.lock). Linux builds use
+  # glibc, not musl: the app loads its X11, Wayland and OpenGL libraries when it
+  # starts, which a static musl program cannot do (#98).
+  build-app:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: Check the tag matches the crate version and the app's lock file
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG does not match Cargo.toml version $version" >&2; exit 1; }
+          [ "$(cat VERSION)" = "$version" ] || { echo "VERSION file does not match Cargo.toml" >&2; exit 1; }
+          locked="$(awk '$0 == "name = \"cmail\"" { getline; gsub(/^version = "|"$/, ""); print; exit }' desktop/Cargo.lock)"
+          [ "$locked" = "$version" ] || { echo "desktop/Cargo.lock has cmail $locked, not $version; run: cd desktop && cargo update -p cmail --offline" >&2; exit 1; }
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+          cargo --version
+      - name: Build
+        working-directory: desktop
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      # --version opens no window, so it runs without a display.
+      - name: Smoke test
+        if: matrix.target != 'x86_64-apple-darwin' || runner.arch == 'X64'
+        run: |
+          out="$(desktop/target/${{ matrix.target }}/release/cmail-app --version)"
+          echo "$out"
+          [ "$out" = "cmail-app ${TAG#v}" ] || { echo "expected cmail-app ${TAG#v}" >&2; exit 1; }
+      - name: Package
+        run: |
+          stage="$(mktemp -d)"
+          cp desktop/target/${{ matrix.target }}/release/cmail-app LICENSE README.md "$stage/"
+          tar -czf cmail-app-${{ matrix.target }}.tar.gz -C "$stage" cmail-app LICENSE README.md
+      - name: Upload archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cmail-app-${{ matrix.target }}
+          path: cmail-app-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  # Runs only when every build of both programs succeeded.
   publish:
-    needs: build
+    needs: [build, build-app]
     runs-on: ubuntu-latest
     permissions:
       contents: write

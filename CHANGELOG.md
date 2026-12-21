@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Each release publishes the desktop app beside the CLI:
+  `cmail-app-<target>.tar.gz` for Intel and ARM on macOS and Linux, listed in
+  `SHA256SUMS`. The Linux app is built with glibc, because the static musl
+  build of the CLI cannot load the graphics libraries the app needs. A failed
+  build of either program publishes nothing (#98).
+
 - `brew install luongnv89/tap/cmail` installs both programs: the `cmail` CLI
   and the `cmail-app` desktop app, so `cmail app` works after a Homebrew
   install. On macOS the formula also makes a signed `cmail-app.app` bundle in
