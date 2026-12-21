@@ -248,7 +248,8 @@ verifies its SHA-256 checksum, and installs it as `~/.local/bin/cmail`
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-**Homebrew** (macOS and Linux), which also installs shell completions:
+**Homebrew** (macOS and Linux), which installs both programs, `cmail` and the
+`cmail-app` desktop app, plus shell completions:
 
 ```bash
 brew install luongnv89/tap/cmail

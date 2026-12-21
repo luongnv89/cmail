@@ -262,7 +262,10 @@ through it and press Reload, then replace the "Not verified" cells.
 
 [`packaging/homebrew/cmail-trial.rb`](../packaging/homebrew/cmail-trial.rb) builds
 and installs the CLI and this window together. It is never published, and it is
-keg-only, so an installed `cmail` stays as it is. From the repository root:
+keg-only, so an installed `cmail` stays as it is. The released formula,
+[`packaging/homebrew/cmail.rb`](../packaging/homebrew/cmail.rb), now installs both
+programs the same way (#97), with the bundle named `cmail-app.app`. From the
+repository root:
 
 ```bash
 # Install

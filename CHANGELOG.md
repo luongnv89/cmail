@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `brew install luongnv89/tap/cmail` installs both programs: the `cmail` CLI
+  and the `cmail-app` desktop app, so `cmail app` works after a Homebrew
+  install. On macOS the formula also makes a signed `cmail-app.app` bundle in
+  its prefix; on Linux it depends on Homebrew's X11, Wayland and `mesa`
+  libraries, which the app loads. `brew test cmail` checks both programs, and
+  `brew upgrade cmail` from 0.7.0 adds the app (#97).
+
 - A follow-on question opens in its final place immediately, and its buttons
   accept a click without waiting for the dialog to settle: each question now
   has its own modal instead of inheriting the previous question's position

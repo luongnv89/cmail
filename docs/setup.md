@@ -38,7 +38,7 @@ The installer downloads the prebuilt cmail binary for your system, checks its SH
 `~/.local/bin` without sudo (set `CMAIL_BIN_DIR` to choose another directory). It never runs setup.
 Add the `export PATH` line to your shell profile to keep it.
 
-Use Homebrew? `brew install luongnv89/tap/cmail` installs cmail and its shell completions instead.
+Use Homebrew? `brew install luongnv89/tap/cmail` installs cmail, the cmail-app desktop app and the shell completions instead.
 
 Prefer to review the code first? Clone it and build that checkout (needs Rust and cargo; `cargo install --path .` works too):
 
