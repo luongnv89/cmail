@@ -157,7 +157,7 @@ esac
     }
 
     fn asked(window: &Harness<'_, Window>) -> Kind {
-        window.state().dialog.as_ref().map(|(question, _)| question.kind.clone()).expect("a question is open")
+        window.state().dialog.front().map(|(question, _)| question.kind.clone()).expect("a question is open")
     }
 
     /// Press a button of the open question once it stays in place: a long question that follows
@@ -194,7 +194,7 @@ esac
         reply(window, "Yes");
         assert_eq!(asked(window), Kind::TypePhrase { question: APPROVE.into(), phrase: "example.com".into() });
         // The price and the agreements are shown with the approval.
-        let (question, _) = window.state().dialog.as_ref().unwrap();
+        let (question, _) = window.state().dialog.front().unwrap();
         let quote = question.shown.last().unwrap();
         assert!(quote.contains(r#""price": "12.00""#) && quote.contains("https://example.com/terms"), "{quote}");
         match typed {
@@ -407,7 +407,7 @@ esac
         window.get_by_label(CHOOSE).focus();
         window.run();
         window.key_press(egui::Key::Enter);
-        settle_until(&mut window, |window| window.dialog.is_some());
+        settle_until(&mut window, |window| !window.dialog.is_empty());
         reply(&mut window, "Cancel");
         settle_until(&mut window, |window| !window.wizard.busy());
         window.get_by_label("No GoDaddy domain chosen: cancelled — no domain was chosen and nothing was bought");
@@ -519,7 +519,7 @@ esac
         press(&mut window, CONTINUE);
         reply(&mut window, "Yes");
         assert_eq!(asked(&window), Kind::Confirm("apply nameserver change".into()));
-        let (question, _) = window.state().dialog.as_ref().unwrap();
+        let (question, _) = window.state().dialog.front().unwrap();
         for line in [CURRENT, DESIRED] {
             assert!(question.shown.iter().any(|shown| shown == line), "{line}: {:?}", question.shown);
             assert!(shown(&window, line), "{line} is on screen");

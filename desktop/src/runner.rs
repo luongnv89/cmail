@@ -163,7 +163,7 @@ impl<T: Send + 'static> Operation<T> {
         let (send, messages) = channel();
         let shared = Arc::new(Shared::default());
         let dialogs =
-            Dialogs { messages: send, lines: Mutex::default(), shared: Arc::clone(&shared), window: window.clone() };
+            Asks { messages: send, lines: Mutex::default(), shared: Arc::clone(&shared), window: window.clone() };
         let tool_dirs = workers.tool_dirs.clone();
         let worker = std::thread::spawn(move || {
             let mut ctx = Context::new(&dialogs);
@@ -221,7 +221,7 @@ impl<T> Drop for Operation<T> {
 }
 
 /// The worker's side: [`Prompts`] that ask the window.
-struct Dialogs<T> {
+struct Asks<T> {
     messages: Sender<Message<T>>,
     /// Reported since the previous question.
     lines: Mutex<Vec<String>>,
@@ -229,7 +229,7 @@ struct Dialogs<T> {
     window: egui::Context,
 }
 
-impl<T> Dialogs<T> {
+impl<T> Asks<T> {
     /// Ask the window and wait for the answer; None once the window is gone.
     fn ask_window(&self, kind: Kind) -> Option<Answer> {
         let (reply, answer) = channel();
@@ -250,7 +250,7 @@ impl<T> Dialogs<T> {
 /// How often a wait checks whether the user stopped it.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
 
-impl<T: Send> Prompts for Dialogs<T> {
+impl<T: Send> Prompts for Asks<T> {
     fn confirm(&self, question: &str) -> bool {
         self.ask_window(Kind::Confirm(question.into())) == Some(Answer::Yes)
     }

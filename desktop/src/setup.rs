@@ -16,7 +16,7 @@
 //! the registrar of its file.
 
 use crate::godaddy::{self, CHOOSE};
-use crate::runner::{describe, Message, Operation, Question, Workers};
+use crate::runner::{describe, Message, Operation, Workers};
 use cmail::config::{self, Config, Overrides};
 use cmail::context::Context;
 use cmail::domains::{self, State};
@@ -191,11 +191,11 @@ impl Wizard {
     }
 
     /// Take what the operation in progress did once it ended; true when setup ran, so other screens
-    /// may show something old. A question it asks goes to the dialog.
-    pub fn finished(&mut self, dialog: &mut Option<(Question, String)>) -> bool {
+    /// may show something old. A question it asks joins the dialogs waiting.
+    pub fn finished(&mut self, dialog: &mut crate::Dialogs) -> bool {
         let ended = match self.running.as_ref().and_then(Operation::poll) {
             Some(Message::Ask(question)) => {
-                *dialog = Some((question, String::new()));
+                dialog.push_back((question, String::new()));
                 None
             }
             // Read once Done has arrived: the worker reported every line before it sent Done.
@@ -206,7 +206,7 @@ impl Wizard {
             }
             None => None,
         };
-        self.asking = dialog.is_some();
+        self.asking = !dialog.is_empty();
         let Some(ended) = ended else { return false };
         let outcome = ended.unwrap_or_else(|error| Outcome::Failed(describe(&error)));
         if let Outcome::Chosen(domain) = &outcome {
@@ -696,10 +696,10 @@ pub mod tests {
         ])
     }
 
-    /// The Setup screen as the app drives it, with its dialog, for the app's file at `config`.
+    /// The Setup screen as the app drives it, with its dialogs, for the app's file at `config`.
     pub struct Window {
         pub wizard: Wizard,
-        pub dialog: Option<(Question, String)>,
+        pub dialog: crate::Dialogs,
         pub workers: Workers,
         config: PathBuf,
         requests: Log<(String, String)>,
@@ -719,7 +719,7 @@ pub mod tests {
         std::env::set_var("CMAIL_CF_API", url);
         let window = Window {
             wizard: Wizard::default(),
-            dialog: None,
+            dialog: crate::Dialogs::new(),
             workers,
             config: config.to_path_buf(),
             requests,
@@ -731,12 +731,12 @@ pub mod tests {
                 if let Some(action) = view(ui, &mut window.wizard, &window.config) {
                     window.wizard.start(&window.workers, ui.ctx(), action);
                 }
-                let answer = match &mut window.dialog {
+                let answer = match window.dialog.front_mut() {
                     Some((question, typed)) => crate::dialog(ui.ctx(), &question.shown, &question.kind, typed),
                     None => None,
                 };
                 if let Some(answer) = answer {
-                    if let Some((question, _)) = window.dialog.take() {
+                    if let Some((question, _)) = window.dialog.pop_front() {
                         question.answer(answer);
                     }
                 }
@@ -768,7 +768,7 @@ pub mod tests {
         window.get_by_label(button).scroll_to_me();
         window.run();
         window.get_by_label(button).click();
-        settle_until(window, |window| window.dialog.is_some() || !window.wizard.busy());
+        settle_until(window, |window| !window.dialog.is_empty() || !window.wizard.busy());
     }
 
     pub fn type_into(window: &mut Harness<'_, Window>, role: Role, label: &str, text: &str) {
@@ -1262,7 +1262,7 @@ pub mod tests {
             window.run();
             press(&mut window, START);
             window.get_by_label(problem);
-            assert!(window.state().dialog.is_none(), "{problem}");
+            assert!(window.state().dialog.is_empty(), "{problem}");
             assert_eq!(window.get_by_role_and_label(Role::TextInput, "Domain").value().as_deref(), Some(domain));
             let typed = window.get_by_role_and_label(Role::TextInput, "Addresses to create, separated by commas");
             assert_eq!(typed.value().as_deref(), Some(addresses));
@@ -1283,7 +1283,7 @@ pub mod tests {
         for button in [PREVIEW, CONTINUE] {
             press(&mut window, button);
             window.get_by_label(TOKEN_NEEDED);
-            assert!(window.state().dialog.is_none(), "{button}");
+            assert!(window.state().dialog.is_empty(), "{button}");
         }
         assert_eq!(requests(&window), Vec::new());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
@@ -1339,7 +1339,7 @@ pub mod tests {
         window.get_by_label(START).focus();
         window.run();
         window.key_press(egui::Key::Enter);
-        settle_until(&mut window, |window| window.dialog.is_some());
+        settle_until(&mut window, |window| !window.dialog.is_empty());
         window.run();
         assert!(window.get_by_label("No").is_focused(), "the question keeps its default");
         window.get_by_label("Yes").click();
