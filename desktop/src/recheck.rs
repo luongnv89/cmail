@@ -9,6 +9,8 @@
 //!
 //! A zone seen pending or initializing and then active is announced in a banner above every screen,
 //! which a screen reader reads out, and the Domains screen shows its new row without loading again.
+//! A domain whose setup finished in the app is the exception: the setup announced its activation
+//! itself, so its notice is dropped and it is not announced again.
 //! Every request is a read. What was seen is kept in memory only: a domain that became active while
 //! the app was closed shows as active, without a banner.
 
@@ -43,6 +45,9 @@ pub struct Recheck {
     running: Option<Operation<Vec<(PathBuf, Row)>>>,
     /// Shown until dismissed, oldest first.
     notices: Vec<Notice>,
+    /// Domains whose setup finished in the app: the setup announced their activation itself, so
+    /// the first read that sees one active forgets it, without a notice.
+    set_up: HashSet<String>,
     /// Dismiss had the keyboard focus when pressed: the next frame gives it to the screen below.
     refocus: bool,
 }
@@ -50,7 +55,14 @@ pub struct Recheck {
 impl Recheck {
     /// The first read starts at once.
     pub fn new() -> Recheck {
-        Recheck { next: Some(Instant::now()), seen: HashMap::new(), running: None, notices: Vec::new(), refocus: false }
+        Recheck {
+            next: Some(Instant::now()),
+            seen: HashMap::new(),
+            running: None,
+            notices: Vec::new(),
+            set_up: HashSet::new(),
+            refocus: false,
+        }
     }
 
     /// Read again at the next frame, such as after setup changed a file. Settled zones are forgotten,
@@ -64,6 +76,14 @@ impl Recheck {
     /// Stop: the read in progress is dropped, and no other starts until [`Recheck::due`].
     pub fn stop(&mut self) {
         (self.running, self.next) = (None, None);
+    }
+
+    /// Forget `domain`: its setup finished in the app, so the banner drops its notice and the
+    /// first read that sees its zone active treats it as first sight, without announcing it
+    /// again. Other domains keep their notices.
+    pub fn setup_finished(&mut self, domain: &str) {
+        self.notices.retain(|notice| notice.domain != domain);
+        self.set_up.insert(domain.to_string());
     }
 
     /// Take the read that ended, and show its rows in `overview` when the Domains screen has loaded;
@@ -120,7 +140,13 @@ impl Recheck {
             let Lookup::Found(status) = &row.zone else { continue };
             let before = self.seen.insert(path.clone(), status.clone());
             let waited = before.is_some_and(|before| Activation::of(&before) == Activation::Waiting);
-            if waited && Activation::of(status) == Activation::Active {
+            let active = Activation::of(status) == Activation::Active;
+            // A domain set up in the app was announced by that setup itself: the first read that
+            // sees its zone active forgets it, without a notice.
+            if active && self.set_up.remove(&row.domain) {
+                continue;
+            }
+            if waited && active {
                 let routing = matches!(row.routing, Lookup::Found(Routing { enabled: true, .. }));
                 let unfinished = row.setup != Setup::Ready || !routing;
                 self.notices.retain(|notice| notice.domain != row.domain);
@@ -508,6 +534,63 @@ mod tests {
 
     fn notice(domain: &str, unfinished: bool) -> Notice {
         Notice { domain: domain.into(), unfinished }
+    }
+
+    #[test]
+    fn a_domain_set_up_in_the_app_loses_its_notice() {
+        let mut recheck = Recheck::new();
+        recheck.notices = vec![notice("a.example", true), notice("b.example", false)];
+        recheck.setup_finished("a.example");
+        assert_eq!(recheck.notices, [notice("b.example", false)], "only the set-up domain's notice goes");
+        recheck.setup_finished("nobody.example");
+        assert_eq!(recheck.notices, [notice("b.example", false)], "an unknown domain changes nothing");
+    }
+
+    #[test]
+    fn a_domain_set_up_in_the_app_is_not_announced_again() {
+        let mut recheck = Recheck::new();
+        let ready = |domain, status| row(domain, Setup::Ready, found(status), true);
+        // While its setup runs, the recheck reads the domain's zone as pending.
+        recheck.settle(read(&[("a", row("a.example", Setup::Incomplete, found("pending"), false))]));
+        // Its setup finishes in the app, and the read after it sees the zone active.
+        recheck.setup_finished("a.example");
+        recheck.due();
+        recheck.settle(read(&[("a", ready("a.example", "active"))]));
+        assert_eq!(recheck.notices, [], "the activation the setup announced itself is not repeated");
+        // One shot: a zone that waits again and then activates is announced.
+        recheck.settle(read(&[("a", ready("a.example", "pending"))]));
+        recheck.settle(read(&[("a", ready("a.example", "active"))]));
+        assert_eq!(recheck.notices, [notice("a.example", false)], "a later activation is announced");
+    }
+
+    #[test]
+    fn after_setup_forgets_the_domain_whose_setup_finished() {
+        let _environment = environment();
+        let (url, _, _) = crate::runner::tests::recording(std::collections::HashMap::new());
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n");
+        let ctx = egui::Context::default();
+        let mut app = crate::App::new(&ctx, config, Workers::default(), None, crate::Outcome::default());
+        // Mid-setup the recheck saw the zone pending, then active before email routing was on, and
+        // another domain's activation was announced.
+        app.recheck.settle(read(&[("a", row("example.com", Setup::Incomplete, found("pending"), false))]));
+        app.recheck.settle(read(&[("a", row("example.com", Setup::Incomplete, found("active"), false))]));
+        app.recheck.settle(read(&[("b", row("other.example", Setup::Ready, found("pending"), true))]));
+        app.recheck.settle(read(&[("b", row("other.example", Setup::Ready, found("active"), true))]));
+        assert_eq!(app.recheck.notices, [notice("example.com", true), notice("other.example", false)]);
+        // The setup of example.com finished in the app; a setup that stopped sets up nothing.
+        crate::setup::tests::finished_setup(&mut app.setup, "example.com");
+        app.after_setup(&ctx);
+        assert_eq!(app.recheck.notices, [notice("other.example", false)], "no stale continue-setup notice remains");
+        // The reads after setup see the zone wait and then activate: not announced again.
+        app.recheck.settle(read(&[("a", row("example.com", Setup::Ready, found("pending"), true))]));
+        app.recheck.settle(read(&[("a", row("example.com", Setup::Ready, found("active"), true))]));
+        assert_eq!(
+            app.recheck.notices,
+            [notice("other.example", false)],
+            "the activation the setup announced itself is not repeated"
+        );
     }
 
     #[test]

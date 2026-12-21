@@ -323,7 +323,9 @@ impl App {
     }
 
     /// Setup changed a file and Cloudflare: the addresses load again now, the other screens when
-    /// next shown. A load in progress is left to end.
+    /// next shown. A load in progress is left to end. A domain whose setup finished no longer needs
+    /// the banner's notice telling the user to continue its setup, and its activation is not
+    /// announced again.
     fn after_setup(&mut self, ctx: &egui::Context) {
         if self.loading.is_none() && !self.panel.busy() {
             self.load(ctx);
@@ -345,6 +347,11 @@ impl App {
             self.send_as = None; // its steps name the settings
         }
         self.sending.forget_plan();
+        // A domain set up here was announced by the setup itself: the banner drops its notice and
+        // does not announce its activation again.
+        if let Some(domain) = self.setup.finished_domain() {
+            self.recheck.setup_finished(domain);
+        }
         self.recheck.due();
     }
 
