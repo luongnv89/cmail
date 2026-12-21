@@ -261,6 +261,80 @@ if grep -q 'lacks' "$TMP/out"; then fail 'no warning when libraries exist'; fi
 rm -f "$TMP/fake/ldconfig"
 pass 'missing Linux libraries keep the CLI and name what the app needs'
 
+# Warning branches of the app steps: each keeps the CLI and installs no app.
+cp "$RELEASE/cmail-app-$APP_NATIVE.tar.gz" "$TMP/app.tar.gz"
+cp "$RELEASE/SHA256SUMS" "$TMP/app-sums"
+# Serve $1 as the native app archive, packed under the name $2, with a matching SHA256SUMS line.
+serve_app() {
+  rm -rf "$TMP/bad-app"; mkdir -p "$TMP/bad-app"
+  cp "$1" "$TMP/bad-app/$2"; chmod 755 "$TMP/bad-app/$2"
+  tar -czf "$RELEASE/cmail-app-$APP_NATIVE.tar.gz" -C "$TMP/bad-app" "$2"
+  awk -v name="cmail-app-$APP_NATIVE.tar.gz" -v hash="$(sum "$RELEASE/cmail-app-$APP_NATIVE.tar.gz")" \
+    '$2 == name { $1 = hash } { print }' "$TMP/app-sums" > "$RELEASE/SHA256SUMS"
+}
+restore_app() { cp "$TMP/app.tar.gz" "$RELEASE/cmail-app-$APP_NATIVE.tar.gz"; cp "$TMP/app-sums" "$RELEASE/SHA256SUMS"; }
+# $1: case name, $2: extended regex the warning must match.
+app_skipped() {
+  [ -x "$installed" ] || fail "$1: cmail installed"
+  [ ! -e "$installed_app" ] || fail "$1: app installed"
+  grep -Eq "$2" "$TMP/out" || fail "$1: message"
+  [ "$(tail -n 1 "$TMP/out")" = '[ OK ]  Installation complete!' ] || fail "$1: last line"
+}
+
+fresh
+rm -f "$RELEASE/cmail-app-$APP_NATIVE.tar.gz"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'app download failure keeps the CLI'
+restore_app
+app_skipped 'app download failure' "download failed: $URL/cmail-app-$APP_NATIVE.tar.gz; the desktop app was not installed"
+pass 'an app listed in SHA256SUMS but not served keeps the CLI'
+
+fresh
+printf '#!/bin/sh\necho unrelated\n' > "$TMP/other"
+serve_app "$TMP/other" other
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'archive without cmail-app keeps the CLI'
+restore_app
+app_skipped 'archive without cmail-app' "cmail-app-$APP_NATIVE.tar.gz does not contain a cmail-app binary"
+pass 'an app archive without cmail-app keeps the CLI'
+
+fresh
+printf '#!/bin/sh\n# Usage: cmail-app [--config FILE]\nexit 1\n' > "$TMP/broken-app"
+serve_app "$TMP/broken-app" cmail-app
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'app that does not run keeps the CLI'
+app_skipped 'app that does not run' 'the desktop app does not run on this machine'
+printf '#!/bin/sh\n# Usage: cmail-app [--config FILE]\necho other 1.0\n' > "$TMP/broken-app"
+serve_app "$TMP/broken-app" cmail-app
+fresh
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'unexpected app keeps the CLI'
+restore_app
+app_skipped 'unexpected app' "unexpected desktop app binary \(it printed 'other 1.0'\)"
+pass 'an app whose --version fails or is wrong keeps the CLI'
+
+fresh
+mkdir -p "$TMP/home/.local/bin"
+ln -s /bin/sh "$installed_app"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'cmail-app symlink keeps the CLI'
+[ -L "$installed_app" ] && [ "$(readlink "$installed_app")" = /bin/sh ] || fail 'cmail-app symlink changed'
+[ -x "$installed" ] || fail 'cmail-app symlink still installs cmail'
+grep -q "$installed_app is a symlink (another package manager?); the desktop app was not installed" "$TMP/out" \
+  || fail 'cmail-app symlink message'
+pass 'a symlink at cmail-app is never replaced'
+
+# Linux without ldconfig: the installer cannot check and lists the packages.
+# install.sh also looks in /sbin and /usr/sbin, so this needs a host without them.
+if [ -z "$(PATH="$TMP/fake:$PATH" command -v ldconfig 2>/dev/null || true)" ] \
+  && [ ! -x /sbin/ldconfig ] && [ ! -x /usr/sbin/ldconfig ]; then
+  fresh
+  printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n' > "$TMP/fake/uname"
+  TEST_PATH="$TMP/fake:$PATH" run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'linux install without ldconfig'
+  "$installed" --version >/dev/null || fail 'linux CLI installed without ldconfig'
+  grep -q "Could not check the desktop app's graphics libraries; on Ubuntu or Debian it needs: libx11-6 libx11-xcb1" "$TMP/out" \
+    || fail 'could-not-check note names the packages'
+  [ "$(tail -n 1 "$TMP/out")" = '[ OK ]  Installation complete!' ] || fail 'no-ldconfig last line'
+  pass 'Linux without ldconfig says it could not check and names the packages'
+else
+  printf 'SKIP: an ldconfig is on this host, so the no-ldconfig case cannot run\n'
+fi
+
 fresh
 run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --help || fail 'help'
 grep -q 'bash install.sh --local' "$TMP/out" || fail 'help mentions --local'
