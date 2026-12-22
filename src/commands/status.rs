@@ -3,7 +3,7 @@
 use crate::cloudflare::{describe_targets, Cf};
 use crate::config::{Config, Source};
 use crate::context::Context;
-use crate::error::{config_error, Result};
+use crate::error::{config_error, Problem, Result, Step};
 use crate::output::{envelope, record};
 use crate::style::{
     self, boxed, clean, col, grid, span, stack, status as mark, wrap_col, Level, Line, Mode, Record, Role,
@@ -11,7 +11,7 @@ use crate::style::{
 use crate::ui::Ui;
 use serde_json::Value;
 
-fn load(source: Source, ui: &Ui, missing: &str) -> Result<(Config, Cf)> {
+fn load(source: Source, ui: &Ui, missing: impl Into<Problem>) -> Result<(Config, Cf)> {
     let overrides = source.overrides();
     let config = Config::load(source.path, &overrides)?;
     if config.get("DOMAIN").is_empty() || config.get("CLOUDFLARE_API_TOKEN").is_empty() {
@@ -44,8 +44,8 @@ fn cell(role: Role, value: &str) -> Line {
 }
 
 pub fn status(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
-    let missing = format!("DOMAIN and CLOUDFLARE_API_TOKEN are required; run {} setup", ui.options.program);
-    let (config, cf) = load(source, ui, &missing)?;
+    let missing = Problem::new("DOMAIN and CLOUDFLARE_API_TOKEN are required").next("; ", "run ").step(Step::Setup);
+    let (config, cf) = load(source, ui, missing)?;
     let zone = cf.zone_id_for_domain(ctx, &config)?;
     let data = cf.status_data(ctx, &zone, config.get("DOMAIN"))?;
     if ui.options.json {

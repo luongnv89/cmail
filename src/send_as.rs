@@ -3,6 +3,7 @@
 use crate::config::{Config, Source};
 use crate::context::Context;
 use crate::error::{config_error, Problem, Result, Step};
+use crate::program::Program;
 
 /// The title `cmail send-as` shows above the guide.
 pub const TITLE: &str = "Send FROM your custom address (optional, manual, ~5 min)";
@@ -15,7 +16,7 @@ pub const LINKS: [&str; 2] =
 pub struct SendAs {
     config: Config,
     /// How the guide names this program.
-    cmail: String,
+    cmail: Program,
 }
 
 /// Items under a heading, such as what to do when a step is blocked.
@@ -95,8 +96,8 @@ impl SendAs {
 
     /// How the guide names this program: `cmail` unless the caller passes another name, such as
     /// `cmail --domain example.com`, so a command run as printed is for the same domain.
-    pub fn with_cmail(mut self, cmail: &str) -> SendAs {
-        self.cmail = cmail.to_string();
+    pub fn with_cmail(mut self, cmail: impl Into<Program>) -> SendAs {
+        self.cmail = cmail.into();
         self
     }
 

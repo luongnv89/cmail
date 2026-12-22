@@ -40,7 +40,7 @@ impl Prompts for Ui {
 
     fn progress(&self, event: Progress<'_>) {
         // Lines that can name a next step are worded here, as errors are in `Ui::report`.
-        let worded = |problem: &Problem| problem.sentence(&Commands(&self.options.program));
+        let worded = |problem: &Problem| Commands(&self.options.program).sentence(problem);
         match event {
             Progress::Step { title, place: Some((n, total)) } => self.step_of(n, total, title),
             Progress::Step { title, place: None } => self.step(title),

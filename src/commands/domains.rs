@@ -68,7 +68,7 @@ fn list(ui: &Ui, default: &Path) -> Result<()> {
 
 /// What is wrong with a file; empty when it is ready.
 fn message(entry: &Entry) -> String {
-    entry.problem.as_ref().map(|problem| problem.sentence(&Commands("cmail"))).unwrap_or_default()
+    entry.problem.as_ref().map(|problem| problem.sentence(&Commands(&"cmail".into()))).unwrap_or_default()
 }
 
 fn render(mode: &Mode, entries: &[Entry], home: &str) -> String {

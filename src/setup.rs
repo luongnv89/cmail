@@ -11,6 +11,7 @@ use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::find_tool;
 use crate::godaddy::{self, normalize_nameservers, Io};
 use crate::output::{check, Check};
+use crate::program::Program;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ pub struct Setup {
     /// Values given for this run, which it saves.
     overrides: Overrides,
     /// How commands to run next name this program.
-    cmail: String,
+    cmail: Program,
 }
 
 /// Why a run stopped before the end.
@@ -56,8 +57,8 @@ impl Setup {
 
     /// How commands to run next name this program: `cmail` unless the caller passes another name, such as
     /// `cmail --domain example.com`, so a command run as printed is for the same domain.
-    pub fn with_cmail(mut self, cmail: &str) -> Setup {
-        self.cmail = cmail.to_string();
+    pub fn with_cmail(mut self, cmail: impl Into<Program>) -> Setup {
+        self.cmail = cmail.into();
         self
     }
 
@@ -545,7 +546,7 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
             };
             match accounts.len() {
                 0 => {
-                    account_recovery(ctx, domain, cf.cmail(), cf.is_unconfigured());
+                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first().as_deref());
                     return die("no Cloudflare account visible to token — no zone created or nameservers changed");
                 }
                 1 => {}
@@ -558,7 +559,7 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
                         })
                         .collect();
                     ctx.text(&listed);
-                    account_recovery(ctx, domain, cf.cmail(), cf.is_unconfigured());
+                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first().as_deref());
                     return die("set CF_ACCOUNT_ID to the intended account — no zone created or nameservers changed");
                 }
             }

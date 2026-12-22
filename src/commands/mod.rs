@@ -15,13 +15,14 @@ use crate::config::{self, Config, Overrides, Place, Source};
 use crate::context::Context;
 use crate::error::{config_error, Problem, Result};
 use crate::ui::Ui;
+use cmail::program::Program;
 use std::path::{Path, PathBuf};
 
 /// The configuration file and domain of this run, and how messages name this program, so that a command
-/// they suggest is for the same domain. In the split layout they name it with --domain. For single files
-/// they repeat --config for a domain's own file, because the same command without it would use the default
-/// file; a file the user chose is repeated only by forward.
-pub fn select(cli: &cli::Cli) -> (Source, String) {
+/// they suggest is for the same file and domain. In the split layout they name the domain with --domain. For
+/// single files they name the file with --config, unless the command finds it without, and the domain only
+/// if the file is not for it.
+pub fn select(cli: &cli::Cli) -> (Source, Program) {
     let Global { config: chosen, domain, .. } = &cli.global;
     if let Some(Command::Domains { .. }) = &cli.command {
         return (config::default_path().into(), "cmail".into()); // it manages the files there, whatever file is chosen
@@ -35,20 +36,40 @@ pub fn select(cli: &cli::Cli) -> (Source, String) {
     if let Ok(place @ Place::Split { .. }) = source.place() {
         // Without a valid domain, `DOMAIN` is for the user to fill in.
         let domain = split_domain(cli.command.as_ref(), &source, &place).unwrap_or_else(|| "DOMAIN".into());
-        return (source, format!("{} --domain {domain}", without_domain(chosen)));
+        return (source, format!("{} --domain {domain}", without_domain(chosen)).into());
     }
-    let path = &source.path;
-    let program = match (&cli.command, chosen) {
-        (Some(Command::Forward(_)), Some(_)) => without_domain(chosen),
-        (_, None) if domain.is_some() && config::is_own_file(path) => without_domain(Some(&path.display().to_string())),
+    let program = single_file(cli.command.as_ref(), chosen, &source);
+    (source, program)
+}
+
+/// How messages name this program for a run on a single file.
+fn single_file(command: Option<&Command>, chosen: Option<&str>, source: &Source) -> Program {
+    let (path, domain) = (&source.path, source.domain.as_deref());
+    // The file that a command finds without --config.
+    let found = match domain {
+        Some(domain) if !config::is_chosen(None) => config::home_path(domain),
+        _ => config::resolve_path(None),
+    };
+    let own = domain.is_some() && config::is_own_file(path);
+    let name = match chosen {
+        Some(_) if found != *path || matches!(command, Some(Command::Forward(_))) => without_domain(chosen),
+        None if own => without_domain(Some(&path.display().to_string())),
         _ => "cmail".into(),
     };
-    (source, program)
+    if domain.is_none() && *path == config::default_path() {
+        return name.into(); // nothing to add, whatever is in it
+    }
+    let stands_in = chosen.is_none() && found != *path;
+    Program::for_file(name, path.clone(), domain, stands_in.then_some(found))
 }
 
 /// How messages name this program with the file `chosen`, if any, and no domain.
 fn without_domain(chosen: Option<&str>) -> String {
-    chosen.map_or("cmail".into(), |path| format!("cmail --config {}", cmail::forward::quoted(path)))
+    match chosen {
+        None => "cmail".into(),
+        Some(path) if path.starts_with('-') => format!("cmail --config={}", cmail::forward::quoted(path)),
+        Some(path) => format!("cmail --config {}", cmail::forward::quoted(path)),
+    }
 }
 
 /// The domain that suggested commands name in the split layout; `None` when the run has none that is valid.
@@ -116,7 +137,7 @@ fn file_note(path: &Path, domain: &str) -> Option<String> {
         format!("{domain} gets its own configuration file; {default} is not changed")
     } else {
         let home = home.display();
-        format!("{domain} has no configuration file yet, so this preview uses {default}; cmail setup creates {home} and asks for the inbox and token")
+        format!("{domain} has no configuration file yet, so this preview uses {default}; cmail --domain {domain} setup creates {home} and asks for the inbox and token")
     })
 }
 
@@ -175,7 +196,7 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Sourc
         Command::Setup(args) => {
             let chosen = config::is_chosen(invocation.cli.global.config.as_deref());
             let file_note = path.domain.as_deref().filter(|_| !chosen).and_then(|domain| file_note(&path.path, domain));
-            setup::setup(ctx, ui, path, file_note, args)
+            setup::setup(ctx, ui, path, invocation.cli.global.config.is_some(), file_note, args)
         }
         Command::Status => status::status(ctx, ui, path),
         Command::List => status::list(ctx, ui, path),

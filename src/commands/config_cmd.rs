@@ -35,7 +35,7 @@ fn init(ui: &Ui, source: &Source) -> Result<()> {
     }
     let setup = match &source.domain {
         _ if matches!(place, Place::Split { .. }) => format!("{} setup", ui.options.program),
-        None => "cmail setup".into(),
+        None => format!("{} setup", ui.options.program),
         Some(domain) if config::home_path(domain) == source.path => {
             format!("cmail setup --domain {}", domain.to_ascii_lowercase())
         }

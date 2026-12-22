@@ -25,6 +25,9 @@ pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, chosen: Option<&str>, 
                     format!("Run {} config init.", without_domain(chosen))
                 }
                 (Ok(Place::Split { .. }), _) => format!("Run {} config init.", ui.options.program),
+                _ if chosen.is_some() && !ui.options.program.is_bare() => {
+                    format!("Run {} config init.", ui.options.program)
+                }
                 (_, Some(domain)) => format!("Run cmail config init --domain {}.", domain.to_ascii_lowercase()),
                 (_, None) => "Run cmail config init.".into(),
             },

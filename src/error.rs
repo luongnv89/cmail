@@ -179,6 +179,17 @@ impl Problem {
         self
     }
 
+    /// Whether the next step is to change a setting to a value the user has.
+    pub fn sets(&self) -> bool {
+        self.next.iter().any(|part| matches!(part, Part::Step(Step::Set(_))))
+    }
+
+    /// The same problem when no setting can be saved yet, because of `why`: the next step is setup.
+    pub fn setup_first(&self, why: &str) -> Problem {
+        let problem = Problem { input: self.input, ..Problem::new(format!("{}, and {why}", self.message)) };
+        problem.next(" — ", "run ").step(Step::Setup).and(" first")
+    }
+
     /// Say first what this is about, such as one of several files.
     pub fn about(mut self, what: impl fmt::Display) -> Problem {
         let what = format!("{what}: ");

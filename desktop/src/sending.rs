@@ -133,13 +133,13 @@ pub fn cron(cmail: &str, path: &Path, message: &Message) -> std::result::Result<
 
 /// The read-only plan for `dmarc`, as `cmail sending enable --dry-run --dmarc NAME` makes it.
 pub(crate) fn plan(ctx: &Context<'_>, path: PathBuf, dmarc: Dmarc) -> Result<Plan> {
-    Enable::load(path.clone(), dmarc)?.with_cmail(&program(&path)).plan(ctx)
+    Enable::load(path.clone(), dmarc)?.with_cmail(program(&path)).plan(ctx)
 }
 
 /// Onboard the domain as `cmail sending enable --dmarc NAME` does, then make the plan again. An
 /// error when nothing was enabled.
 pub(crate) fn enable(ctx: &Context<'_>, path: PathBuf, dmarc: Dmarc) -> Result<Result<Plan>> {
-    Enable::load(path.clone(), dmarc)?.with_cmail(&program(&path)).run_in(ctx)?;
+    Enable::load(path.clone(), dmarc)?.with_cmail(program(&path)).run_in(ctx)?;
     Ok(plan(ctx, path, dmarc))
 }
 
@@ -147,7 +147,7 @@ pub(crate) fn enable(ctx: &Context<'_>, path: PathBuf, dmarc: Dmarc) -> Result<R
 pub(crate) fn notify(ctx: &Context<'_>, path: PathBuf, message: Message) -> Result<(Sent, String)> {
     let [(_, subject), (_, to), (_, from)] = message.given();
     let options = Options::new(subject, to, from)?;
-    let notify = Notify::load(path.clone(), options, message.text)?.with_cmail(&program(&path));
+    let notify = Notify::load(path.clone(), options, message.text)?.with_cmail(program(&path));
     let sent = notify.run_in(ctx)?;
     Ok((sent, notify.recipient().to_string()))
 }

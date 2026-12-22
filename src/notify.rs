@@ -7,10 +7,11 @@
 //! `Options::new` checks what the user chose, `Notify::load` adds the text and the configuration, and
 //! `Notify::run_in` sends, so a program can read the text in between (the command line reads stdin).
 
-use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
+use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, setup_first, Cf, ListError};
 use crate::config::{self, Config, Source};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Input, Problem, Result, Step};
+use crate::program::Program;
 use crate::sending::{add_domain_first, failure_text, find, require_sending_token};
 use serde_json::{json, Value};
 
@@ -79,8 +80,8 @@ pub struct Notify {
     to: String,
     subject: String,
     text: String,
-    /// How hints name this program: `cmail`, or such as `cmail --domain example.com`.
-    cmail: String,
+    /// How hints name this program.
+    cmail: Program,
 }
 
 /// Cloudflare's answer for a message it delivered or queued.
@@ -115,8 +116,8 @@ impl Notify {
 
     /// How hints name this program: `cmail` unless the caller passes another name, such as
     /// `cmail --domain example.com`, so a hint run as printed is for the same domain.
-    pub fn with_cmail(mut self, cmail: &str) -> Notify {
-        self.cmail = cmail.to_string();
+    pub fn with_cmail(mut self, cmail: impl Into<Program>) -> Notify {
+        self.cmail = cmail.into();
         self
     }
 
@@ -161,7 +162,8 @@ impl Notify {
             )),
         }
 
-        let unconfigured = config.is_unconfigured();
+        let first = setup_first(config.is_unconfigured(), domain, cmail);
+        let first = first.as_deref();
         let mut sending = Cf::sending(config)?;
         sending.set_cmail(cmail);
         let onboarding = onboarding(ctx, &sending, zone.as_deref(), domain)?;
@@ -170,11 +172,11 @@ impl Notify {
         let response = match sending.call(ctx, "POST", &path, Some(&payload), None)? {
             Ok(response) => response,
             Err(error) => {
-                match send_hint(error.status, &error.codes, &error.detail, domain, to, cmail, unconfigured) {
+                match send_hint(error.status, &error.codes, &error.detail, domain, to, cmail, first) {
                     Some(hint) => ctx.warn(&hint),
                     // Only an answer cmail has no documented hint for can mean "not onboarded".
                     None => {
-                        ctx.warn(sending_hint(error.status, &error.codes, domain, cmail, unconfigured));
+                        ctx.warn(sending_hint(error.status, &error.codes, domain, cmail, first));
                         if onboarding == Onboarding::Missing && matches!(error.status, 403 | 404) {
                             ctx.warn(format!("onboard first: {cmail} sending enable"));
                         }

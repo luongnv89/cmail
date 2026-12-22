@@ -6,8 +6,9 @@ use crate::context::Context;
 use crate::error::{usage, Result};
 use crate::term;
 use cmail::forward::{Action, Forward, Request};
+use cmail::program::Program;
 
-pub fn forward(ctx: &Context<'_>, source: Source, args: &ForwardArgs, cmail: &str) -> Result<()> {
+pub fn forward(ctx: &Context<'_>, source: Source, args: &ForwardArgs, cmail: &Program) -> Result<()> {
     let action = match (&args.destination, &args.save) {
         (Some(new), _) => Action::Destination(new.clone()),
         (None, Some(inbox)) => Action::Save(inbox.clone()),

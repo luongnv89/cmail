@@ -17,8 +17,8 @@ pub fn notify(ctx: &Context<'_>, ui: &Ui, source: Source, args: &NotifyArgs) -> 
     // Arguments first (exit 2), then the body (exit 3), then configuration (exit 3):
     // each refusal comes before any provider request.
     if args.stdin && term::stdin_is_tty() {
-        let cmail = &ui.options.program;
-        return usage(format!("--stdin needs piped input, such as: echo done | {cmail} notify --stdin"));
+        let command = ui.whole(&format!("echo done | {} notify --stdin", ui.options.program));
+        return usage(format!("--stdin needs piped input, such as: {command}"));
     }
     let options = Options::new(args.subject.clone(), args.to.clone(), args.from.clone())?;
     let text = match &args.message {
