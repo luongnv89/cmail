@@ -8,9 +8,27 @@ use crate::output::{checks_json, checks_text, envelope, Check};
 use crate::style::{self, span, Line, Mode, Role};
 use crate::term;
 use crate::wording::Commands;
+use cmail::error::{Input, Step, Words};
+use cmail::program::Program;
 use serde_json::json;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
+
+/// Stands for a space at which [`Ui::wrapped`] does not break a line. No text has this character.
+const UNBROKEN: char = '\u{e000}';
+
+/// The words of [`Commands`], each command kept on one line.
+struct Whole<'a>(&'a Ui);
+
+impl Words for Whole<'_> {
+    fn step(&self, step: &Step) -> String {
+        self.0.whole(&Commands(&self.0.options.program).step(step))
+    }
+
+    fn input(&self, input: Input) -> String {
+        Commands(&self.0.options.program).input(input)
+    }
+}
 
 #[derive(Debug)]
 pub struct Options {
@@ -20,8 +38,8 @@ pub struct Options {
     pub no_browser: bool,
     /// `cmail config set`, for usage hints.
     pub command: String,
-    /// How errors name this program: `cmail`, or `cmail --config FILE`.
-    pub program: String,
+    /// How messages name this program.
+    pub program: Program,
     /// stderr and stdout are decided separately: stdout may be piped while stderr is a terminal.
     pub err: Mode,
     pub out: Mode,
@@ -107,7 +125,23 @@ impl Ui {
         if self.options.json {
             self.print(&envelope(command, json!({"checks": checks_json(checks)})));
         } else {
-            self.print(&checks_text(&self.options.out, title, checks, None));
+            self.print_check_list(title, checks);
+        }
+    }
+
+    /// The checks for a reader. In a box a long command can be broken over several lines, so one that names
+    /// its file or domain is also printed below it as it must be run.
+    pub fn print_check_list(&self, title: &str, checks: &[Check]) {
+        let Options { out, program, .. } = &self.options;
+        let list = checks_text(out, title, checks, None);
+        self.print(&list);
+        if !out.styled || !program.is_unbroken() {
+            return;
+        }
+        let names = |next: &str| next.contains(" --config") || next.contains(" --domain");
+        let broken = |c: &&Check| names(&c.next) && !list.contains(&c.next);
+        for check in checks.iter().filter(broken) {
+            self.print(&format!("{}: {}", check.name, check.next));
         }
     }
 
@@ -169,14 +203,14 @@ impl Ui {
     fn wrapped(&self, text: &str, indent: usize) -> String {
         let c = &self.options;
         if !c.err.styled {
-            return text.to_string();
+            return text.replace(UNBROKEN, " ");
         }
         // Too little room beside the prefix: continue at the left edge instead.
         let indent = if c.err.width.saturating_sub(indent) < 16 { 0 } else { indent };
         let room = c.err.width.saturating_sub(indent).max(1);
         // Words (URLs, paths, commands) stay whole so they can be copied.
         let lines: Vec<String> = text.split('\n').flat_map(|part| style::wrap_words(part, room)).collect();
-        lines.join(&format!("\n{}", " ".repeat(indent)))
+        lines.join(&format!("\n{}", " ".repeat(indent))).replace(UNBROKEN, " ")
     }
 
     fn mark(&self, role: Role, glyph: &str) -> String {
@@ -322,7 +356,21 @@ impl Ui {
 
     /// A failure and its next step in the words of the command line.
     fn worded(&self, problem: &Problem) -> String {
-        problem.sentence(&Commands(&self.options.program))
+        Commands(&self.options.program).sentence(problem)
+    }
+
+    /// [`Ui::worded`] for [`Ui::wrapped`], which then keeps each command on one line.
+    fn worded_whole(&self, problem: &Problem) -> String {
+        Commands(&self.options.program).sentence_in(&Whole(self), problem)
+    }
+
+    /// `command` so that a wrapped error keeps it on one line: a line break in it, or in a quoted path,
+    /// would make it another command. Messages for the default file wrap as they always did.
+    pub fn whole(&self, command: &str) -> String {
+        if !self.options.program.is_unbroken() {
+            return command.into();
+        }
+        command.replace(' ', &UNBROKEN.to_string())
     }
 
     /// Print a failure on stderr and return its exit code.
@@ -334,14 +382,14 @@ impl Ui {
         let lead = |word: &str| style::width(c.err.g().bad) + 1 + style::width(word) + 1;
         match error {
             Error::Usage(problem) => {
-                let message = self.worded(problem);
+                let message = self.worded_whole(problem);
                 self.emit(&format!("{bad}{} {}", strong("cmail:"), self.wrapped(&message, lead("cmail:"))));
                 let command = if c.command.is_empty() { String::new() } else { format!("{} ", c.command) };
                 hint(&format!("cmail {command}--help"));
             }
             Error::Config(problem) => self.print_config_error(problem),
             Error::Fail(problem) | Error::Cancelled(problem) => {
-                let message = self.worded(problem);
+                let message = self.worded_whole(problem);
                 self.emit(&format!("{bad}{} {}", strong("error:"), self.wrapped(&message, lead("error:"))))
             }
             Error::Pending(_, problem) => self.warn(&self.worded(problem)),
@@ -352,7 +400,7 @@ impl Ui {
 
     /// Configuration problems: printed where the old `config_error` printed them.
     pub fn print_config_error(&self, problem: &Problem) {
-        self.print_input_error(&self.worded(problem), "correct the private config locally (cmail config --help)");
+        self.print_input_error(&self.worded_whole(problem), "correct the private config locally (cmail config --help)");
     }
 
     /// An invalid-input failure (exit 3) with the hint that fits it.

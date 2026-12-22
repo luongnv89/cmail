@@ -72,8 +72,8 @@ fn nonempty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-/// The file the user chose, if any.
-fn chosen_path(cli: Option<&str>) -> Option<String> {
+/// The file the user chose, if any, as it was given.
+pub fn chosen_path(cli: Option<&str>) -> Option<String> {
     cli.map(str::to_string).or_else(|| nonempty_env("CMAIL_CONFIG")).or_else(|| nonempty_env("ENV_FILE"))
 }
 
@@ -148,6 +148,16 @@ impl Place {
             Place::File(path) => path.clone(),
             Place::Split { env, .. } => env.with_file_name(STORE_NAME),
         }
+    }
+
+    /// The domain that [`Config::read`] uses in the split layout when the options give `given`: that one,
+    /// else an exported `DOMAIN`, else the one the path is for. Lowercase; `None` for a single file.
+    pub fn domain(&self, given: Option<&str>) -> Option<String> {
+        let Place::Split { domain: of_path, .. } = self else { return None };
+        let exported = || std::env::var_os("DOMAIN").map(|domain| domain.to_string_lossy().into_owned());
+        let given = given.filter(|domain| !domain.is_empty()).map(str::to_string);
+        let domain = given.or_else(exported).or_else(|| of_path.clone())?;
+        (!domain.is_empty()).then(|| domain.to_ascii_lowercase())
     }
 }
 
@@ -308,7 +318,8 @@ pub struct Config {
 struct Chosen {
     /// Lowercase; empty when none was given.
     name: String,
-    /// Its settings when they were read; `None` when `domains.json` does not have it.
+    /// Its settings when they were read, empty once this run has added it; `None` when `domains.json` does
+    /// not have it.
     record: Option<Record>,
 }
 
@@ -342,6 +353,22 @@ fn read_split(env: &Path, store: &Store, domain: &str) -> Result<(Vec<(String, S
         saved.extend(record.settings().map(|(key, value)| (key.to_string(), value)));
     }
     Ok((saved, chosen))
+}
+
+/// Settings by name, in file order.
+type Settings = Vec<(String, String)>;
+
+/// What the files of `place` say for `domain`, without the environment or defaults, and in the split layout
+/// what a save needs. Without `domain`, for the one that the path of `place` is for.
+fn read_saved(place: &Place, domain: Option<&str>) -> Result<(Settings, Option<LockedSplit>)> {
+    let path = place.path();
+    let Some(store) = store_beside(path)? else { return Ok((read_file(path)?, None)) };
+    let of_path = match place {
+        Place::Split { domain, .. } => domain.as_deref(),
+        Place::File(_) => None,
+    };
+    let (saved, chosen) = read_split(path, &store, domain.or(of_path).unwrap_or_default())?;
+    Ok((saved, Some(LockedSplit { store, chosen })))
 }
 
 fn no_domain<T>() -> Result<T> {
@@ -842,6 +869,35 @@ impl Config {
         Ok(())
     }
 
+    /// The file that has the settings of the domain, and in a single file the tokens too.
+    pub fn settings_path(&self) -> PathBuf {
+        match &self.chosen {
+            Some(_) => self.path.with_file_name(STORE_NAME),
+            None => self.path.clone(),
+        }
+    }
+
+    /// Whether this is for a domain that `domains.json` did not have when it was read, and that this has not
+    /// added since, so that no setting can be saved for it. Never in a single file or without a domain.
+    pub fn is_unconfigured(&self) -> bool {
+        self.chosen.as_ref().is_some_and(|chosen| chosen.record.is_none() && !chosen.name.is_empty())
+    }
+
+    /// What is saved for the domain now, for [`value_of`], without the environment or defaults; `None` when
+    /// there is no file. This takes no lock, so another program may change it before the next save.
+    pub fn reread(&self) -> Result<Option<Settings>> {
+        let place = Place::at(&self.path)?;
+        if !exists_or_link(&place.settings_path()) {
+            return Ok(None);
+        }
+        read_saved(&place, Some(self.saved_domain())).map(|(saved, _)| Some(saved))
+    }
+
+    /// The domain to read and save settings for.
+    fn saved_domain(&self) -> &str {
+        self.chosen.as_ref().map_or(self.get("DOMAIN"), |chosen| &chosen.name)
+    }
+
     /// Read the files and keep other programs from writing to them until the result is saved or dropped.
     pub fn lock(&self) -> Result<Locked> {
         self.lock_or_wait(|| {})
@@ -849,8 +905,7 @@ impl Config {
 
     /// [`Config::lock`], calling `waiting` once, before it waits, if another program holds the lock.
     pub fn lock_or_wait(&self, waiting: impl FnOnce()) -> Result<Locked> {
-        let domain = self.chosen.as_ref().map_or(self.get("DOMAIN"), |chosen| &chosen.name);
-        Locked::open_for(&self.path, Some(domain), waiting)
+        Locked::open_for(&self.path, Some(self.saved_domain()), waiting)
     }
 
     /// Save settings chosen from what `locked` read, in one write to each file they belong in.
@@ -898,6 +953,9 @@ impl Config {
                 });
             }
             settings.iter().for_each(|(key, value)| self.put(key, value));
+            if let Some(chosen) = &mut self.chosen {
+                chosen.record.get_or_insert_with(Record::default); // the domain is there now
+            }
         }
         Ok(())
     }
@@ -1033,15 +1091,8 @@ impl Locked {
         let path = place.path().to_path_buf();
         let _lock = lock_file(&path, "nothing was saved", waiting)?;
         // Another program may have changed the files, or the layout, before the lock was free.
-        let Some(store) = store_beside(&path)? else {
-            return Ok(Locked { saved: read_file(&path)?, path, split: None, _lock });
-        };
-        let of_path = match &place {
-            Place::Split { domain, .. } => domain.as_deref(),
-            Place::File(_) => None,
-        };
-        let (saved, chosen) = read_split(&path, &store, domain.or(of_path).unwrap_or_default())?;
-        Ok(Locked { path, saved, split: Some(LockedSplit { store, chosen }), _lock })
+        let (saved, split) = read_saved(&place, domain)?;
+        Ok(Locked { path, saved, split, _lock })
     }
 
     /// The saved value of `key` for the domain, without the environment or defaults; empty when there is
@@ -1843,6 +1894,29 @@ mod tests {
             Place::File(at("domains/example.org.env")),
             "a broken link is there"
         );
+    }
+
+    #[test]
+    fn a_place_names_the_domain_that_the_configuration_uses() {
+        let _fixture = crate::support::Fixture::new(""); // holds the environment for this test
+        let (_dir, env) = two_domains();
+        let of_path = domain_path(&env, "example.com").unwrap();
+        for (path, given, exported, domain) in [
+            (&env, None, None, None),
+            (&env, Some("Example.org"), Some("example.com"), Some("example.org")),
+            (&env, Some(""), Some("Example.com"), Some("example.com")),
+            (&of_path, None, None, Some("example.com")),
+            (&of_path, None, Some("example.org"), Some("example.org")),
+            (&of_path, None, Some(""), None),
+        ] {
+            std::env::remove_var("DOMAIN");
+            exported.iter().for_each(|value| std::env::set_var("DOMAIN", value));
+            assert_eq!(Place::at(path).unwrap().domain(given).as_deref(), domain, "{given:?} {exported:?}");
+            let overrides = Overrides { domain: given.map(str::to_string), ..Overrides::default() };
+            assert_eq!(Config::read(path.clone(), &overrides).unwrap().get("DOMAIN"), domain.unwrap_or_default());
+        }
+        std::env::remove_var("DOMAIN");
+        assert_eq!(Place::File(env).domain(Some("example.com")), None);
     }
 
     #[test]

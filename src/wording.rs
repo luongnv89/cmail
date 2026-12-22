@@ -1,14 +1,32 @@
 //! How the command line names what an error tells the user to do or correct: commands and options.
 
 use cmail::config::is_secret;
-use cmail::error::{Input, Step, Words};
+use cmail::error::{Input, Problem, Step, Words};
+use cmail::program::Program;
 
-/// The words of a run started as this: `cmail`, or `cmail --config FILE`.
-pub struct Commands<'a>(pub &'a str);
+/// The words of a run started as this.
+pub struct Commands<'a>(pub &'a Program);
+
+impl Commands<'_> {
+    /// What `problem` says. While the file of this run does not exist, setup goes before a setting.
+    pub fn sentence(&self, problem: &Problem) -> String {
+        self.sentence_in(self, problem)
+    }
+
+    /// [`Commands::sentence`] with `words` for what the program offers.
+    pub fn sentence_in(&self, words: &dyn Words, problem: &Problem) -> String {
+        match problem.sets().and_then(|key| self.0.missing_file(key)) {
+            Some(why) => problem.setup_first(&why).sentence(words),
+            None => problem.sentence(words),
+        }
+    }
+}
 
 impl Words for Commands<'_> {
     fn step(&self, step: &Step) -> String {
-        let cmail = self.0;
+        let (cmail, set) = (self.0, self.0.for_set());
+        // A command that names a file or a domain is whole; the words for the default file stay as they are.
+        let address = if cmail.is_unbroken() { " ADDRESS" } else { "" };
         match step {
             Step::Setup => format!("{cmail} setup"),
             Step::AnswerSetup => format!("{cmail} setup in an interactive terminal"),
@@ -17,15 +35,16 @@ impl Words for Commands<'_> {
             Step::StartSending => format!("{cmail} sending enable in a terminal"),
             Step::Settings => format!("{cmail} config"),
             Step::CreateSettings => format!("{cmail} config init"),
-            Step::Set(key) if is_secret(key) => format!("{cmail} config set {key} --stdin"),
+            Step::Set(key) if is_secret(key) => format!("{set} config set {key} --stdin"),
             Step::Set(key) => {
-                format!("{cmail} config set {key} {}", if *key == "DEST_EMAIL" { "EMAIL" } else { "VALUE" })
+                format!("{set} config set {key} {}", if *key == "DEST_EMAIL" { "EMAIL" } else { "VALUE" })
             }
-            Step::SetValue(key, _) if is_secret(key) => format!("{cmail} config set {key} --stdin"),
-            Step::SetValue(key, value) => format!("{cmail} config set {key} {value}"),
-            Step::Forward(rerun) => rerun.command(cmail),
-            Step::ForwardEach => format!("{cmail} forward"),
-            Step::VerifyInbox => format!("{cmail} forward or {cmail} setup"),
+            Step::SetValue(key, _) if is_secret(key) => format!("{set} config set {key} --stdin"),
+            Step::SetValue(key, value) => format!("{set} config set {key} {value}"),
+            Step::Forward(rerun) if rerun.domain.is_some() => rerun.command(cmail.without_domain()),
+            Step::Forward(rerun) => rerun.command(&cmail.to_string()),
+            Step::ForwardEach => format!("{cmail} forward{address}"),
+            Step::VerifyInbox => format!("{cmail} forward{address} or {cmail} setup"),
             Step::Give(Input::Domain) => "pass --domain for another domain".into(),
             Step::Give(Input::Message) => "pass MESSAGE or pipe text to --stdin".into(),
             Step::Give(Input::Recipient) => "pass --to EMAIL".into(),
@@ -53,7 +72,6 @@ impl Words for Commands<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cmail::error::Problem;
     use cmail::forward::{Action, Rerun};
 
     #[test]
@@ -89,9 +107,16 @@ mod tests {
                 "cmail forward hello@example.com --destination='-x@example.net'",
             ),
         ] {
-            assert_eq!(Commands("cmail").step(&step), words);
+            assert_eq!(Commands(&"cmail".into()).step(&step), words);
         }
-        assert_eq!(Commands("cmail --config 'a b'").step(&Step::Setup), "cmail --config 'a b' setup");
+        let named = "cmail --config 'a b'".into();
+        for (step, words) in [
+            (Step::Setup, "cmail --config 'a b' setup"),
+            (Step::ForwardEach, "cmail --config 'a b' forward ADDRESS"),
+            (Step::VerifyInbox, "cmail --config 'a b' forward ADDRESS or cmail --config 'a b' setup"),
+        ] {
+            assert_eq!(Commands(&named).step(&step), words);
+        }
     }
 
     #[test]
@@ -128,7 +153,7 @@ mod tests {
             Step::Give(Input::Recipient),
             Step::Give(Input::Sender),
         ] {
-            assert_eq!(Commands("cmail").step(&step), Support.step(&step), "{step:?}");
+            assert_eq!(Commands(&"cmail".into()).step(&step), Support.step(&step), "{step:?}");
         }
         for input in [
             Input::Address,
@@ -141,7 +166,7 @@ mod tests {
             Input::Recipient,
             Input::Sender,
         ] {
-            assert_eq!(Commands("cmail").input(input), Support.input(input), "{input:?}");
+            assert_eq!(Commands(&"cmail".into()).input(input), Support.input(input), "{input:?}");
         }
     }
 
@@ -150,13 +175,13 @@ mod tests {
         let problem = Problem::new("inbox not verified").next(" — ", "click the link, then rerun ").step(Step::Setup);
         let problem = problem.and(" after that").then(". The inbox is kept");
         assert_eq!(
-            problem.sentence(&Commands("cmail")),
+            problem.sentence(&Commands(&"cmail".into())),
             "inbox not verified — click the link, then rerun cmail setup after that. The inbox is kept"
         );
         assert_eq!(problem.message, "inbox not verified. The inbox is kept");
 
         let problem = Problem::with(Input::Destination, "must be an email address");
-        assert_eq!(problem.sentence(&Commands("cmail")), "--destination must be an email address");
-        assert_eq!(Problem::new("cancelled").sentence(&Commands("cmail")), "cancelled");
+        assert_eq!(problem.sentence(&Commands(&"cmail".into())), "--destination must be an email address");
+        assert_eq!(Problem::new("cancelled").sentence(&Commands(&"cmail".into())), "cancelled");
     }
 }

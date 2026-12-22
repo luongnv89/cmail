@@ -7,11 +7,12 @@
 //! `Options::new` checks what the user chose, `Notify::load` adds the text and the configuration, and
 //! `Notify::run_in` sends, so a program can read the text in between (the command line reads stdin).
 
-use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
+use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, setup_first, Cf, ListError};
 use crate::config::{self, Config, Source};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Input, Problem, Result, Step};
-use crate::sending::{failure_text, find, require_sending_token};
+use crate::program::Program;
+use crate::sending::{add_domain_first, failure_text, find, require_sending_token};
 use serde_json::{json, Value};
 
 const DEFAULT_SUBJECT: &str = "cmail notification";
@@ -79,8 +80,8 @@ pub struct Notify {
     to: String,
     subject: String,
     text: String,
-    /// How hints name this program: `cmail`, or `cmail --config FILE`.
-    cmail: String,
+    /// How hints name this program.
+    cmail: Program,
 }
 
 /// Cloudflare's answer for a message it delivered or queued.
@@ -108,51 +109,15 @@ impl Notify {
             let problem = Problem::new("DOMAIN is required");
             return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
-        if config.get("CF_SENDING_TOKEN").is_empty() {
-            return config_error(
-                Problem::new("CF_SENDING_TOKEN is not set")
-                    .next(" — ", "run ")
-                    .step(Step::StartSending)
-                    .and(", or set it with ")
-                    .step(Step::Set("CF_SENDING_TOKEN")),
-            );
-        }
-        require_sending_token(&config)?;
-        let to = match &options.to {
-            Some(to) => to.clone(),
-            None if !config.get("DEST_EMAIL").is_empty() => config.get("DEST_EMAIL").to_string(),
-            None => {
-                return config_error(
-                    Problem::new("no recipient")
-                        .next(" — ", "")
-                        .step(Step::Give(Input::Recipient))
-                        .and(", or set DEST_EMAIL (")
-                        .step(Step::Set("DEST_EMAIL"))
-                        .and(")"),
-                )
-            }
-        };
-        let local = match (&options.from, config.get("NOTIFY_FROM"), config.addresses().first()) {
-            (Some(from), _, _) => from.clone(),
-            (None, from, _) if !from.is_empty() => from.to_string(),
-            (None, _, Some(first)) => first.clone(),
-            (None, _, None) => {
-                return config_error(
-                    Problem::new("no sender")
-                        .next(" — ", "")
-                        .step(Step::Give(Input::Sender))
-                        .and(", or set NOTIFY_FROM or ADDRESSES"),
-                );
-            }
-        };
+        let (to, local) = parties(&config, &options).map_err(|error| add_domain_first(error, &config))?;
         let from = format!("{local}@{domain}");
         Ok(Notify { config, domain, from, to, subject: options.subject, text, cmail: "cmail".into() })
     }
 
     /// How hints name this program: `cmail` unless the caller passes another name, such as
-    /// `cmail --config FILE` for a domain's own file, so a hint run as printed changes that file.
-    pub fn with_cmail(mut self, cmail: &str) -> Notify {
-        self.cmail = cmail.to_string();
+    /// `cmail --domain example.com`, so a hint run as printed is for the same domain.
+    pub fn with_cmail(mut self, cmail: impl Into<Program>) -> Notify {
+        self.cmail = cmail.into();
         self
     }
 
@@ -197,6 +162,8 @@ impl Notify {
             )),
         }
 
+        let first = setup_first(config.is_unconfigured(), domain, cmail, "CF_SENDING_TOKEN");
+        let first = first.as_deref();
         let mut sending = Cf::sending(config)?;
         sending.set_cmail(cmail);
         let onboarding = onboarding(ctx, &sending, zone.as_deref(), domain)?;
@@ -205,11 +172,11 @@ impl Notify {
         let response = match sending.call(ctx, "POST", &path, Some(&payload), None)? {
             Ok(response) => response,
             Err(error) => {
-                match send_hint(error.status, &error.codes, &error.detail, domain, to, cmail) {
+                match send_hint(error.status, &error.codes, &error.detail, domain, to, cmail, first) {
                     Some(hint) => ctx.warn(&hint),
                     // Only an answer cmail has no documented hint for can mean "not onboarded".
                     None => {
-                        ctx.warn(sending_hint(error.status, &error.codes, domain, cmail));
+                        ctx.warn(sending_hint(error.status, &error.codes, domain, cmail, first));
                         if onboarding == Onboarding::Missing && matches!(error.status, 403 | 404) {
                             ctx.warn(format!("onboard first: {cmail} sending enable"));
                         }
@@ -225,6 +192,48 @@ impl Notify {
         };
         sent(&response)
     }
+}
+
+/// The recipient and the local part of the sender, once there is a sending token.
+fn parties(config: &Config, options: &Options) -> Result<(String, String)> {
+    if config.get("CF_SENDING_TOKEN").is_empty() {
+        return config_error(
+            Problem::new("CF_SENDING_TOKEN is not set")
+                .next(" — ", "run ")
+                .step(Step::StartSending)
+                .and(", or set it with ")
+                .step(Step::Set("CF_SENDING_TOKEN")),
+        );
+    }
+    require_sending_token(config)?;
+    let to = match &options.to {
+        Some(to) => to.clone(),
+        None if !config.get("DEST_EMAIL").is_empty() => config.get("DEST_EMAIL").to_string(),
+        None => {
+            return config_error(
+                Problem::new("no recipient")
+                    .next(" — ", "")
+                    .step(Step::Give(Input::Recipient))
+                    .and(", or set DEST_EMAIL (")
+                    .step(Step::Set("DEST_EMAIL"))
+                    .and(")"),
+            )
+        }
+    };
+    let local = match (&options.from, config.get("NOTIFY_FROM"), config.addresses().first()) {
+        (Some(from), _, _) => from.clone(),
+        (None, from, _) if !from.is_empty() => from.to_string(),
+        (None, _, Some(first)) => first.clone(),
+        (None, _, None) => {
+            return config_error(
+                Problem::new("no sender")
+                    .next(" — ", "")
+                    .step(Step::Give(Input::Sender))
+                    .and(", or set NOTIFY_FROM or ADDRESSES"),
+            );
+        }
+    };
+    Ok((to, local))
 }
 
 /// Refuse a recipient Cloudflare would not send to for free, before any send.

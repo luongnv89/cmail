@@ -5,6 +5,7 @@
 use crate::config::Config;
 use crate::context::Context;
 use crate::error::{die, Problem, Result, Step};
+use crate::program::Program;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
@@ -16,8 +17,10 @@ pub struct Cf {
     other_secret: String,
     base: String,
     domain: String,
-    /// How hints name this program: `cmail`, plus `--config FILE` when the caller passes it on.
-    cmail: String,
+    /// How hints name this program.
+    cmail: Program,
+    /// [`Config::is_unconfigured`]: hints say to run setup first instead of setting something.
+    unconfigured: bool,
 }
 
 /// A Cloudflare answer that was not a success: HTTP status, `errors[].code` values, redacted detail.
@@ -77,9 +80,10 @@ fn whole_number(value: &Value) -> Option<u64> {
 
 /// Hint for a failed `/email/sending/` call: Cloudflare's documented codes first, then a generic
 /// message that names the HTTP status and code, so an unknown answer is never mistaken for a known one.
-/// `cmail` is how the hint names this program: `cmail`, or `cmail --config FILE`.
-pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> String {
-    documented_sending_hint(status, codes, domain, cmail).unwrap_or_else(|| {
+/// `cmail` is how the hint names this program. With `first` ([`setup_first`]) it says to run setup before a
+/// setting is changed.
+pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &Program, first: Option<&str>) -> String {
+    documented_sending_hint(status, codes, domain, cmail, first).unwrap_or_else(|| {
         let code = codes_text(codes);
         let mut hint = format!(
             "Cloudflare answered HTTP {status} with {code}, which cmail does not recognise for Email Sending — see https://developers.cloudflare.com/email-service/reference/troubleshooting/"
@@ -93,11 +97,23 @@ pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> St
 
 /// The answer for a documented Email Sending failure (a known code, a rate limit or a service
 /// error), or None when only the generic message fits.
-fn documented_sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> Option<String> {
+fn documented_sending_hint(
+    status: u16,
+    codes: &[i64],
+    domain: &str,
+    cmail: &Program,
+    first: Option<&str>,
+) -> Option<String> {
     let known = codes.iter().find_map(|code| match (status, code) {
-        (401, 10101) => Some(format!(
-            "sending token rejected — replace CF_SENDING_TOKEN ({cmail} config set CF_SENDING_TOKEN --stdin) with an active token"
-        )),
+        (401, 10101) => Some(match first {
+            Some(first) => format!(
+                "sending token rejected, and {first} — run {cmail} setup first, then replace CF_SENDING_TOKEN with an active token"
+            ),
+            None => format!(
+                "sending token rejected — replace CF_SENDING_TOKEN ({} config set CF_SENDING_TOKEN --stdin) with an active token",
+                cmail.for_set()
+            ),
+        }),
         (401, 10103) => Some(
             "Cloudflare says this token type can't send — create a Custom API token (not a Global API Key) with Email Sending · Edit"
                 .to_string(),
@@ -137,11 +153,17 @@ pub fn send_hint(
     detail: &str,
     domain: &str,
     recipient: &str,
-    cmail: &str,
+    cmail: &Program,
+    first: Option<&str>,
 ) -> Option<String> {
     if status == 403 && codes.contains(&10208) {
+        let verify = if cmail.is_bare() {
+            "cmail forward/setup or the dashboard".to_string()
+        } else {
+            format!("{cmail} setup, with {cmail} forward ADDRESS or in the dashboard")
+        };
         return Some(format!(
-            "{recipient} is not a verified destination address. On the Workers Free plan Cloudflare only sends to verified destinations; verify it with {cmail} forward/setup or the dashboard. Sending to anyone needs Workers Paid (see docs)."
+            "{recipient} is not a verified destination address. On the Workers Free plan Cloudflare only sends to verified destinations; verify it with {verify}. Sending to anyone needs Workers Paid (see docs)."
         ));
     }
     if status == 400 && detail.to_ascii_lowercase().contains("suppress") {
@@ -149,7 +171,7 @@ pub fn send_hint(
             "Cloudflare suppressed {recipient} after a bounce or complaint — check Compute > Email Service > Email Sending > Suppressions; hard bounces expire after 7 days"
         ));
     }
-    documented_sending_hint(status, codes, domain, cmail)
+    documented_sending_hint(status, codes, domain, cmail, first)
 }
 
 /// `no error code`, `error code 10102`, or `error codes 1000, 1001`.
@@ -170,7 +192,29 @@ pub fn warn_transport(ctx: &Context<'_>, method: &str) {
     }
 }
 
-pub fn account_recovery(ctx: &Context<'_>, domain: &str) {
+/// Why `key` cannot be saved for a run until setup has added its domain or its file, if so.
+/// `unconfigured` is [`Config::is_unconfigured`].
+pub(crate) fn setup_first(unconfigured: bool, domain: &str, cmail: &Program, key: &str) -> Option<String> {
+    if unconfigured {
+        return Some(format!("{domain} is not in domains.json"));
+    }
+    cmail.missing_file(key)
+}
+
+/// `cmail` and `first` are as in [`sending_hint`].
+pub fn account_recovery(ctx: &Context<'_>, domain: &str, cmail: &Program, first: Option<&str>) {
+    let add = match first {
+        Some(first) => format!(
+            "Copy its Account ID (not Zone ID) from the dashboard.
+     {first}, so run {cmail} setup first,
+     then add the ID to your config as setup says."
+        ),
+        None => format!(
+            "Copy its Account ID (not Zone ID) from the dashboard and add it to your config:
+       {} config set CF_ACCOUNT_ID <32-character account ID>",
+            cmail.for_set()
+        ),
+    };
     ctx.text(&format!(
         "To unlock account discovery:
   1. Open https://dash.cloudflare.com/profile/api-tokens and edit your token.
@@ -181,12 +225,11 @@ pub fn account_recovery(ctx: &Context<'_>, domain: &str) {
      needs Zone > Zone > Edit. Destination registration needs
      Account > Email Routing Addresses > Edit.
   2. Open https://dash.cloudflare.com/ and select the intended account/domain.
-     Copy its Account ID (not Zone ID) from the dashboard and add it to your config:
-       cmail config set CF_ACCOUNT_ID <32-character account ID>
+     {add}
      This skips account listing; it does NOT grant zone read/create permissions.
      If the domain already exists but was not found, fix its token scope first.
   3. If you create a replacement token, update CLOUDFLARE_API_TOKEN in your config
-     locally (do not share it), then rerun cmail setup.
+     locally (do not share it), then rerun {cmail} setup.
 "
     ));
 }
@@ -198,7 +241,8 @@ impl Cf {
             other_secret: config.get("CF_SENDING_TOKEN").to_string(),
             base: base_url()?,
             domain: config.get("DOMAIN").to_string(),
-            cmail: "cmail".to_string(),
+            cmail: "cmail".into(),
+            unconfigured: config.is_unconfigured(),
         })
     }
 
@@ -209,7 +253,8 @@ impl Cf {
             other_secret: config.get("CLOUDFLARE_API_TOKEN").to_string(),
             base: base_url()?,
             domain: config.get("DOMAIN").to_string(),
-            cmail: "cmail".to_string(),
+            cmail: "cmail".into(),
+            unconfigured: config.is_unconfigured(),
         })
     }
 
@@ -217,13 +262,18 @@ impl Cf {
         self.token = token.to_string();
     }
 
-    pub fn set_cmail(&mut self, cmail: &str) {
-        self.cmail = cmail.to_string();
+    pub fn set_cmail(&mut self, cmail: impl Into<Program>) {
+        self.cmail = cmail.into();
     }
 
-    /// How hints name this program: `cmail`, or `cmail --config FILE`.
-    pub fn cmail(&self) -> &str {
+    /// How hints name this program.
+    pub fn cmail(&self) -> &Program {
         &self.cmail
+    }
+
+    /// Why setup must run before `key` is changed, if it must.
+    pub(crate) fn setup_first(&self, key: &str) -> Option<String> {
+        setup_first(self.unconfigured, &self.domain, &self.cmail, key)
     }
 
     fn send(
@@ -360,7 +410,13 @@ impl Cf {
         let route = path.split('?').next().unwrap_or(path);
         if route.contains("/email/sending/") {
             // Sending routes use their own token and table; the receive-token hints below would mislead.
-            ctx.warn(sending_hint(status, &codes, domain, &self.cmail));
+            ctx.warn(sending_hint(
+                status,
+                &codes,
+                domain,
+                &self.cmail,
+                self.setup_first("CF_SENDING_TOKEN").as_deref(),
+            ));
             return die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"));
         }
         if status == 401 || status == 403 {
@@ -371,7 +427,7 @@ impl Cf {
             } else if route.starts_with("/zones/") && route.contains("/email/routing") {
                 ctx.warn("check token access to this zone and grant Zone > Zone Settings > Edit");
             } else if route == "/accounts" {
-                account_recovery(ctx, domain);
+                account_recovery(ctx, domain, &self.cmail, self.setup_first("CF_ACCOUNT_ID").as_deref());
             } else if route == "/zones" && method == "POST" {
                 ctx.warn(format!(
                     "this token cannot see {domain}. If it is already on Cloudflare, set Zone Resources -> Specific zone -> {domain} and Account Resources -> its owning account. Only to let cmail add it, grant Zone > Zone > Edit with Zone Resources: All zones from that account"
@@ -776,6 +832,15 @@ mod tests {
         assert_eq!(describe_targets(&json!([{"type": "forward", "value": []}]), false), "forward (no destination)");
     }
 
+    /// The hints for a configured domain; tests/domains_test.py covers one that is not.
+    fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> String {
+        super::sending_hint(status, codes, domain, &cmail.into(), None)
+    }
+
+    fn send_hint(s: u16, codes: &[i64], detail: &str, domain: &str, to: &str, cmail: &str) -> Option<String> {
+        super::send_hint(s, codes, detail, domain, to, &cmail.into(), None)
+    }
+
     #[test]
     fn sending_hints_follow_the_error_table() {
         assert!(sending_hint(401, &[10101], "example.com", "cmail")
@@ -820,6 +885,11 @@ mod tests {
         let unverified = send_hint(403, &[10208], "", "example.com", "Owner@Example.net", "cmail").unwrap();
         assert!(unverified.starts_with("Owner@Example.net is not a verified destination address."), "{unverified}");
         assert!(unverified.contains("Workers Free plan") && unverified.contains("Workers Paid"), "{unverified}");
+        assert!(unverified.contains("; verify it with cmail forward/setup or the dashboard. Sending"), "{unverified}");
+        // With a file or a domain in the name, each command is whole.
+        let named = send_hint(403, &[10208], "", "example.com", "me@example.net", "cmail --config 'a b'").unwrap();
+        let commands = "cmail --config 'a b' setup, with cmail --config 'a b' forward ADDRESS or in the dashboard";
+        assert!(named.contains(&format!("; verify it with {commands}. Sending")), "{named}");
         let detail = r#"[{"code":10001,"message":"Recipient is SUPPRESSED"}]"#;
         assert_eq!(
             send_hint(400, &[10001], detail, "example.com", "me@example.net", "cmail").as_deref(),
@@ -854,7 +924,8 @@ mod tests {
             other_secret: "other-secret-value".into(),
             base: String::new(),
             domain: String::new(),
-            cmail: String::new(),
+            cmail: "cmail".into(),
+            unconfigured: false,
         };
         // The token starts 10 characters before the 500-character cut, so a cut taken first would keep
         // its first 10 characters.
@@ -875,7 +946,9 @@ mod tests {
         let short = long[..20].to_string();
         // Either client may hold the shorter token; the longer one must still vanish whole.
         for (token, other_secret) in [(short.clone(), long.clone()), (long.clone(), short.clone())] {
-            let cf = Cf { token, other_secret, base: String::new(), domain: String::new(), cmail: String::new() };
+            let empty = String::new;
+            let cf =
+                Cf { token, other_secret, base: empty(), domain: empty(), cmail: "cmail".into(), unconfigured: false };
             let detail = cf.error_detail(&format!("echo {long} and {short}"), None);
             assert_eq!(detail, "non-JSON response: echo [redacted] and [redacted]");
         }

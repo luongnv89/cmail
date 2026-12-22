@@ -12,6 +12,7 @@ use crate::ui::Ui;
 use crate::wording::Commands;
 use cmail::domains::{self, Entry, State};
 use cmail::forward::quoted;
+use cmail::program::Program;
 use serde_json::json;
 use std::path::Path;
 
@@ -68,7 +69,7 @@ fn list(ui: &Ui, default: &Path) -> Result<()> {
 
 /// What is wrong with a file; empty when it is ready.
 fn message(entry: &Entry) -> String {
-    entry.problem.as_ref().map(|problem| problem.sentence(&Commands("cmail"))).unwrap_or_default()
+    entry.problem.as_ref().map(|problem| problem.sentence(&Commands(&"cmail".into()))).unwrap_or_default()
 }
 
 fn render(mode: &Mode, entries: &[Entry], home: &str) -> String {
@@ -113,9 +114,13 @@ fn add(ui: &Ui, default: &Path, domain: &str) -> Result<()> {
         let data = json!({"domain": added.domain, "path": path, "created": added.created});
         ui.print(&envelope("domains add", data));
     } else if added.created {
-        // A file chosen by the environment goes before --domain, but not before --config.
+        // A file chosen by the environment goes before --domain, but not before --config. The domain is named
+        // while another one is exported.
         let next = match config::chosen_by() {
-            Some(_) => format!("cmail --config {} setup", quoted(&path)),
+            Some(_) => {
+                let name = format!("cmail --config {}", quoted(&path));
+                format!("{} setup", Program::for_file(name, added.path, Some(&added.domain), None))
+            }
             None => format!("cmail setup --domain {}", added.domain),
         };
         ui.print(&format!("Created private configuration: {path}\nNext: {next}"));

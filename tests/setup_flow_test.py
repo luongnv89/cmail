@@ -55,7 +55,9 @@ class Flow(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.config = self.dir / 'config'
+        # The default file, so that messages name cmail without --config.
+        self.config = self.dir / 'cmail/.env'
+        self.config.parent.mkdir(mode=0o700, exist_ok=True)
         self.write_config(BASE)
         self.calls = self.dir / 'calls'
         self.payloads = self.dir / 'payloads'
@@ -71,7 +73,7 @@ class Flow(unittest.TestCase):
                      'CF_SENDING_TOKEN', 'REGISTRAR', 'CF_ZONE_ID', 'CF_ACCOUNT_ID', 'DRY_RUN', 'ENV_FILE',
                      'NO_COLOR', 'FORCE_COLOR', 'BROWSER')}
         self.env.update(PATH=str(bin_dir) + os.pathsep + self.env['PATH'], ENV_FILE=str(self.config),
-                        TEST_CALLS=str(self.calls), CMAIL_TEST_SLEEP_LOG=str(self.calls))
+                        XDG_CONFIG_HOME=str(self.dir), TEST_CALLS=str(self.calls), CMAIL_TEST_SLEEP_LOG=str(self.calls))
         self.fixtures = {
             '/user/tokens/verify': ok({'status': 'active'}),
             '/zones?name=example.com': ok([{'id': ZONE, 'name': 'example.com'}]),
@@ -495,7 +497,7 @@ class Workflow(Flow):
         self.assertIn('expansions/commands are not allowed', text)
         # The advice of this case, in full, not the one a config invalid from the first read gets.
         self.assertIn('cmail: could not load config; use literal NAME=value assignments and valid shell '
-                      'assignment syntax, without sharing secrets; re-run cmail setup.', text)
+                      f"assignment syntax, without sharing secrets; re-run cmail --config '{target}' --domain example.com setup.", text)
         self.assertNotIn('correct the selected private configuration', text)
         self.assertEqual(self.log(), '', 'no provider request, tool, browser or sleep before the stop')
         self.assertNotIn(TOKEN, text)

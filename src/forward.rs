@@ -5,12 +5,11 @@
 //! refuse in between (the command line does, without a terminal).
 
 use crate::cloudflare::{destination, destination_state, nonempty_str, rules_for, Cf};
-use crate::config::{self, Config, Locked, Overrides};
+use crate::config::{self, Config, Locked, Overrides, Source};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Input, Problem, Result, Step};
 use crate::prompt::Prompts;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 /// What to do with the address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,10 +26,11 @@ pub enum Action {
 pub struct Request {
     /// A local part (`hello`) or a full address.
     pub address: String,
-    /// The domain, when it is not the configured one.
+    /// The domain, when it is not the configured one. Commands to run next name it, so leave it out when
+    /// `cmail` names it already and give it in the [`Source`] instead.
     pub domain: Option<String>,
     pub action: Action,
-    /// How messages name the program: `cmail`, or `cmail --config FILE`.
+    /// How messages name the program: `cmail`, with the `--config` or `--domain` that a command needs.
     pub cmail: String,
 }
 
@@ -137,8 +137,13 @@ fn save_blocked(config: &Config) -> Option<(String, Option<Step>)> {
     if std::env::var_os("SAVED_INBOXES").is_some() {
         return Some(("unset SAVED_INBOXES in the environment (it overrides the configuration file)".into(), None));
     }
-    if std::fs::symlink_metadata(&config.path).is_err() {
-        let create = format!("create the configuration file {} with ", config.path.display());
+    let path = config.settings_path();
+    if config.is_unconfigured() {
+        let add = format!("add {} to {} with ", config.get("DOMAIN"), path.display());
+        return Some((add, Some(Step::Setup)));
+    }
+    if !config::exists_or_link(&path) {
+        let create = format!("create the configuration file {} with ", path.display());
         return Some((create, Some(Step::CreateSettings)));
     }
     None
@@ -183,7 +188,7 @@ fn save(
     run: &Run<'_>,
 ) -> Result<()> {
     let address = run.address;
-    let path = config.path.display().to_string();
+    let path = config.settings_path().display().to_string();
     let waiting = || run.ctx.waiting(&format!("waiting for another program to finish saving {path}"));
     let locked = config.lock_or_wait(waiting)?; // until the new list is saved, so no other save is lost
     let Some(mut entries) = config::parse_saved(locked.get("SAVED_INBOXES")) else {
@@ -216,7 +221,7 @@ fn save(
     *key = address.to_ascii_lowercase();
     let inboxes = inboxes.clone();
     if config.save(locked, &[("SAVED_INBOXES", &config::format_saved(&entries))]).is_err() {
-        return die(Problem::new(format!("could not save the inbox in {}", config.path.display()))
+        return die(Problem::new(format!("could not save the inbox in {path}"))
             .next(" — ", "check file permissions and disk space")
             .then("; nothing was changed"));
     }
@@ -290,8 +295,9 @@ fn choose(config: &Config, destinations: &[Value], old: &str, enabled: bool, run
 }
 
 impl Forward {
-    pub fn load(path: PathBuf, request: Request) -> Result<Forward> {
-        let overrides = Overrides { domain: request.domain.clone(), ..Overrides::default() };
+    pub fn load(source: impl Into<Source>, request: Request) -> Result<Forward> {
+        let Source { path, domain } = source.into();
+        let overrides = Overrides { domain: request.domain.clone().or(domain), ..Overrides::default() };
         let config = Config::load(path, &overrides)?;
         let domain = config.get("DOMAIN").to_string();
         if domain.is_empty() || config.get("CLOUDFLARE_API_TOKEN").is_empty() {
@@ -467,12 +473,13 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
 /// A switch repeats often, so it gets one short line instead of the full warning.
 fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &str, switched: bool, run: &Run<'_>) {
     let address = run.address;
-    if std::fs::symlink_metadata(&config.path).is_err() {
-        return;
-    }
-    let Ok(saved) = config::read_file(&config.path) else {
-        run.ctx.warn("could not reread the configuration; DEST_EMAIL was not updated");
-        return;
+    let saved = match config.reread() {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return,
+        Err(_) => {
+            run.ctx.warn("could not reread the configuration; DEST_EMAIL was not updated");
+            return;
+        }
     };
     let field = |key: &str| config::value_of(&saved, key).to_string();
     let (file_domain, file_addresses, file_dest) =
@@ -545,7 +552,7 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
     } else if !file_dest.eq_ignore_ascii_case(dest) {
         // Save it only if what it was decided from is still there.
         let same = |now: &Locked| ["DOMAIN", "ADDRESSES", "DEST_EMAIL"].iter().all(|key| now.get(key) == field(key));
-        let path = config.path.display().to_string();
+        let path = config.settings_path().display().to_string();
         let waiting = || run.ctx.waiting(&format!("waiting for another program to finish saving {path}"));
         let stored = match config.lock_or_wait(waiting) {
             Ok(now) if !same(&now) => {

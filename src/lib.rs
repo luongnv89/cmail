@@ -16,6 +16,7 @@ pub mod forward;
 pub mod godaddy;
 pub mod notify;
 pub mod output;
+pub mod program;
 pub mod prompt;
 pub mod send_as;
 pub mod sending;

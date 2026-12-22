@@ -9,11 +9,14 @@
 //! `Enable::load` reads the configuration, then `Enable::run_in` or `Enable::plan` does the work, so
 //! a program can refuse in between (the command line does, without a terminal).
 
-use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, ApiError, Cf, Failure, ListError};
+use crate::cloudflare::{
+    codes_text, nonempty_str, sending_hint, setup_first, warn_transport, ApiError, Cf, Failure, ListError,
+};
 use crate::config::{Config, Source};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::output::{check, Check};
+use crate::program::Program;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -58,8 +61,8 @@ enum Outcome {
 pub struct Enable {
     config: Config,
     dmarc: Dmarc,
-    /// How hints name this program: `cmail`, or `cmail --config FILE`.
-    cmail: String,
+    /// How hints name this program.
+    cmail: Program,
 }
 
 /// What onboarding would do, from a run that changed nothing.
@@ -79,9 +82,9 @@ impl Enable {
     }
 
     /// How hints name this program: `cmail` unless the caller passes another name, such as
-    /// `cmail --config FILE` for a domain's own file, so a hint run as printed changes that file.
-    pub fn with_cmail(mut self, cmail: &str) -> Enable {
-        self.cmail = cmail.to_string();
+    /// `cmail --domain example.com`, so a hint run as printed is for the same domain.
+    pub fn with_cmail(mut self, cmail: impl Into<Program>) -> Enable {
+        self.cmail = cmail.into();
         self
     }
 
@@ -99,13 +102,13 @@ impl Enable {
         let (mut config, cmail) = (self.config, self.cmail);
         let domain = config.get("DOMAIN").to_string();
         let zone = config.get("CF_ZONE_ID").to_string();
-        require_sending_token(&config)?;
+        require_sending_token(&config).map_err(|error| add_domain_first(error, &config))?;
         if domain.is_empty() || zone.is_empty() {
             let problem = Problem::new("DOMAIN and CF_ZONE_ID are required");
             return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
         if config.get("CF_SENDING_TOKEN").is_empty() {
-            ensure_token(ctx, &mut config, &domain, &zone, &cmail)?;
+            ensure_token(ctx, &mut config, &domain, &zone, &cmail).map_err(|error| add_domain_first(error, &config))?;
         }
         let mut cf = Cf::sending(&config)?;
         cf.set_cmail(&cmail);
@@ -126,7 +129,7 @@ impl Enable {
                 ctx.warn(format!("_dmarc.{domain} has no DMARC record"));
                 if ctx
                     .prompts
-                    .confirm(&format!("Do you send as @{domain} from Gmail (cmail send-as) or any other service?"))
+                    .confirm(&format!("Do you send as @{domain} from Gmail ({cmail} send-as) or any other service?"))
                 {
                     Outcome::AddNone
                 } else {
@@ -157,7 +160,7 @@ impl Enable {
     pub fn plan(&self, ctx: &Context<'_>) -> Result<Plan> {
         let (config, cmail) = (&self.config, &self.cmail);
         let (domain, zone) = (config.get("DOMAIN"), config.get("CF_ZONE_ID"));
-        require_sending_token(config)?;
+        require_sending_token(config).map_err(|error| add_domain_first(error, config))?;
         let mut actions: Vec<Check> = Vec::new();
         let mut act =
             |name: &str, state: &str, message: &str, next: &str| actions.push(check(name, state, message, next));
@@ -179,12 +182,14 @@ impl Enable {
         if token {
             act("token", "ready", "CF_SENDING_TOKEN is set, separate from CLOUDFLARE_API_TOKEN.", "");
         } else {
-            act(
-                "token",
-                "blocked",
-                "CF_SENDING_TOKEN is not set.",
-                &format!("Run {cmail} sending enable in a terminal to create one, or {cmail} config set CF_SENDING_TOKEN --stdin."),
-            );
+            let next = match setup_first(config.is_unconfigured(), domain, cmail, "CF_SENDING_TOKEN") {
+                Some(_) => format!("Run {cmail} setup first."),
+                None => format!(
+                    "Run {cmail} sending enable in a terminal to create one, or {} config set CF_SENDING_TOKEN --stdin.",
+                    cmail.for_set()
+                ),
+            };
+            act("token", "blocked", "CF_SENDING_TOKEN is not set.", &next);
         }
         if !token {
             act("sending", "manual", "Not checked: Email Sending state needs CF_SENDING_TOKEN.", "");
@@ -267,6 +272,21 @@ pub(crate) fn require_sending_token(config: &Config) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Until setup adds a domain to `domains.json`, no setting can be saved for it, so an error that says to
+/// set one says to run setup first instead.
+pub(crate) fn add_domain_first(error: Error, config: &Config) -> Error {
+    let domain = config.get("DOMAIN");
+    let add = |problem: Problem| match problem.sets() {
+        Some(_) if config.is_unconfigured() => problem.setup_first(&format!("{domain} is not in domains.json")),
+        _ => problem,
+    };
+    match error {
+        Error::Config(problem) => Error::Config(add(problem)),
+        Error::Fail(problem) => Error::Fail(add(problem)),
+        error => error,
+    }
 }
 
 /// POST once, then trust only the read-back: an error counts as success only when
@@ -372,7 +392,13 @@ fn list_after_write(
     match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
         Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
-            ctx.warn(sending_hint(error.status, &error.codes, domain, cf.cmail()));
+            ctx.warn(sending_hint(
+                error.status,
+                &error.codes,
+                domain,
+                cf.cmail(),
+                cf.setup_first("CF_SENDING_TOKEN").as_deref(),
+            ));
             let reason = format!("Cloudflare API error: GET {path} (HTTP {}): {}", error.status, error.detail);
             die(unconfirmed(&reason, posted))
         }
@@ -660,7 +686,7 @@ fn policy(record: &str) -> Option<String> {
 
 /// Guided creation of the sending-only token. A candidate is accepted only after the
 /// subdomain list answers with it; nothing else uses it before then.
-fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str, cmail: &str) -> Result<()> {
+fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str, cmail: &Program) -> Result<()> {
     ctx.step("Cloudflare sending token");
     ctx.text(&format!(
         "Email Sending needs its own Cloudflare API token, separate from CLOUDFLARE_API_TOKEN
@@ -706,7 +732,13 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
                 return Ok(());
             }
             Err(error) if error.status == 401 || error.status == 403 => {
-                ctx.warn(sending_hint(error.status, &error.codes, domain, cmail));
+                ctx.warn(sending_hint(
+                    error.status,
+                    &error.codes,
+                    domain,
+                    cmail,
+                    cf.setup_first("CF_SENDING_TOKEN").as_deref(),
+                ));
             }
             Err(error) => return cf.fail(ctx, "GET", &path, error),
         }

@@ -1,24 +1,35 @@
 //! `cmail doctor`: read-only configuration, tool, and authentication checks.
 
-use crate::config::{self, Config, Source};
+use super::{split_domain, split_name};
+use crate::config::{self, Config, Place, Source};
 use crate::context::Context;
 use crate::error::{Error, Result};
 use crate::output::{check, Check};
 use crate::ui::Ui;
 use cmail::doctor::{checks, Next};
 
-pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, offline: bool) -> Result<()> {
+/// `chosen` is the file given with --config, if any.
+pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, chosen: Option<&str>, offline: bool) -> Result<()> {
     let registrar = std::env::var("REGISTRAR").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| "manual".into());
-    let exists = source.place().map_or(true, |place| config::exists_or_link(place.path()));
+    let place = source.place();
+    let exists = place.as_ref().map_or(true, |place| config::exists_or_link(place.path()));
     let config = exists.then(|| Config::read(source.path.clone(), &source.overrides()));
     let report = checks(ctx, config, &registrar, offline)?;
     let mut rows: Vec<Check> = Vec::new();
     for row in &report.rows {
         let next = match &row.next {
             None => String::new(),
-            Some(Next::CreateSettings) => match &source.domain {
-                Some(domain) => format!("Run cmail config init --domain {}.", domain.to_ascii_lowercase()),
-                None => "Run cmail config init.".into(),
+            Some(Next::CreateSettings) => match (&place, &source.domain) {
+                // The tokens are for every domain, so this command works without one.
+                (Ok(place @ Place::Split { .. }), _) if split_domain(None, &source, place).is_none() => {
+                    format!("Run {} config init.", split_name(chosen, None, place))
+                }
+                (Ok(Place::Split { .. }), _) => format!("Run {} config init.", ui.options.program),
+                _ if config::is_chosen(chosen) && ui.options.program.without_domain() != "cmail" => {
+                    format!("Run {} config init.", ui.options.program)
+                }
+                (_, Some(domain)) => format!("Run cmail config init --domain {}.", domain.to_ascii_lowercase()),
+                (_, None) => "Run cmail config init.".into(),
             },
             Some(Next::CorrectSettings(problem)) => {
                 ui.print_config_error(problem);

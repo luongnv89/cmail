@@ -11,6 +11,7 @@ use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::find_tool;
 use crate::godaddy::{self, normalize_nameservers, Io};
 use crate::output::{check, Check};
+use crate::program::Program;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -22,6 +23,8 @@ pub struct Setup {
     config: Config,
     /// Values given for this run, which it saves.
     overrides: Overrides,
+    /// How commands to run next name this program.
+    cmail: Program,
 }
 
 /// Why a run stopped before the end.
@@ -49,7 +52,14 @@ pub struct Plan {
 
 impl Setup {
     pub fn load(path: PathBuf, overrides: Overrides) -> Result<Setup> {
-        Ok(Setup { config: Config::load(path.clone(), &overrides)?, path, overrides })
+        Ok(Setup { config: Config::load(path.clone(), &overrides)?, path, overrides, cmail: "cmail".into() })
+    }
+
+    /// How commands to run next name this program: `cmail` unless the caller passes another name, such as
+    /// `cmail --domain example.com`, so a command run as printed is for the same domain.
+    pub fn with_cmail(mut self, cmail: impl Into<Program>) -> Setup {
+        self.cmail = cmail.into();
+        self
     }
 
     pub fn config(&self) -> &Config {
@@ -69,7 +79,8 @@ impl Setup {
         }
         let godaddy = self.config.registrar() == "godaddy";
         ctx.info("Setting up RECEIVING: your custom addresses will forward to an inbox you already use.");
-        ctx.note("Sending is optional and not part of this setup (cmail send-as, only if you want it).");
+        let cmail = &self.cmail;
+        ctx.note(format!("Sending is optional and not part of this setup ({cmail} send-as, only if you want it)."));
         ctx.step_of(1, SETUP_STEPS, "Dependencies");
         if godaddy {
             if find_tool(ctx, "gddy").is_none() {
@@ -120,6 +131,7 @@ impl Setup {
             require(ctx, &mut config, "DOMAIN", "domain you already own, at any registrar (e.g. example.com)", false)?;
         }
         let mut cf = Cf::new(&config)?;
+        cf.set_cmail(cmail);
         ctx.check()?;
         // A token typed for this run is saved once Cloudflare says it is active.
         let given = self.overrides.token.as_deref().is_some_and(|token| !token.is_empty());
@@ -150,7 +162,8 @@ impl Setup {
     pub fn plan(&self, ctx: &Context<'_>) -> Result<Plan> {
         let config = &self.config;
         config.ready()?;
-        let cf = Cf::new(config)?;
+        let mut cf = Cf::new(config)?;
+        cf.set_cmail(&self.cmail);
         let (domain, dest) = (config.get("DOMAIN").to_string(), config.get("DEST_EMAIL").to_string());
         let registrar = config.registrar().to_string();
         let mut actions: Vec<Check> = Vec::new();
@@ -533,7 +546,7 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
             };
             match accounts.len() {
                 0 => {
-                    account_recovery(ctx, domain);
+                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
                     return die("no Cloudflare account visible to token — no zone created or nameservers changed");
                 }
                 1 => {}
@@ -546,7 +559,7 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
                         })
                         .collect();
                     ctx.text(&listed);
-                    account_recovery(ctx, domain);
+                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
                     return die("set CF_ACCOUNT_ID to the intended account — no zone created or nameservers changed");
                 }
             }
@@ -634,7 +647,7 @@ fn manual_delegation(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: &str)
         "zone is '{status}' — update the nameservers at your domain registrar yourself (cmail does not change them)"
     ));
     let listed: String = nameservers.iter().map(|n| format!("  {n}\n")).collect();
-    let wait = ctx.wait_timeout;
+    let (wait, cmail) = (ctx.wait_timeout, cf.cmail());
     // Printed even with --quiet: the user must act on these instructions.
     ctx.text(&format!(
         "
@@ -649,7 +662,7 @@ Then:
   3. Log in to your domain registrar, open the nameserver settings for {domain},
      and replace ALL nameservers with exactly the ones listed above.
   4. Save. cmail now checks Cloudflare activation for up to {wait}s.
-     Propagation can take 24–48 hours; if the wait ends first, rerun cmail setup.
+     Propagation can take 24–48 hours; if the wait ends first, rerun {cmail} setup.
 "
     ));
     Ok(())

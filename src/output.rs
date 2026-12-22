@@ -45,7 +45,10 @@ pub fn checks_json(checks: &[Check]) -> Value {
 /// Boxed check list for terminals; `name state message next` records otherwise.
 pub fn checks_text(mode: &Mode, title: &str, checks: &[Check], footer_extra: Option<String>) -> String {
     if !mode.styled {
-        let mut out: String = checks.iter().map(|c| record(&[&c.name, &c.state, &c.message, &c.next]) + "\n").collect();
+        // A record doubles each backslash, so a quoted ' in a command is written without one.
+        let next = |c: &Check| c.next.replace(r"'\''", r#"'"'"'"#);
+        let mut out: String =
+            checks.iter().map(|c| record(&[&c.name, &c.state, &c.message, &next(c)]) + "\n").collect();
         if let Some(extra) = footer_extra {
             out.push_str(&record(&["elapsed", &extra]));
             out.push('\n');

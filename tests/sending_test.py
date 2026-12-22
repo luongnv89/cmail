@@ -62,7 +62,9 @@ class Sending(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.config = self.dir / 'config'
+        # The default file, so that messages name cmail without --config.
+        self.config = self.dir / 'cmail/.env'
+        self.config.parent.mkdir(mode=0o700, exist_ok=True)
         self.write_config(BASE + 'CF_SENDING_TOKEN=' + SEND + '\n')
         self.calls, self.payloads, self.auth = self.dir / 'calls', self.dir / 'payloads', self.dir / 'auth'
         self.doh_calls, self.doh_auth, self.sleeps = self.dir / 'doh-calls', self.dir / 'doh-auth', self.dir / 'sleeps'
@@ -78,7 +80,7 @@ class Sending(unittest.TestCase):
                     ('DOMAIN', 'DEST_EMAIL', 'ADDRESSES', 'NOTIFY_FROM', 'SAVED_INBOXES', 'CLOUDFLARE_API_TOKEN', 'CF_SENDING_TOKEN',
                      'REGISTRAR', 'CF_ZONE_ID', 'CF_ACCOUNT_ID', 'DRY_RUN', 'ENV_FILE', 'NO_COLOR', 'FORCE_COLOR', 'BROWSER')}
         self.env.update(ENV_FILE=str(self.config), CMAIL_CF_API=self.api.url, CMAIL_DOH_URL=self.doh.url + '/dns-query',
-                        CMAIL_TEST_SLEEP_LOG=str(self.sleeps), NO_COLOR='1')
+                        CMAIL_TEST_SLEEP_LOG=str(self.sleeps), NO_COLOR='1', XDG_CONFIG_HOME=str(self.dir))
 
     def write_config(self, text):
         self.config.write_text(text)

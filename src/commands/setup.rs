@@ -2,13 +2,14 @@
 //! and [`cmail::send_as`]. How results look and what to do after a stop are worded here.
 
 use crate::cli::SetupArgs;
-use crate::config::{Config, Overrides, Source};
+use crate::config::{self, Config, Overrides, Place, Source};
 use crate::context::{Context, Trail};
 use crate::error::{config_error, die, usage, Error, Result};
 use crate::output::{self, checks_json, checks_text, envelope};
 use crate::style::{boxed, clean, span, table, Role};
 use crate::term;
 use crate::ui::Ui;
+use cmail::program::Program;
 use cmail::send_as::SendAs;
 use cmail::setup::{self, Plan, Recovery, Setup, Stopped};
 use serde_json::json;
@@ -17,29 +18,79 @@ use std::sync::Arc;
 /// Printed once when setup stops early, including interrupts. Never holds
 /// failed commands or values: they may contain credentials.
 fn recovery(trail: &Trail) -> String {
-    let Recovery { step, next, dns } = setup::recovery(trail);
+    recovery_text(trail, setup::recovery(trail), "cmail")
+}
+
+/// [`recovery`] for a run whose commands name its file or domain. In the split layout no command changes
+/// DOMAIN, none can save a setting in a file that is still to be created, and none should change DOMAIN in a
+/// file that may be for another domain.
+fn named_recovery(trail: &Trail, cmail: &Program, split: bool) -> String {
+    let mut found = setup::recovery(trail);
+    if found.step.starts_with("Configuration")
+        && (split || cmail.is_doubtful() || cmail.missing_file("DEST_EMAIL").is_some())
+    {
+        found.next = format!("Next: give the inbox and addresses with {cmail} setup --destination EMAIL --addresses LIST (local parts only, e.g. hello,contact), and correct what the error above names.");
+    }
+    found.next = found.next.replace("cmail config set", &format!("{} config set", cmail.for_set()));
+    recovery_text(trail, found, &cmail.to_string())
+}
+
+fn recovery_text(trail: &Trail, Recovery { step, next, dns }: Recovery, cmail: &str) -> String {
     format!(
-        "\nSetup stopped at: {step}\n    {next}\n    {dns}\n    After fixing the cause, rerun cmail setup. Use cmail status to inspect saved Cloudflare state; never share your config or tokens.\nElapsed time: {}\n",
+        "\nSetup stopped at: {step}\n    {next}\n    {dns}\n    After fixing the cause, rerun {cmail} setup. Use {cmail} status to inspect saved Cloudflare state; never share your config or tokens.\nElapsed time: {}\n",
         output::elapsed(trail.elapsed_seconds())
     )
 }
 
-/// The recovery guide of this run. Its commands need --config for a domain's own file.
-fn stopped(trail: &Trail, ui: &Ui) -> String {
-    let guide = recovery(trail);
-    match ui.options.program.as_str() {
-        "cmail" => guide,
-        program => {
+/// The recovery guide of this run, where `layout` says what its commands are for.
+fn stopped(trail: &Trail, ui: &Ui, layout: Layout) -> String {
+    let program = &ui.options.program;
+    if program.is_bare() && program.missing_file("DEST_EMAIL").is_none() {
+        return recovery(trail);
+    }
+    let guide = named_recovery(trail, program, layout == Layout::Split);
+    match layout {
+        Layout::Own => {
             format!("{guide}This domain has its own configuration file. In the commands above, use: {program}\n")
+        }
+        Layout::Split | Layout::File => guide,
+    }
+}
+
+/// Where the settings of a setup run are.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Split,
+    /// The own file of the domain that was given.
+    Own,
+    /// The default file or a chosen one.
+    File,
+}
+
+impl Layout {
+    fn of(source: &Source, chosen: bool) -> Layout {
+        match source.place() {
+            Ok(Place::Split { .. }) => Layout::Split,
+            _ if !chosen && source.domain.is_some() && config::is_own_file(&source.path) => Layout::Own,
+            _ => Layout::File,
         }
     }
 }
 
 /// `file_note` says which file a domain without one gets; it prints once nothing refuses the run.
-pub fn setup(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, args: &SetupArgs) -> Result<()> {
+/// `chosen` is whether --config gave the file.
+pub fn setup(
+    ctx: &Context<'_>,
+    ui: &Ui,
+    source: Source,
+    chosen: bool,
+    file_note: Option<String>,
+    args: &SetupArgs,
+) -> Result<()> {
     ctx.step_silently("Configuration file");
     let trail = Arc::clone(ctx.trail());
-    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&stopped(&trail, ui)))));
+    let layout = Layout::of(&source, chosen);
+    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&stopped(&trail, ui, layout)))));
     let result = run(ctx, ui, source, file_note, args);
     ui.on_interrupt(None);
     match result {
@@ -47,7 +98,7 @@ pub fn setup(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<Strin
         Err(error @ Error::Usage(_)) => Err(error),
         Err(error) => {
             let code = ui.report(&error);
-            ctx.text(&stopped(ctx.trail(), ui));
+            ctx.text(&stopped(ctx.trail(), ui, layout));
             Err(Error::Exit(if matches!(code, 2 | 3 | 130 | 143) { code } else { 1 }))
         }
     }
@@ -74,8 +125,9 @@ fn unreadable(ctx: &Context<'_>, ui: &Ui, error: &Error, advice: &str) -> Result
 }
 
 fn run(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, args: &SetupArgs) -> Result<()> {
+    let cmail = &ui.options.program;
     let setup = match Setup::load(source.path, overrides(source.domain, args)) {
-        Ok(setup) => setup,
+        Ok(setup) => setup.with_cmail(cmail),
         Err(error) => {
             let advice = "cmail: could not load config; correct the selected private configuration.\n";
             return unreadable(ctx, ui, &error, advice);
@@ -101,8 +153,8 @@ fn run(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, ar
         Ok(config) => config,
         Err(Stopped::Failed(error)) => return Err(error),
         Err(Stopped::Unreadable(error)) => {
-            let advice = "cmail: could not load config; use literal NAME=value assignments and valid shell assignment syntax, without sharing secrets; re-run cmail setup.\n";
-            return unreadable(ctx, ui, &error, advice);
+            let advice = format!("cmail: could not load config; use literal NAME=value assignments and valid shell assignment syntax, without sharing secrets; re-run {cmail} setup.\n");
+            return unreadable(ctx, ui, &error, &advice);
         }
     };
     Screen { ctx, ui }.summary(&config);
@@ -178,13 +230,14 @@ pub fn send_as(source: Source) -> Result<SendAs> {
 }
 
 /// Follow the guide that [`send_as`] loaded.
-pub fn guide(ctx: &Context<'_>, ui: &Ui, send_as: &SendAs) -> Result<()> {
+pub fn guide(ctx: &Context<'_>, ui: &Ui, send_as: SendAs) -> Result<()> {
     if !term::stdin_is_tty() {
         return usage("send-as requires terminal input; run it interactively to follow the manual guide");
     }
-    if !send_as.run_in(ctx) {
-        let cmail = &ui.options.program;
-        return die(format!("Gmail guide paused without input — finish the manual steps in Gmail settings, then run {cmail} send-as in an interactive terminal to resume; confirmation and mailbox tests are not automatically verified"));
+    let cmail = &ui.options.program;
+    if !send_as.with_cmail(cmail).run_in(ctx) {
+        let command = ui.whole(&format!("{cmail} send-as"));
+        return die(format!("Gmail guide paused without input — finish the manual steps in Gmail settings, then run {command} in an interactive terminal to resume; confirmation and mailbox tests are not automatically verified"));
     }
     Ok(())
 }

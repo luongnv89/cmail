@@ -3,6 +3,7 @@
 use crate::config::{Config, Source};
 use crate::context::Context;
 use crate::error::{config_error, Problem, Result, Step};
+use crate::program::Program;
 
 /// The title `cmail send-as` shows above the guide.
 pub const TITLE: &str = "Send FROM your custom address (optional, manual, ~5 min)";
@@ -12,7 +13,11 @@ pub const LINKS: [&str; 2] =
     ["https://myaccount.google.com/apppasswords", "https://mail.google.com/mail/u/0/#settings/accounts"];
 
 /// The guide with its configuration loaded and checked.
-pub struct SendAs(Config);
+pub struct SendAs {
+    config: Config,
+    /// How the guide names this program.
+    cmail: Program,
+}
 
 /// Items under a heading, such as what to do when a step is blocked.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,12 +91,19 @@ impl SendAs {
                 );
             }
         }
-        Ok(SendAs(config))
+        Ok(SendAs { config, cmail: "cmail".into() })
+    }
+
+    /// How the guide names this program: `cmail` unless the caller passes another name, such as
+    /// `cmail --domain example.com`, so a command run as printed is for the same domain.
+    pub fn with_cmail(mut self, cmail: impl Into<Program>) -> SendAs {
+        self.cmail = cmail.into();
+        self
     }
 
     /// What the guide says for this configuration.
     pub fn guide(&self) -> Guide {
-        let config = &self.0;
+        let SendAs { config, cmail } = self;
         let (dest, domain) = (config.get("DEST_EMAIL"), config.get("DOMAIN"));
         let first = config.addresses().first().cloned().unwrap_or_default();
         Guide {
@@ -142,12 +154,12 @@ current App Password (not your normal password). If revoked, generate a
 new one privately. Check account security alerts or ask your administrator.
 Retry \"Add another email address\" after resolving the SMTP issue.",
                     ),
-                    lines(
+                    lines(&format!(
                         "Confirmation missing: check Spam/All Mail, verify the Cloudflare
 destination is confirmed, the address rule points to it, and Email Routing
-and DNS/MX are active. Resolve any pending steps with cmail setup, then
-resend the Gmail confirmation (cmail status shows the saved state). Do not mark the alias ready without it.",
-                    ),
+and DNS/MX are active. Resolve any pending steps with {cmail} setup, then
+resend the Gmail confirmation ({cmail} status shows the saved state). Do not mark the alias ready without it."
+                    )),
                 ],
             },
             verify: Section {

@@ -4,7 +4,7 @@ use crate::cli::{self, SendingEnableArgs};
 use crate::config::Source;
 use crate::context::Context;
 use crate::error::{usage, Result};
-use crate::output::{checks_json, checks_text, envelope};
+use crate::output::{checks_json, envelope};
 use crate::term;
 use crate::ui::Ui;
 use cmail::sending::{Dmarc, DmarcState, Enable, Plan};
@@ -58,6 +58,6 @@ fn print_plan(ui: &Ui, plan: &Plan) {
             "" => "Read-only Email Sending plan (DOMAIN not set)".to_string(),
             _ => format!("Read-only Email Sending plan for {domain}"),
         };
-        ui.print(&checks_text(&ui.options.out, &title, actions, None));
+        ui.print_check_list(&title, actions);
     }
 }
