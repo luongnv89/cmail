@@ -286,7 +286,7 @@ fn dest_email_is_not_saved_over_a_configuration_that_changed() {
         let other = std::fs::File::open(path.parent().unwrap()).unwrap();
         assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
         let (waits, waiting) = std::sync::mpsc::channel();
-        let said = std::thread::scope(|scope| {
+        let (said, changed) = std::thread::scope(|scope| {
             let run = scope.spawn(|| {
                 let prompts = Waits { scripted: Scripted::new([Answer::Yes]), waits };
                 forward(&fixture, Action::Destination("work@example.org".into()), &prompts).unwrap();
@@ -299,11 +299,12 @@ fn dest_email_is_not_saved_over_a_configuration_that_changed() {
                 "it did not wait for the lock"
             );
             fixture.save_as_another_program("ADDRESSES", "hello,contact");
+            let changed = fixture.files();
             drop(other);
-            run.join().unwrap()
+            (run.join().unwrap(), changed)
         });
         // contact@example.com does not forward to the new inbox, so DEST_EMAIL must stay.
-        assert_eq!(fixture.saved("DEST_EMAIL"), "owner@example.net", "{layout:?}");
+        assert_eq!(fixture.files(), changed, "{layout:?}");
         assert_eq!(fixture.saved("ADDRESSES"), "hello,contact");
         assert!(
             said.iter().any(|line| line
