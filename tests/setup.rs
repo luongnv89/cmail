@@ -247,6 +247,33 @@ fn a_conflicting_rule_is_never_overwritten() {
 }
 
 #[test]
+fn the_instructions_name_cmail_as_the_caller_does() {
+    let run = |cmail: Option<&str>, accounts: Value| {
+        let fixture = empty_account(CONFIG);
+        fixture.route("GET /accounts", accounts);
+        let setup = match cmail {
+            None => load(&fixture),
+            Some(cmail) => load(&fixture).with_cmail(cmail),
+        };
+        let prompts = Probe::new([], 0, &|| ());
+        let result = setup.run_in(&Context::new(&prompts));
+        assert!(result.is_err(), "it stops at the account or the first wait");
+        prompts.scripted.transcript().join("\n")
+    };
+    let (one, two) = (json!({"id": ACCOUNT, "name": "Owner"}), json!({"id": ZONE, "name": "Other"}));
+    for (given, cmail) in [(None, "cmail"), (Some("cmail --domain example.com"), "cmail --domain example.com")] {
+        for accounts in [json!([]), json!([one, two])] {
+            let said = run(given, accounts);
+            assert!(said.contains(&format!("\n       {cmail} config set CF_ACCOUNT_ID <")), "{said}");
+            assert!(said.contains(&format!("then rerun {cmail} setup.\n")), "{said}");
+        }
+        let said = run(given, json!([one]));
+        assert!(said.contains(&format!("if the wait ends first, rerun {cmail} setup.\n")), "{said}");
+        assert!(said.contains(&format!("({cmail} send-as, only if you want it)")), "{said}");
+    }
+}
+
+#[test]
 fn no_answer_stops_before_anything_is_sent() {
     let fixture = empty_account("CLOUDFLARE_API_TOKEN=synthetic-token\n");
     let prompts = Scripted::new([]);

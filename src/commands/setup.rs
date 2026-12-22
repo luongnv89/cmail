@@ -190,17 +190,17 @@ fn print_plan(ctx: &Context<'_>, ui: &Ui, plan: &Plan) {
     }
 }
 
-pub fn send_as(source: Source, ui: &Ui) -> Result<SendAs> {
-    Ok(SendAs::load(source)?.with_cmail(&ui.options.program))
+pub fn send_as(source: Source) -> Result<SendAs> {
+    SendAs::load(source)
 }
 
 /// Follow the guide that [`send_as`] loaded.
-pub fn guide(ctx: &Context<'_>, ui: &Ui, send_as: &SendAs) -> Result<()> {
+pub fn guide(ctx: &Context<'_>, ui: &Ui, send_as: SendAs) -> Result<()> {
     if !term::stdin_is_tty() {
         return usage("send-as requires terminal input; run it interactively to follow the manual guide");
     }
-    if !send_as.run_in(ctx) {
-        let cmail = &ui.options.program;
+    let cmail = &ui.options.program;
+    if !send_as.with_cmail(cmail).run_in(ctx) {
         return die(format!("Gmail guide paused without input — finish the manual steps in Gmail settings, then run {cmail} send-as in an interactive terminal to resume; confirmation and mailbox tests are not automatically verified"));
     }
     Ok(())

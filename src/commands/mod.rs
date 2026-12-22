@@ -178,7 +178,7 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Sourc
         Command::List => status::list(ctx, ui, path),
         Command::Forward(args) => forward::forward(ctx, path, args, &ui.options.program),
         Command::Doctor { offline } => doctor::doctor(ctx, ui, path, *offline),
-        Command::SendAs => setup::send_as(path, ui).and_then(|guide| setup::guide(ctx, ui, &guide)),
+        Command::SendAs => setup::send_as(path).and_then(|guide| setup::guide(ctx, ui, guide)),
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),
         Command::Notify(args) => notify::notify(ctx, ui, path, args),

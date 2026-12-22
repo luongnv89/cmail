@@ -1085,6 +1085,24 @@ class Domains(unittest.TestCase):
         out, _ = self.cmail('config', 'check', '--format', 'json', code=3)
         self.assertIn('rerun cmail --domain DOMAIN config check', json.loads(out)['data']['checks'][0]['next'])
 
+    def test_hints_after_a_refused_request_name_the_domain(self):
+        limited = {'_status': 429, 'success': False, 'errors': [{'code': 971}]}
+        self.responses.write_text(json.dumps({**self.fixtures, '/zones?name=example.org': limited}))
+        commands = (('status',), ('list',), ('setup', '--dry-run'), ('forward', 'hello'))
+        def check(cmail):
+            for args in commands:
+                with self.subTest(args=args, cmail=cmail):
+                    _, err = self.typed(*args, '--domain', 'example.org', code=1)
+                    self.assertIn(f'wait before rerunning {cmail} setup\n', err)
+            _, err = self.typed('notify', '--stdin', '--domain', 'example.org', code=2)
+            self.assertIn(f'such as: echo done | {cmail} notify --stdin\n', err)
+        self.private(self.own, self.ORG)
+        check(f"cmail --config '{self.own}'")
+        self.own.unlink()
+        self.split(example={'destination': OWNER, 'addresses': ['hello']})
+        check('cmail --domain example.org')
+        self.assertIn('echo done | cmail notify --stdin\n', self.typed('notify', '--stdin', '--config', 'x.env', code=2)[1])
+
     def test_the_send_as_guide_names_the_domains_own_file(self):
         self.private(self.own, self.ORG)
         cmail = f"cmail --config '{self.own}'"
