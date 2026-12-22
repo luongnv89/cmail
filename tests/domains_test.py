@@ -918,6 +918,10 @@ class Domains(unittest.TestCase):
                 self.assertEqual(record('example'), {'note': 'kept', 'notify_from': local})
                 shown = json.loads(self.cmail('config', 'show', *args, '--format', 'json', env=variables)[0])['data']['settings']
                 self.assertEqual((shown['DOMAIN'], shown['NOTIFY_FROM']), ('example.org', local))
+        # An exported DOMAIN never sends a change to another domain than the one in the path or the option.
+        for args, local in ((('--config', self.own), 'e'), (('--domain', 'example.org'), 'f')):
+            self.cmail('config', 'set', 'NOTIFY_FROM', local, *args, env={'DOMAIN': 'other.org'})
+            self.assertEqual(record('example')['notify_from'], local)
         self.assertEqual(record('other'), {'destination': OWNER})
         self.assertMode(path, 0o600)
         before = path.read_bytes()

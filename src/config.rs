@@ -879,8 +879,7 @@ impl Config {
         };
         let names = |changes: &[(&str, &str)]| changes.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(", ");
         let (tokens, settings): (Vec<_>, Vec<_>) = changes.iter().copied().partition(|(key, _)| is_secret(key));
-        // Everything that can be refused is refused here, before the first write.
-        let body = if settings.is_empty() { None } else { Some(split.body(&settings)?) };
+        let body = split.body(&settings)?; // refuses what cannot be saved, before the first write
         if !tokens.is_empty() {
             let keys: Vec<String> = tokens.iter().map(|(key, _)| split.chosen.token_key(key)).collect();
             let renamed: Vec<_> = keys.iter().zip(&tokens).map(|(key, (_, token))| (key.as_str(), *token)).collect();
@@ -980,15 +979,17 @@ struct LockedSplit {
 }
 
 impl LockedSplit {
-    /// The content of `domains.json` with these settings changed for the domain, and nothing else.
-    fn body(&self, changes: &[(&str, &str)]) -> Result<Vec<u8>> {
+    /// The content of `domains.json` with these settings changed for the domain, and nothing else; `None`
+    /// without any. A domain that is not there is an error even then: a token for it would become the
+    /// shared one.
+    fn body(&self, changes: &[(&str, &str)]) -> Result<Option<Vec<u8>>> {
         let domain = &self.chosen.name;
         let new_domain = changes.iter().find(|(key, _)| *key == "DOMAIN").map(|(_, value)| value);
         if new_domain.is_some_and(|new| !new.eq_ignore_ascii_case(domain)) {
             return domain_is_fixed();
         }
         if domain.is_empty() {
-            return no_domain();
+            return if changes.is_empty() { Ok(None) } else { no_domain() };
         }
         let Some(mut record) = self.chosen.record.clone().or(new_domain.map(|_| Record::default())) else {
             return config_error(
@@ -998,6 +999,9 @@ impl LockedSplit {
                     .and(" for that domain"),
             );
         };
+        if changes.is_empty() {
+            return Ok(None);
+        }
         for (key, value) in changes.iter().filter(|(key, _)| *key != "DOMAIN") {
             if !record.set(key, value) {
                 return config_error(
@@ -1008,7 +1012,7 @@ impl LockedSplit {
         }
         let mut store = self.store.clone();
         store.put(domain, &record)?;
-        store.body()
+        store.body().map(Some)
     }
 }
 
@@ -2167,6 +2171,10 @@ mod tests {
             ("", "DOMAIN", "example.net", fixed),
             ("", "DEST_EMAIL", "a@example.net", none),
             ("example.net", "DEST_EMAIL", "a@example.net", "example.net is not in domains.json; nothing was saved"),
+            // They would become the shared ones.
+            ("example.net", "CLOUDFLARE_API_TOKEN", "x", "example.net is not in domains.json; nothing was saved"),
+            ("example.net", "CF_SENDING_TOKEN", "x", "example.net is not in domains.json; nothing was saved"),
+            ("example.net", "GDDY_PAT", "x", "example.net is not in domains.json; nothing was saved"),
         ] {
             let mut config = saved_as(&env, domain);
             // The token could be saved, but goes with the refused setting.

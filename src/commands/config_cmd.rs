@@ -1,7 +1,7 @@
 //! `cmail config init|show|check|set|path`.
 
 use crate::cli::ConfigCommand;
-use crate::config::{self, Config, Source, KEYS};
+use crate::config::{self, Config, Place, Source, KEYS};
 use crate::error::{config_error, usage, Error, Result};
 use crate::output::{check, envelope, record};
 use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mode, Role};
@@ -184,7 +184,13 @@ fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool) -> 
         value.unwrap_or_default().to_string()
     };
     let read = || Config::read(source.path.clone(), &source.overrides());
-    config::set_checked(read, source.domain.as_deref(), key, &value)?;
+    let of_path = match source.place()? {
+        Place::Split { domain, .. } => domain,
+        Place::File(_) => None,
+    };
+    // An exported DOMAIN must not send the change to another domain than the one whose path was given.
+    let domain = source.domain.as_deref().or(of_path.as_deref());
+    config::set_checked(read, domain, key, &value)?;
     ui.print(&format!("Updated {key} (value hidden)."));
     Ok(())
 }
