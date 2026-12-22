@@ -8,6 +8,7 @@ use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mod
 use crate::term;
 use crate::ui::Ui;
 use cmail::forward::quoted;
+use cmail::program::Program;
 use serde_json::{Map, Value};
 
 pub fn run(ui: &Ui, command: &ConfigCommand, source: Source) -> Result<()> {
@@ -36,10 +37,14 @@ fn init(ui: &Ui, source: &Source) -> Result<()> {
     let setup = match &source.domain {
         _ if matches!(place, Place::Split { .. }) => format!("{} setup", ui.options.program),
         None => format!("{} setup", ui.options.program),
-        Some(domain) if config::home_path(domain) == source.path => {
+        Some(domain) if config::chosen_by().is_none() && config::home_path(domain) == source.path => {
             format!("cmail setup --domain {}", domain.to_ascii_lowercase())
         }
-        Some(_) => format!("cmail --config {} setup", quoted(&path)), // --domain alone would find another file
+        // --domain alone would find another file.
+        Some(domain) => {
+            let name = format!("cmail --config {}", quoted(&path));
+            format!("{} setup", Program::for_file(name, place.path().into(), Some(domain), None))
+        }
     };
     ui.print(&format!("Created private configuration: {path}\nNext: {setup}"));
     Ok(())

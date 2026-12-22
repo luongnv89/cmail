@@ -53,12 +53,13 @@ impl fmt::Display for Program {
     }
 }
 
-/// Whether a run on the file at `path` is for `domain` without --domain. An exported DOMAIN goes before the
+/// Whether a run on the file at `path` is for `domain` without --domain, as far as the file tells: one that
+/// cannot be read can be for another. An exported DOMAIN goes before the
 /// one in the file; for the default file that is left as it always was.
 fn found_in(path: &Path, domain: &str) -> bool {
     let same = |other: &str| other.eq_ignore_ascii_case(domain);
     let exported = std::env::var_os("DOMAIN").filter(|_| path != default_path());
-    saved_domain(path).is_none_or(|saved| same(&saved)) && exported.is_none_or(|other| same(&other.to_string_lossy()))
+    saved_domain(path).is_some_and(|saved| same(&saved)) && exported.is_none_or(|other| same(&other.to_string_lossy()))
 }
 
 /// The DOMAIN in the file at `path`, empty without one or without a file; `None` when it cannot be read.
@@ -102,9 +103,15 @@ impl Program {
     /// belongs in the file all the same: the run used what is in it.
     pub fn for_set(&self) -> String {
         match &self.file {
-            Some(file) if saved_domain(&file.path).is_some_and(|saved| !saved.is_empty()) => self.name.clone(),
+            Some(file) if saved_domain(&file.path).is_none_or(|saved| !saved.is_empty()) => self.name.clone(),
             _ => self.to_string(),
         }
+    }
+
+    /// Whether `config set` could change DOMAIN in a file that is for another domain than the one given,
+    /// because the file cannot be read.
+    pub fn is_doubtful(&self) -> bool {
+        self.file.as_ref().is_some_and(|file| file.domain.is_some() && saved_domain(&file.path).is_none())
     }
 
     /// The name for a run in the split layout, with the tokens in `env`.

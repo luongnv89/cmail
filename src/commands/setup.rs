@@ -22,10 +22,13 @@ fn recovery(trail: &Trail) -> String {
 }
 
 /// [`recovery`] for a run whose commands name its file or domain. In the split layout no command changes
-/// DOMAIN, and none can save a setting in a file that is still to be created.
+/// DOMAIN, none can save a setting in a file that is still to be created, and none should change DOMAIN in a
+/// file that may be for another domain.
 fn named_recovery(trail: &Trail, cmail: &Program, split: bool) -> String {
     let mut found = setup::recovery(trail);
-    if found.step.starts_with("Configuration") && (split || cmail.missing_file("DEST_EMAIL").is_some()) {
+    if found.step.starts_with("Configuration")
+        && (split || cmail.is_doubtful() || cmail.missing_file("DEST_EMAIL").is_some())
+    {
         found.next = format!("Next: give the inbox and addresses with {cmail} setup --destination EMAIL --addresses LIST (local parts only, e.g. hello,contact), and correct what the error above names.");
     }
     found.next = found.next.replace("cmail config set", &format!("{} config set", cmail.for_set()));

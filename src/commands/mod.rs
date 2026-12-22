@@ -13,7 +13,7 @@ mod status;
 use crate::cli::{self, Command, ConfigCommand, Global, Invocation, SendingCommand, Shell};
 use crate::config::{self, Config, Overrides, Place, Source};
 use crate::context::Context;
-use crate::error::{config_error, Problem, Result};
+use crate::error::{config_error, Problem, Result, Step};
 use crate::ui::Ui;
 use cmail::program::Program;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,10 @@ pub fn select(cli: &cli::Cli) -> (Source, Program) {
     if let Ok(place @ Place::Split { .. }) = source.place() {
         // Without a valid domain, `DOMAIN` is for the user to fill in.
         let domain = split_domain(cli.command.as_ref(), &source, &place).unwrap_or_else(|| "DOMAIN".into());
-        let name = format!("{} --domain {domain}", without_domain(chosen));
+        // --domain alone would find a file in domains/ that is still there for a domain that is not in domains.json.
+        let hidden = !config::is_chosen(chosen) && config::home_path(&domain) != source.path;
+        let env = hidden.then(|| place.path().display().to_string());
+        let name = format!("{} --domain {domain}", without_domain(chosen.or(env.as_deref())));
         return (source, Program::for_split(name, place.path().into()));
     }
     let program = single_file(cli.command.as_ref(), chosen, &source);
@@ -112,7 +115,7 @@ fn domain_file(command: Option<&Command>, domain: &str) -> PathBuf {
 }
 
 /// Refuse a command that needs the settings of a domain that has no file.
-fn require_file(command: &Command, source: &Source) -> Result<()> {
+fn require_file(ui: &Ui, command: &Command, source: &Source, chosen: bool) -> Result<()> {
     let needed = matches!(
         command,
         Command::SendAs
@@ -125,10 +128,14 @@ fn require_file(command: &Command, source: &Source) -> Result<()> {
             if needed && config::is_own_file(&path) && !config::exists_or_link(&path) =>
         {
             let domain = domain.to_ascii_lowercase();
-            config_error(Problem::new(format!("{domain} has no configuration file")).next(
-                " — ",
-                format!("create it with cmail domains add {domain}, or run cmail setup --domain {domain}"),
-            ))
+            let problem = Problem::new(format!("{domain} has no configuration file"));
+            if chosen {
+                let problem = problem.next(" — ", "create it with ").step(Step::CreateSettings);
+                return config_error(problem.and(", or run ").step(Step::Setup));
+            }
+            let [add, setup] = [format!("cmail domains add {domain}"), format!("cmail setup --domain {domain}")];
+            let next = format!("create it with {}, or run {}", ui.whole(&add), ui.whole(&setup));
+            config_error(problem.next(" — ", next))
         }
         _ => Ok(()),
     }
@@ -196,13 +203,13 @@ fn warn_ignored(ui: &Ui, command: Option<&Command>, source: &Source) {
 
 pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source) -> Result<()> {
     let command = invocation.cli.command.as_ref();
-    command.map_or(Ok(()), |command| require_file(command, &path))?;
+    let chosen = config::is_chosen(invocation.cli.global.config.as_deref());
+    command.map_or(Ok(()), |command| require_file(ui, command, &path, chosen))?;
     warn_exported(ui, command, &path);
     warn_ignored(ui, command, &path);
     let Some(command) = command else { return status::default_list(ctx, ui, path) };
     match command {
         Command::Setup(args) => {
-            let chosen = config::is_chosen(invocation.cli.global.config.as_deref());
             let file_note = path.domain.as_deref().filter(|_| !chosen).and_then(|domain| file_note(&path.path, domain));
             setup::setup(ctx, ui, path, invocation.cli.global.config.is_some(), file_note, args)
         }

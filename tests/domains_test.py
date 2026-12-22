@@ -1454,6 +1454,61 @@ class Domains(unittest.TestCase):
         # Messages for the default file stay as they are.
         self.assertIn('pending steps with cmail setup, then', self.typed('send-as', '--domain', 'example.com', env={'DOMAIN': 'example.org'})[0])
 
+    def test_a_file_that_cannot_be_read_does_not_hide_the_domain(self):
+        chosen = self.home / 'chosen.env'
+        unreadable = lambda path: self.private(path, config('example.com', 'token-com') + 'a line that is not an assignment\n')
+        for path, choose, cmail in ((self.default, (), 'cmail --domain example.org'),
+                                    (chosen, ('--config', chosen), f"cmail --config '{chosen}' --domain example.org")):
+            with self.subTest(path=path):
+                unreadable(path)
+                _, err = self.typed('setup', '--domain', 'example.org', *choose, code=3)
+                self.assertIn(f'rerun {cmail} setup. Use {cmail} status', err)
+                self.assertNotIn('config set', err)  # which would change DOMAIN for example.com
+                command = f'{cmail} setup --destination EMAIL --addresses LIST'
+                self.assertIn(f'with {command} (', err)
+                if path == chosen:
+                    out, _ = self.cmail('config', 'check', '--domain', 'example.org', *choose, code=3)
+                    self.assertIn(f'rerun {cmail} config check.', out)
+                # Once the file is corrected, the command is for example.org.
+                self.private(path, config('example.com', 'token-com'))
+                with self.changes_only(self.own if path == self.default else path):
+                    out, _ = self.shell(command.replace('EMAIL', OWNER).replace('LIST', 'hello'),
+                                        err.replace('EMAIL', OWNER).replace('LIST', 'hello'), text='token-org\n')
+                self.assertIn('hello@example.org -> ', out)
+                self.own.unlink(missing_ok=True)
+
+    def test_config_init_suggests_setup_of_the_file_it_made(self):
+        chosen = self.home / 'chosen.env'
+        exported = {'DOMAIN': 'example.com'}
+        out, _ = self.cmail('config', 'init', '--config', chosen, '--domain', 'example.org', env=exported)
+        with self.changes_only(chosen):
+            out, _ = self.shell(f"cmail --config '{chosen}' --domain example.org setup", out, env=exported, text=OWNER + '\ntoken-org\n')
+        self.assertIn('hello@example.org -> ', out)
+        # A file that the environment names goes before the default one.
+        self.default.unlink()
+        named = {'CMAIL_CONFIG': str(chosen)}
+        out, _ = self.cmail('config', 'init', '--config', self.default, '--domain', 'example.org', env=named)
+        with self.changes_only(self.default):
+            self.shell(f"cmail --config '{self.default}' setup", out, env=named, text=OWNER + '\ntoken-org\n')
+
+    def test_a_missing_own_file_chosen_by_path_is_the_one_to_create(self):
+        self.private(self.default, config('example.org', 'token-org'))
+        _, err = self.cmail('notify', 'hi', '--config', self.own, '--domain', 'example.org', code=3)
+        cmail = f"cmail --config '{self.own}' --domain example.org"
+        self.assertIn(f'create it with {cmail} config init, or run {cmail} setup\n', err)
+        with self.changes_only(self.own):
+            self.shell(f'{cmail} setup', err, text=OWNER + '\nhello\ntoken-org\n')
+
+    def test_a_file_left_in_domains_does_not_take_the_place_of_the_split_layout(self):
+        self.two_domains(self.default)
+        store = self.store('other.org')
+        self.private(self.own, config('example.org', 'token-org'))
+        exported = {'DOMAIN': 'example.org'}
+        _, err = self.cmail('notify', 'hi', env=exported, code=3)
+        with self.changes_only(store):
+            self.shell(f"cmail --config '{self.default}' --domain example.org setup", err, text=OWNER + '\nhello\n', env=exported)
+        self.assertIn('example.org', json.loads(store.read_text())['domains'])
+
     def test_setup_goes_before_a_token_when_the_split_env_is_missing(self):
         self.two_domains(self.default, destination=OWNER, addresses=['hello'])
         self.default.unlink()
