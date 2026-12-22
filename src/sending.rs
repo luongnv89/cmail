@@ -182,7 +182,7 @@ impl Enable {
         if token {
             act("token", "ready", "CF_SENDING_TOKEN is set, separate from CLOUDFLARE_API_TOKEN.", "");
         } else {
-            let next = match setup_first(config.is_unconfigured(), domain, cmail) {
+            let next = match setup_first(config.is_unconfigured(), domain, cmail, "CF_SENDING_TOKEN") {
                 Some(_) => format!("Run {cmail} setup first."),
                 None => format!(
                     "Run {cmail} sending enable in a terminal to create one, or {} config set CF_SENDING_TOKEN --stdin.",
@@ -279,7 +279,7 @@ pub(crate) fn require_sending_token(config: &Config) -> Result<()> {
 pub(crate) fn add_domain_first(error: Error, config: &Config) -> Error {
     let domain = config.get("DOMAIN");
     let add = |problem: Problem| match problem.sets() {
-        true if config.is_unconfigured() => problem.setup_first(&format!("{domain} is not in domains.json")),
+        Some(_) if config.is_unconfigured() => problem.setup_first(&format!("{domain} is not in domains.json")),
         _ => problem,
     };
     match error {
@@ -392,7 +392,13 @@ fn list_after_write(
     match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
         Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
-            ctx.warn(sending_hint(error.status, &error.codes, domain, cf.cmail(), cf.setup_first().as_deref()));
+            ctx.warn(sending_hint(
+                error.status,
+                &error.codes,
+                domain,
+                cf.cmail(),
+                cf.setup_first("CF_SENDING_TOKEN").as_deref(),
+            ));
             let reason = format!("Cloudflare API error: GET {path} (HTTP {}): {}", error.status, error.detail);
             die(unconfirmed(&reason, posted))
         }
@@ -726,7 +732,13 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
                 return Ok(());
             }
             Err(error) if error.status == 401 || error.status == 403 => {
-                ctx.warn(sending_hint(error.status, &error.codes, domain, cmail, cf.setup_first().as_deref()));
+                ctx.warn(sending_hint(
+                    error.status,
+                    &error.codes,
+                    domain,
+                    cmail,
+                    cf.setup_first("CF_SENDING_TOKEN").as_deref(),
+                ));
             }
             Err(error) => return cf.fail(ctx, "GET", &path, error),
         }

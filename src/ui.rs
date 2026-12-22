@@ -135,7 +135,7 @@ impl Ui {
         let Options { out, program, .. } = &self.options;
         let list = checks_text(out, title, checks, None);
         self.print(&list);
-        if !out.styled || program.is_bare() {
+        if !out.styled || !program.is_unbroken() {
             return;
         }
         let broken = |c: &&Check| c.next.contains(program.without_domain()) && !list.contains(&c.next);
@@ -364,9 +364,9 @@ impl Ui {
     }
 
     /// `command` so that a wrapped error keeps it on one line: a line break in it, or in a quoted path,
-    /// would make it another command. One that names only `cmail` is short, and wraps as it always did.
+    /// would make it another command. Messages for the default file wrap as they always did.
     pub fn whole(&self, command: &str) -> String {
-        if self.options.program.is_bare() {
+        if !self.options.program.is_unbroken() {
             return command.into();
         }
         command.replace(' ', &UNBROKEN.to_string())

@@ -1398,7 +1398,9 @@ class Domains(unittest.TestCase):
         _, err = self.cmail('notify', 'hi', '--config', path, env=styled, code=3)
         with self.changes_only(path):
             self.shell(f'{cmail} config set CF_SENDING_TOKEN --stdin', plain(err), stdin='token-send\n')
-        # Lines for the default file break where they always did.
+        # Lines for the default file break where they always did, however it was chosen.
+        _, err = self.typed('forward', 'nobody', '--destination', OWNER, '--config', self.default, env=styled, code=1)
+        self.assertIn('Create it first: add nobody to ADDRESSES and run cmail\n', plain(err))
         _, err = self.cmail('notify', 'hi', env=styled, code=3)
         self.assertIn('run cmail sending enable in a terminal,\n', plain(err))
         self.assertTrue(all(len(line) <= 80 for line in plain(err).splitlines()), err)
@@ -1421,6 +1423,49 @@ class Domains(unittest.TestCase):
         self.assertIn('hello@example.org -> ' + OWNER, out)
         self.assertIn(f'optional: {cmail} send-as\n', out)
         self.assertIn("DOMAIN='example.org'\n", chosen.read_text())
+
+    def test_a_domains_own_file_chosen_by_path_and_domain(self):
+        self.private(self.own, config('example.org', 'token-org'))
+        cmail = f"cmail --config '{self.own}'"
+        for args in (('--domain', 'example.org', '--config', self.own), ('--config', self.own), ('--domain', 'example.org')):
+            with self.subTest(args=args):
+                self.private(self.own, config('example.org', 'token-org'))
+                _, err = self.cmail('notify', 'hi', *args, code=3)
+                with self.changes_only(self.own):
+                    self.shell(f'{cmail} config set CF_SENDING_TOKEN --stdin', err, stdin='token-send\n')
+                out, _ = self.typed('setup', *args)
+                self.assertIn('(first of: hello@example.org)', self.shell(f'{cmail} send-as', out)[0])
+
+    def test_suggested_commands_name_the_domain_when_another_is_exported(self):
+        chosen = self.home / 'chosen.env'
+        exported = {'DOMAIN': 'example.com'}
+        for path, choose in ((self.own, ()), (chosen, ('--config', chosen))):
+            with self.subTest(path=path):
+                self.private(path, config('example.org', 'token-org'))
+                out, _ = self.typed('send-as', '--domain', 'example.org', *choose, env=exported)
+                with self.changes_only(path):
+                    shown, _ = self.shell(f"cmail --config '{path}' --domain example.org setup", out, env=exported)
+                self.assertIn('hello@example.org -> ', shown)
+                self.assertIn("CF_ZONE_ID='" + 'c' * 32, path.read_text())
+                # config set goes by the file, whatever is exported.
+                _, err = self.cmail('notify', 'hi', '--domain', 'example.org', *choose, env=exported, code=3)
+                with self.changes_only(path):
+                    self.shell(f"cmail --config '{path}' config set CF_SENDING_TOKEN --stdin", err, stdin='token-send\n', env=exported)
+        # Messages for the default file stay as they are.
+        self.assertIn('pending steps with cmail setup, then', self.typed('send-as', '--domain', 'example.com', env={'DOMAIN': 'example.org'})[0])
+
+    def test_setup_goes_before_a_token_when_the_split_env_is_missing(self):
+        self.two_domains(self.default, destination=OWNER, addresses=['hello'])
+        self.default.unlink()
+        cmail, exported = 'cmail --domain example.org', {'CLOUDFLARE_API_TOKEN': 'token-env'}
+        _, err = self.cmail('notify', 'hi', '--domain', 'example.org', env=exported, code=3)
+        self.assertIn(f'CF_SENDING_TOKEN is not set, and {self.default} does not exist — run {cmail} setup first\n', err)
+        out, _ = self.cmail('sending', 'enable', '--dry-run', '--domain', 'example.org', env=exported)
+        self.assertIn(f'CF_SENDING_TOKEN is not set.\tRun {cmail} setup first.\n', out)
+        self.shell(f'{cmail} setup', err, env=exported)
+        _, err = self.cmail('notify', 'hi', '--domain', 'example.org', code=3)
+        with self.changes_only(self.default):
+            self.shell(f'{cmail} config set CF_SENDING_TOKEN --stdin', err, stdin='token-send\n')
 
     def test_suggested_commands_are_for_a_domain_without_a_file(self):
         cmail = 'cmail --domain example.org'

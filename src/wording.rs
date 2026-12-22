@@ -15,9 +15,9 @@ impl Commands<'_> {
 
     /// [`Commands::sentence`] with `words` for what the program offers.
     pub fn sentence_in(&self, words: &dyn Words, problem: &Problem) -> String {
-        match self.0.missing_file() {
-            Some(why) if problem.sets() => problem.setup_first(&why).sentence(words),
-            _ => problem.sentence(words),
+        match problem.sets().and_then(|key| self.0.missing_file(key)) {
+            Some(why) => problem.setup_first(&why).sentence(words),
+            None => problem.sentence(words),
         }
     }
 }

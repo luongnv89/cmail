@@ -546,7 +546,7 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
             };
             match accounts.len() {
                 0 => {
-                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first().as_deref());
+                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
                     return die("no Cloudflare account visible to token — no zone created or nameservers changed");
                 }
                 1 => {}
@@ -559,7 +559,7 @@ fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, V
                         })
                         .collect();
                     ctx.text(&listed);
-                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first().as_deref());
+                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
                     return die("set CF_ACCOUNT_ID to the intended account — no zone created or nameservers changed");
                 }
             }

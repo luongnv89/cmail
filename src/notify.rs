@@ -162,7 +162,7 @@ impl Notify {
             )),
         }
 
-        let first = setup_first(config.is_unconfigured(), domain, cmail);
+        let first = setup_first(config.is_unconfigured(), domain, cmail, "CF_SENDING_TOKEN");
         let first = first.as_deref();
         let mut sending = Cf::sending(config)?;
         sending.set_cmail(cmail);

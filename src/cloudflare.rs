@@ -187,13 +187,13 @@ pub fn warn_transport(ctx: &Context<'_>, method: &str) {
     }
 }
 
-/// Why no setting can be saved for a run until setup has added its domain or its file, if so.
+/// Why `key` cannot be saved for a run until setup has added its domain or its file, if so.
 /// `unconfigured` is [`Config::is_unconfigured`].
-pub(crate) fn setup_first(unconfigured: bool, domain: &str, cmail: &Program) -> Option<String> {
+pub(crate) fn setup_first(unconfigured: bool, domain: &str, cmail: &Program, key: &str) -> Option<String> {
     if unconfigured {
         return Some(format!("{domain} is not in domains.json"));
     }
-    cmail.missing_file()
+    cmail.missing_file(key)
 }
 
 /// `cmail` and `first` are as in [`sending_hint`].
@@ -266,9 +266,9 @@ impl Cf {
         &self.cmail
     }
 
-    /// Why setup must run before a setting is changed, if it must.
-    pub(crate) fn setup_first(&self) -> Option<String> {
-        setup_first(self.unconfigured, &self.domain, &self.cmail)
+    /// Why setup must run before `key` is changed, if it must.
+    pub(crate) fn setup_first(&self, key: &str) -> Option<String> {
+        setup_first(self.unconfigured, &self.domain, &self.cmail, key)
     }
 
     fn send(
@@ -405,7 +405,13 @@ impl Cf {
         let route = path.split('?').next().unwrap_or(path);
         if route.contains("/email/sending/") {
             // Sending routes use their own token and table; the receive-token hints below would mislead.
-            ctx.warn(sending_hint(status, &codes, domain, &self.cmail, self.setup_first().as_deref()));
+            ctx.warn(sending_hint(
+                status,
+                &codes,
+                domain,
+                &self.cmail,
+                self.setup_first("CF_SENDING_TOKEN").as_deref(),
+            ));
             return die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"));
         }
         if status == 401 || status == 403 {
@@ -416,7 +422,7 @@ impl Cf {
             } else if route.starts_with("/zones/") && route.contains("/email/routing") {
                 ctx.warn("check token access to this zone and grant Zone > Zone Settings > Edit");
             } else if route == "/accounts" {
-                account_recovery(ctx, domain, &self.cmail, self.setup_first().as_deref());
+                account_recovery(ctx, domain, &self.cmail, self.setup_first("CF_ACCOUNT_ID").as_deref());
             } else if route == "/zones" && method == "POST" {
                 ctx.warn(format!(
                     "this token cannot see {domain}. If it is already on Cloudflare, set Zone Resources -> Specific zone -> {domain} and Account Resources -> its owning account. Only to let cmail add it, grant Zone > Zone > Edit with Zone Resources: All zones from that account"

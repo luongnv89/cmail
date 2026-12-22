@@ -179,9 +179,12 @@ impl Problem {
         self
     }
 
-    /// Whether the next step is to change a setting to a value the user has.
-    pub fn sets(&self) -> bool {
-        self.next.iter().any(|part| matches!(part, Part::Step(Step::Set(_))))
+    /// The setting that the next step is to change, to a value that the user has.
+    pub fn sets(&self) -> Option<&'static str> {
+        self.next.iter().find_map(|part| match part {
+            Part::Step(Step::Set(key)) => Some(*key),
+            _ => None,
+        })
     }
 
     /// The same problem when no setting can be saved yet, because of `why`: the next step is setup.

@@ -36,7 +36,8 @@ pub fn select(cli: &cli::Cli) -> (Source, Program) {
     if let Ok(place @ Place::Split { .. }) = source.place() {
         // Without a valid domain, `DOMAIN` is for the user to fill in.
         let domain = split_domain(cli.command.as_ref(), &source, &place).unwrap_or_else(|| "DOMAIN".into());
-        return (source, format!("{} --domain {domain}", without_domain(chosen)).into());
+        let name = format!("{} --domain {domain}", without_domain(chosen));
+        return (source, Program::for_split(name, place.path().into()));
     }
     let program = single_file(cli.command.as_ref(), chosen, &source);
     (source, program)
@@ -52,12 +53,19 @@ fn single_file(command: Option<&Command>, chosen: Option<&str>, source: &Source)
     };
     let own = domain.is_some() && config::is_own_file(path);
     let name = match chosen {
-        Some(_) if found != *path || matches!(command, Some(Command::Forward(_))) => without_domain(chosen),
+        // Once the file is for the domain, the name has no --domain to find it by.
+        Some(_)
+            if found != *path
+                || config::resolve_path(None) != *path
+                || matches!(command, Some(Command::Forward(_))) =>
+        {
+            without_domain(chosen)
+        }
         None if own => without_domain(Some(&path.display().to_string())),
         _ => "cmail".into(),
     };
     if domain.is_none() && *path == config::default_path() {
-        return name.into(); // nothing to add, whatever is in it
+        return Program::for_default_file(name);
     }
     let stands_in = chosen.is_none() && found != *path;
     Program::for_file(name, path.clone(), domain, stands_in.then_some(found))

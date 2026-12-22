@@ -1,8 +1,8 @@
 //! How commands to run next name this program, so that each one is for the file and domain of this run.
 
-use crate::config::{domain_valid, exists_or_link, read_file, value_of};
+use crate::config::{default_path, domain_valid, exists_or_link, is_secret, read_file, value_of};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The name of this program in a command to run: `cmail`, with the options that choose the same file and
 /// domain again. It displays as that name. A run can create its file or save its domain there, so the name
@@ -12,6 +12,10 @@ pub struct Program {
     /// Without a domain that is still to be added.
     name: String,
     file: Option<SingleFile>,
+    /// The file for the tokens, in the split layout.
+    env: Option<PathBuf>,
+    /// The run is on the default file, whose messages stay as they are, line breaks included.
+    default_file: bool,
 }
 
 /// The single file of a run, for a name that depends on it.
@@ -27,7 +31,7 @@ struct SingleFile {
 impl<T: Into<String>> From<T> for Program {
     /// Always this name.
     fn from(name: T) -> Program {
-        Program { name: name.into(), file: None }
+        Program { name: name.into(), file: None, env: None, default_file: false }
     }
 }
 
@@ -41,9 +45,7 @@ impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.name)?;
         match &self.file {
-            Some(SingleFile { domain: Some(domain), path, .. })
-                if saved_domain(path).is_some_and(|saved| !saved.eq_ignore_ascii_case(domain)) =>
-            {
+            Some(SingleFile { domain: Some(domain), path, .. }) if !found_in(path, domain) => {
                 write!(f, " --domain {domain}")
             }
             _ => Ok(()),
@@ -51,8 +53,16 @@ impl fmt::Display for Program {
     }
 }
 
+/// Whether a run on the file at `path` is for `domain` without --domain. An exported DOMAIN goes before the
+/// one in the file; for the default file that is left as it always was.
+fn found_in(path: &Path, domain: &str) -> bool {
+    let same = |other: &str| other.eq_ignore_ascii_case(domain);
+    let exported = std::env::var_os("DOMAIN").filter(|_| path != default_path());
+    saved_domain(path).is_none_or(|saved| same(&saved)) && exported.is_none_or(|other| same(&other.to_string_lossy()))
+}
+
 /// The DOMAIN in the file at `path`, empty without one or without a file; `None` when it cannot be read.
-fn saved_domain(path: &std::path::Path) -> Option<String> {
+fn saved_domain(path: &Path) -> Option<String> {
     match read_file(path) {
         Ok(saved) => Some(value_of(&saved, "DOMAIN").to_string()),
         Err(_) => (!exists_or_link(path)).then(String::new),
@@ -65,7 +75,17 @@ impl Program {
     pub fn for_file(name: String, path: PathBuf, domain: Option<&str>, own: Option<PathBuf>) -> Program {
         let domain =
             domain.map(|domain| if domain_valid(domain) { domain.to_ascii_lowercase() } else { "DOMAIN".into() });
-        Program { name, file: Some(SingleFile { path, domain, own }) }
+        Program { file: Some(SingleFile { path, domain, own }), ..name.into() }
+    }
+
+    /// The name for a run on the default file, for the domain in it.
+    pub fn for_default_file(name: String) -> Program {
+        Program { default_file: true, ..name.into() }
+    }
+
+    /// Whether a command with this name must stay on one line where a message is wrapped.
+    pub fn is_unbroken(&self) -> bool {
+        !self.default_file && !self.is_bare()
     }
 
     /// Whether the name is only `cmail`: a command needs no option to be for the file and domain of this run.
@@ -87,13 +107,22 @@ impl Program {
         }
     }
 
-    /// Why `config set` cannot save a setting for this run until setup has created the file, if it cannot.
-    pub fn missing_file(&self) -> Option<String> {
-        let SingleFile { path, domain, own } = self.file.as_ref()?;
-        match (own, domain) {
-            (Some(own), Some(domain)) if !exists_or_link(own) => Some(format!("{domain} has no configuration file")),
-            (None, _) if !exists_or_link(path) => Some(format!("{} does not exist", path.display())),
-            _ => None,
+    /// The name for a run in the split layout, with the tokens in `env`.
+    pub fn for_split(name: String, env: PathBuf) -> Program {
+        Program { env: Some(env), ..name.into() }
+    }
+
+    /// Why `config set` cannot save `key` for this run until setup has created the file for it, if so.
+    pub fn missing_file(&self, key: &str) -> Option<String> {
+        let missing = |path: &Path| (!exists_or_link(path)).then(|| format!("{} does not exist", path.display()));
+        if let Some(env) = &self.env {
+            return missing(env).filter(|_| is_secret(key));
+        }
+        match self.file.as_ref()? {
+            SingleFile { own: Some(own), domain: Some(domain), .. } => {
+                (!exists_or_link(own)).then(|| format!("{domain} has no configuration file"))
+            }
+            SingleFile { path, .. } => missing(path),
         }
     }
 }
@@ -105,14 +134,18 @@ mod tests {
 
     #[test]
     fn the_name_follows_what_is_in_the_file() {
+        let _fixture = crate::support::Fixture::new(""); // no exported DOMAIN during this test
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a b.env");
         let named = |domain, own| Program::for_file("cmail --config F".into(), path.clone(), domain, own);
         let (plain, org) = (named(None, None), named(Some("Example.org"), None));
         let missing = format!("{} does not exist", path.display());
-        assert_eq!((plain.to_string(), plain.missing_file()), ("cmail --config F".into(), Some(missing.clone())));
         assert_eq!(
-            (org.to_string(), org.missing_file()),
+            (plain.to_string(), plain.missing_file("DEST_EMAIL")),
+            ("cmail --config F".into(), Some(missing.clone()))
+        );
+        assert_eq!(
+            (org.to_string(), org.missing_file("DEST_EMAIL")),
             ("cmail --config F --domain example.org".into(), Some(missing))
         );
         assert_eq!(named(Some("a b"), None).to_string(), "cmail --config F --domain DOMAIN");
@@ -120,7 +153,7 @@ mod tests {
         // Once the file is there and for the domain, --config says it all.
         init(&path, Some("example.org")).unwrap();
         for program in [&plain, &org] {
-            assert_eq!((program.to_string(), program.missing_file()), ("cmail --config F".into(), None));
+            assert_eq!((program.to_string(), program.missing_file("DEST_EMAIL")), ("cmail --config F".into(), None));
             assert_eq!((program.for_set(), program.without_domain()), ("cmail --config F".into(), "cmail --config F"));
         }
         // In a file for another domain, only config set must leave the domain out.
@@ -130,7 +163,12 @@ mod tests {
             ("cmail --config F --domain example.com".into(), "cmail --config F".into())
         );
         let standing_in = named(Some("example.com"), Some(dir.path().join("own.env")));
-        assert_eq!(standing_in.missing_file().as_deref(), Some("example.com has no configuration file"));
+        assert_eq!(standing_in.missing_file("DEST_EMAIL").as_deref(), Some("example.com has no configuration file"));
         assert_eq!(Program::from("cmail").to_string(), "cmail");
+
+        // In the split layout only a token needs .env.
+        let split = Program::for_split("cmail --domain example.org".into(), dir.path().join(".env"));
+        assert!(split.missing_file("CF_SENDING_TOKEN").is_some_and(|why| why.ends_with("/.env does not exist")));
+        assert_eq!(split.missing_file("CF_ACCOUNT_ID"), None);
     }
 }
