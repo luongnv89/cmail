@@ -1731,7 +1731,8 @@ esac''')
                 self.assertNotIn('--config', default.stderr)
                 explicit = self.tty_forward('hello', *args, '-c', str(other))
                 self.assertEqual(explicit.returncode, code, explicit.stderr)
-                self.assertIn(message.replace('cmail ', prefix+' '), explicit.stderr)
+                message = message.replace('cmail ', prefix+' ').replace(' forward for each', ' forward ADDRESS for each')
+                self.assertIn(message, explicit.stderr)
                 self.assertNotRegex(explicit.stderr, 'cmail (setup|forward)')
 
     def test_forward_disabled_saved_destination_is_not_active(self):

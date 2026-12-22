@@ -15,7 +15,7 @@ use crate::config::{self, Config, Overrides, Place, Source};
 use crate::context::Context;
 use crate::error::{config_error, Problem, Result, Step};
 use crate::ui::Ui;
-use cmail::program::Program;
+use cmail::program::{can_be_for_another, Program};
 use std::path::{Path, PathBuf};
 
 /// The configuration file and domain of this run, and how messages name this program, so that a command
@@ -51,7 +51,8 @@ fn single_file(command: Option<&Command>, option: Option<&str>, source: &Source)
     let home = domain.map_or_else(config::default_path, config::home_path);
     // A variable that chooses the file can be for this run only, so a command must find the file with it and
     // without it. Once the file is for the domain, the name has no --domain to find it by.
-    let found = [&home, &config::default_path(), &config::resolve_path(None)].into_iter().all(|found| found == path);
+    let found = [&home, &config::default_path(), &config::resolve_path(None)].into_iter().all(|found| found == path)
+        && !domain.is_some_and(|domain| can_be_for_another(path, domain));
     let named_always = option.is_some() && matches!(command, Some(Command::Forward(_)));
     let own = domain.is_some() && config::is_own_file(path);
     let name = match &chosen {

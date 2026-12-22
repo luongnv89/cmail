@@ -1,6 +1,6 @@
 //! How commands to run next name this program, so that each one is for the file and domain of this run.
 
-use crate::config::{default_path, domain_valid, exists_or_link, is_secret, read_file, value_of};
+use crate::config::{default_path, domain_valid, exists_or_link, is_secret, parse, read_file, read_owned, value_of};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -73,10 +73,27 @@ fn none_exported_but(domain: &str) -> bool {
     exported_domain().is_none_or(|other| other.eq_ignore_ascii_case(domain))
 }
 
-/// Whether a run on the file at `path` is for `domain` without --domain, as far as the file tells: one that
-/// cannot be read can be for another.
+/// Whether a run on the file at `path` is for `domain` without --domain, as far as the file tells. The file
+/// can be one that a command refuses, and that the user corrects before the next one.
 fn found_in(path: &Path, domain: &str) -> bool {
-    saved_domain(path).is_some_and(|saved| saved.eq_ignore_ascii_case(domain)) && none_exported_but(domain)
+    let saved = saved_domain(path).or_else(|| likely_domain(path));
+    saved.is_some_and(|saved| saved.eq_ignore_ascii_case(domain)) && none_exported_but(domain)
+}
+
+/// The DOMAIN in a file that `read_file` refuses, whatever its mode and its other lines are. Only for a
+/// comparison: nothing from such a file is ever printed or used. `None` without one, or with several.
+fn likely_domain(path: &Path) -> Option<String> {
+    let (bytes, _) = read_owned(path).ok()?;
+    let lines = bytes.split(|&byte| byte == b'\n').filter_map(|line| parse(line).ok());
+    let mut domains = lines.flatten().filter(|(key, _)| key == "DOMAIN").map(|(_, value)| value);
+    domains.next().filter(|_| domains.next().is_none())
+}
+
+/// Whether the file at `path` is refused now and can be for another domain than `domain` once it is corrected.
+/// Then --domain finds that domain's own file instead of this one.
+pub fn can_be_for_another(path: &Path, domain: &str) -> bool {
+    let of_another = |saved: String| !saved.is_empty() && !saved.eq_ignore_ascii_case(domain);
+    saved_domain(path).is_none() && likely_domain(path).is_none_or(of_another)
 }
 
 /// The DOMAIN in the file at `path`, empty without one or without a file; `None` when it cannot be read.
@@ -121,22 +138,6 @@ impl Program {
     pub fn for_set(&self) -> String {
         match &self.file {
             Some(file) if file.domain.is_none() || saved_domain(&file.path) != Some(String::new()) => self.name.clone(),
-            _ => self.to_string(),
-        }
-    }
-
-    /// The name for `config check`. While the default file is missing or cannot be read, the check fails the
-    /// same with or without the domain that was given, unless another one is exported.
-    pub fn for_check(&self) -> String {
-        match &self.file {
-            Some(SingleFile { path, domain: Some(domain), .. })
-                if self.name == "cmail"
-                    && *path == default_path()
-                    && read_file(path).is_err()
-                    && none_exported_but(domain) =>
-            {
-                self.name.clone()
-            }
             _ => self.to_string(),
         }
     }

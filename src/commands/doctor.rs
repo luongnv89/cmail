@@ -33,7 +33,7 @@ pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, chosen: Option<&str>, 
             },
             Some(Next::CorrectSettings(problem)) => {
                 ui.print_config_error(problem);
-                format!("Run {} config check.", ui.options.program.for_check())
+                format!("Run {} config check.", ui.options.program)
             }
             Some(Next::Text(text)) => text.to_string(),
         };

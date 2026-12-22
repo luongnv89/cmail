@@ -25,6 +25,8 @@ impl Commands<'_> {
 impl Words for Commands<'_> {
     fn step(&self, step: &Step) -> String {
         let (cmail, set) = (self.0, self.0.for_set());
+        // A command that names a file or a domain is whole; the words for the default file stay as they are.
+        let address = if cmail.is_unbroken() { " ADDRESS" } else { "" };
         match step {
             Step::Setup => format!("{cmail} setup"),
             Step::AnswerSetup => format!("{cmail} setup in an interactive terminal"),
@@ -41,8 +43,8 @@ impl Words for Commands<'_> {
             Step::SetValue(key, value) => format!("{set} config set {key} {value}"),
             Step::Forward(rerun) if rerun.domain.is_some() => rerun.command(cmail.without_domain()),
             Step::Forward(rerun) => rerun.command(&cmail.to_string()),
-            Step::ForwardEach => format!("{cmail} forward"),
-            Step::VerifyInbox => format!("{cmail} forward or {cmail} setup"),
+            Step::ForwardEach => format!("{cmail} forward{address}"),
+            Step::VerifyInbox => format!("{cmail} forward{address} or {cmail} setup"),
             Step::Give(Input::Domain) => "pass --domain for another domain".into(),
             Step::Give(Input::Message) => "pass MESSAGE or pipe text to --stdin".into(),
             Step::Give(Input::Recipient) => "pass --to EMAIL".into(),
@@ -107,7 +109,14 @@ mod tests {
         ] {
             assert_eq!(Commands(&"cmail".into()).step(&step), words);
         }
-        assert_eq!(Commands(&"cmail --config 'a b'".into()).step(&Step::Setup), "cmail --config 'a b' setup");
+        let named = "cmail --config 'a b'".into();
+        for (step, words) in [
+            (Step::Setup, "cmail --config 'a b' setup"),
+            (Step::ForwardEach, "cmail --config 'a b' forward ADDRESS"),
+            (Step::VerifyInbox, "cmail --config 'a b' forward ADDRESS or cmail --config 'a b' setup"),
+        ] {
+            assert_eq!(Commands(&named).step(&step), words);
+        }
     }
 
     #[test]

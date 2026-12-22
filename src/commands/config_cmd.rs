@@ -161,7 +161,7 @@ fn check_ready(ui: &Ui, source: Source) -> Result<()> {
                 "config",
                 "fail",
                 "configuration invalid or incomplete",
-                &format!("Correct the fields reported on stderr, then rerun {} config check.", cmail.for_check()),
+                &format!("Correct the fields reported on stderr, then rerun {cmail} config check."),
             )]
         }
     };

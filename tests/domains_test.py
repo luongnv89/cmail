@@ -470,6 +470,24 @@ class Domains(unittest.TestCase):
         self.assertIn(f"Next: cmail --config '{self.own}' setup\n", out)
         self.assertEqual(chosen.read_text(), config('example.net', 'token-chosen'))
 
+    def test_domains_add_names_the_domain_while_another_is_exported(self):
+        chosen = self.home / 'chosen.env'
+        self.private(chosen, config('example.net', 'token-chosen'))
+        for choose in ({}, {'CMAIL_CONFIG': str(chosen)}, {'ENV_FILE': str(chosen)}):
+            for domain in ({}, {'DOMAIN': 'example.org'}, {'DOMAIN': 'example.com'}):
+                env = {**choose, **domain}
+                with self.subTest(env=env):
+                    out, _ = self.cmail('domains', 'add', 'Example.org', env=env)
+                    command = f"cmail --config '{self.own}' setup" if choose else 'cmail setup --domain example.org'
+                    if choose and domain == {'DOMAIN': 'example.com'}:
+                        command = f"cmail --config '{self.own}' --domain example.org setup"
+                    self.assertEqual(out, f'Created private configuration: {self.own}\nNext: {command}\n')
+                    with self.changes_only(self.own):
+                        out, _ = self.shell(command, out, text=OWNER + '\nhello\ntoken-org\n', env=env)
+                    self.assertIn('hello@example.org -> ', out)
+                    self.assertIn("CF_ZONE_ID='" + 'c' * 32, self.own.read_text())
+                    self.own.unlink()
+
     @unittest.skipIf(os.geteuid() == 0, 'permission bits do not apply to root')
     def test_domains_list_with_a_directory_it_cannot_read_fails(self):
         directory = self.own.parent
@@ -1488,24 +1506,42 @@ class Domains(unittest.TestCase):
             self.shell(f"cmail --config '{self.default}' config set CF_SENDING_TOKEN --stdin", err, stdin='token-send\n')
 
     def test_the_default_file_is_checked_again_without_its_domain(self):
-        missing = lambda: self.default.unlink()
-        malformed = lambda: self.private(self.default, config('example.com', 'token-com') + 'not an assignment\n')
-        for name, change in (('mode', lambda: self.default.chmod(0o644)), ('malformed', malformed), ('missing', missing)):
+        broken = 'not an assignment\n'
+        def shown(cmail, domain, env=None):
+            """Every kind of message that names cmail for this domain; the one of config check."""
+            out, _ = self.cmail('config', 'check', '--domain', domain, env=env, code=3)
+            self.assertIn(f'then rerun {cmail} config check.\n', out)
+            self.assertIn(f'Run {cmail} config check.\n', self.cmail('doctor', '--offline', '--domain', domain, env=env, code=3)[0])
+            self.assertIn(f'echo done | {cmail} notify --stdin\n', self.typed('notify', '--stdin', '--domain', domain, env=env, code=2)[1])
+            self.assertIn(f'rerun {cmail} setup. Use {cmail} status', self.typed('setup', '--domain', domain, env=env, code=3)[1])
+            return out
+        for name, text, mode in (('mode', '', 0o644), ('malformed', broken, 0o600), ('both', broken, 0o640)):
             with self.subTest(name=name):
+                # The file is for this domain, as far as the line in it tells.
+                self.private(self.default, config('example.com', 'token-com') + text)
+                self.default.chmod(mode)
+                out = shown('cmail', 'example.com')
+                shown('cmail --domain example.com', 'example.com', env={'DOMAIN': 'example.org'})
+                # It is for another domain, for none yet, or for one that cannot be told.
+                other = shown('cmail --domain example.org', 'example.org')
                 self.private(self.default, config('example.com', 'token-com'))
-                change()
-                out, _ = self.cmail('config', 'check', '--domain', 'example.com', code=3)
-                self.assertIn('then rerun cmail config check.\n', out)
-                self.shell('cmail config check', out, code=3)
-                out, _ = self.cmail('doctor', '--offline', '--domain', 'example.com', code=3)
-                create = 'Run cmail config init --domain example.com.\n'
-                self.assertIn(create if name == 'missing' else 'Run cmail config check.\n', out)
-                # Any other command is for the domain, which the file does not tell.
-                _, err = self.typed('notify', '--stdin', '--domain', 'example.com', code=2)
-                self.assertIn('echo done | cmail --domain example.com notify --stdin\n', err)
-                # Nor does the plain command check it for the domain while another one is exported.
-                out, _ = self.cmail('config', 'check', '--domain', 'example.com', env={'DOMAIN': 'example.org'}, code=3)
-                self.assertIn('then rerun cmail --domain example.com config check.\n', out)
+                self.shell('cmail config check', out)
+                self.private(self.own, config('example.org', 'token-org'))
+                self.shell('cmail --domain example.org config check', other)
+                self.own.unlink()
+                for domains in ('DOMAIN=\n', '', 'DOMAIN=example.org\nDOMAIN=example.com\n', 'DOMAIN=$(touch pwned)\n'):
+                    self.private(self.default, config('', 'token-org').replace('DOMAIN=\n', domains) + text + broken)
+                    self.default.chmod(mode)
+                    out = shown('cmail --domain example.org', 'example.org')
+                    self.assertNotIn('pwned', out)
+                self.private(self.default, config('', 'token-org'))
+                self.shell('cmail --domain example.org config check', out)
+        # A file that is missing tells no domain either, and the settings can be exported.
+        self.default.unlink()
+        exported = {'DEST_EMAIL': OWNER, 'ADDRESSES': 'hello', 'CLOUDFLARE_API_TOKEN': 'token-env', 'GDDY_ENV': 'prod'}
+        out, _ = self.cmail('config', 'check', '--domain', 'example.org', code=3)
+        self.assertIn('Run cmail config init --domain example.org.\n', self.cmail('doctor', '--offline', '--domain', 'example.org', code=3)[0])
+        self.shell('cmail --domain example.org config check', out, env=exported)
         # A file that can be read and is for no domain yet, as config init makes it, is ready for this one only.
         self.private(self.default, 'DOMAIN=\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=token-org\n')
         out, _ = self.cmail('config', 'check', '--domain', 'example.org', code=3)
@@ -1615,6 +1651,20 @@ class Domains(unittest.TestCase):
                                         err.replace('EMAIL', OWNER).replace('LIST', 'hello'), text='token-org\n')
                 self.assertIn('hello@example.org -> ', out)
                 self.own.unlink(missing_ok=True)
+
+    def test_a_chosen_default_file_that_cannot_be_read_is_named_for_another_domain(self):
+        broken = 'not an assignment\n'
+        for choose, env in ((('--config', self.default), {}), ((), {'CMAIL_CONFIG': str(self.default)})):
+            for domain, cmail in (('example.org', f"cmail --config '{self.default}' --domain example.org"), ('example.com', 'cmail')):
+                with self.subTest(choose=choose, domain=domain):
+                    self.private(self.default, config('example.com', 'token-com') + broken)
+                    _, err = self.typed('setup', '--domain', domain, *choose, env=env, code=3)
+                    self.assertIn(f'rerun {cmail} setup. Use {cmail} status', err)
+                    # Once the file is corrected, --domain alone would be for a file of example.org.
+                    self.private(self.default, config('example.com', 'token-com'))
+                    with self.changes_only(self.default):
+                        out, _ = self.shell(f'{cmail} setup', err)
+                    self.assertIn(f'hello@{domain} -> ', out)
 
     def test_config_init_suggests_setup_of_the_file_it_made(self):
         chosen = self.home / 'chosen.env'
