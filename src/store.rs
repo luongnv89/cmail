@@ -6,7 +6,8 @@
 //! token may have been pasted in the wrong place.
 
 use crate::config::{
-    domain_valid, field_valid, format_saved, local_valid, read_regular, replace_file, token_name_byte,
+    address_list, domain_valid, field_valid, format_saved, local_valid, parse_saved, read_regular, replace_file,
+    token_name_byte,
 };
 use crate::error::{config_error, die, Problem, Result};
 use serde_json::{Map, Value};
@@ -113,15 +114,20 @@ impl Store {
         Ok(store)
     }
 
-    /// Replace the file at `path`. The caller must hold the lock on its directory from reading the
-    /// file to the end of this: taking it here again would wait for the caller's own lock.
-    pub fn write(&self, path: &Path) -> Result<()> {
-        let mut body = serde_json::to_string_pretty(&self.root).expect("JSON values with text keys");
-        body.push('\n');
+    /// The content of the file, unless it is one that [`Store::read`] would refuse.
+    pub fn body(&self) -> Result<Vec<u8>> {
+        let mut body = serde_json::to_vec_pretty(&self.root).expect("JSON values with text keys");
+        body.push(b'\n');
         if body.len() > MAX_BYTES {
             return config_error("domains.json would exceed 1 MiB; nothing was saved");
         }
-        if replace_file(path, body.as_bytes()).is_err() {
+        Ok(body)
+    }
+
+    /// Replace the file at `path`. The caller must hold the lock on its directory from reading the
+    /// file to the end of this: taking it here again would wait for the caller's own lock.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        if replace_file(path, &self.body()?).is_err() {
             return die(Problem::new("could not save domains.json")
                 .next(" — ", "check file/directory permissions and disk space"));
         }
@@ -191,6 +197,54 @@ impl Store {
 }
 
 impl Record {
+    /// The settings under the names they have in a single file, without those the record does not have.
+    pub fn settings(&self) -> impl Iterator<Item = (&'static str, String)> {
+        [
+            ("DEST_EMAIL", self.destination.clone()),
+            ("ADDRESSES", self.addresses.as_ref().map(|list| list.join(","))),
+            ("NOTIFY_FROM", self.notify_from.clone()),
+            ("SAVED_INBOXES", self.saved_inboxes.as_ref().map(|entries| format_saved(entries))),
+            ("REGISTRAR", self.registrar.clone()),
+            ("GDDY_ENV", self.godaddy_env.clone()),
+            ("CF_ZONE_ID", self.zone_id.clone()),
+            ("CF_ACCOUNT_ID", self.account_id.clone()),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+    }
+
+    /// Change the setting that has the name `key` in a single file, to a value that is valid for it.
+    /// False when a record has no such setting.
+    pub fn set(&mut self, key: &str, value: &str) -> bool {
+        let text = Some(value.to_string());
+        match key {
+            "DEST_EMAIL" => self.destination = text,
+            "ADDRESSES" => self.addresses = Some(address_list(value)),
+            "NOTIFY_FROM" => self.notify_from = text,
+            "SAVED_INBOXES" => self.saved_inboxes = parse_saved(value),
+            "REGISTRAR" => self.registrar = text,
+            "GDDY_ENV" => self.godaddy_env = text,
+            "CF_ZONE_ID" => self.zone_id = text,
+            "CF_ACCOUNT_ID" => self.account_id = text,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The key of each shared token that the domain does not use, with the key in `.env` of the one it
+    /// uses instead.
+    pub fn named_tokens(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        let names = [
+            ("CLOUDFLARE_API_TOKEN", &self.token),
+            ("CF_SENDING_TOKEN", &self.sending_token),
+            ("GDDY_PAT", &self.godaddy_token),
+        ];
+        names.into_iter().filter_map(|(shared, name)| {
+            let name = name.as_deref().filter(|name| !name.is_empty())?;
+            Some((shared, format!("{shared}__{}", name.to_ascii_uppercase())))
+        })
+    }
+
     /// Check the type of each field; [`Record::check`] checks the values.
     fn from_json(domain: &str, value: &Value) -> Result<Record> {
         let Value::Object(fields) = value else { return not_an_object(domain) };
@@ -428,6 +482,32 @@ mod tests {
         assert!(!shown.contains(&MARKER.to_ascii_lowercase()), "{shown}");
         assert_eq!(error.code(), 3, "{error:?}");
         error.problem().unwrap().message.clone()
+    }
+
+    #[test]
+    fn a_record_has_its_settings_under_the_names_of_a_single_file() {
+        let full = full_record();
+        let settings: Vec<_> = full.settings().collect();
+        let mut copy = Record::default();
+        assert_eq!(copy.settings().count(), 0);
+        for (key, value) in &settings {
+            assert!(field_valid(key, value) && copy.set(key, value), "{key}");
+        }
+        let names = (full.token.clone(), full.sending_token.clone(), full.godaddy_token.clone());
+        assert_eq!(Record { token: names.0, sending_token: names.1, godaddy_token: names.2, ..copy }, full);
+        assert!(settings.contains(&(
+            "SAVED_INBOXES",
+            "hello@example.com:me@example.net,you@example.org contact@example.com:me@example.net".into()
+        )));
+        let tokens = [
+            ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN__CLIENT".to_string()),
+            ("CF_SENDING_TOKEN", "CF_SENDING_TOKEN__CLIENT_2".to_string()),
+            ("GDDY_PAT", "GDDY_PAT__3".to_string()),
+        ];
+        assert_eq!(full.named_tokens().collect::<Vec<_>>(), tokens);
+        for key in ["DOMAIN", "DRY_RUN", "CLOUDFLARE_API_TOKEN", "GDDY_PAT__CLIENT"] {
+            assert!(!Record::default().set(key, "x"), "{key}");
+        }
     }
 
     #[test]

@@ -5,13 +5,14 @@
 //! the user, and never a symlink. Writes replace it by a same-directory rename.
 //!
 //! A domain may have a file of its own, `domains/<domain>.env` beside the default file. With
-//! `domains.json` beside it, a file named `.env` holds only tokens: the split layout ([`Place`]).
+//! `domains.json` beside it, a file named `.env` holds only tokens: the split layout ([`Place`]). Each
+//! setting keeps its name from [`KEYS`] there, and [`Config`] reads and saves it in the right file.
 //! Any program may write to a file at any time, so every change holds a lock from reading it to the
 //! rename ([`Locked`]).
 
 use crate::context::Context;
-use crate::error::{config_error, die, Error, Problem, Result, Step};
-use crate::store::Store;
+use crate::error::{config_error, die, Error, Input, Problem, Result, Step};
+use crate::store::{Record, Store};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -298,6 +299,58 @@ pub struct Config {
     pub path: PathBuf,
     /// Every one of [`KEYS`], and the named tokens of the file.
     values: HashMap<String, Option<String>>,
+    /// The domain whose settings these are, in the split layout only.
+    chosen: Option<Chosen>,
+}
+
+/// The domain that is used in the split layout.
+#[derive(Clone, Debug)]
+struct Chosen {
+    /// Lowercase; empty when none was given.
+    name: String,
+    /// Its settings when they were read; `None` when `domains.json` does not have it.
+    record: Option<Record>,
+}
+
+impl Chosen {
+    /// Each shared token that the domain does not use, with the key in `.env` of the one it uses instead.
+    fn named_tokens(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        self.record.iter().flat_map(Record::named_tokens)
+    }
+
+    /// The key in `.env` that has the domain's value of the token `key`.
+    fn token_key(&self, key: &str) -> String {
+        self.named_tokens().find(|(shared, _)| *shared == key).map_or(key.to_string(), |(_, named)| named)
+    }
+}
+
+/// What `env` and `store` say for `domain`, under the names a single file has. Read `store` first: a save
+/// replaces `.env` first, so a record never names a token that this does not see yet.
+fn read_split(env: &Path, store: &Store, domain: &str) -> Result<(Vec<(String, String)>, Chosen)> {
+    let name = domain.to_ascii_lowercase();
+    let record = if name.is_empty() { None } else { store.record(&name)? };
+    let chosen = Chosen { name, record };
+    let mut saved = if exists_or_link(env) { read_file(env)? } else { Vec::new() };
+    saved.retain(|(key, _)| is_secret(key)); // [`ignored`] names the others
+    for (shared, named) in chosen.named_tokens() {
+        let token = value_of(&saved, &named).to_string(); // empty if missing, never the shared one
+        saved.retain(|(key, _)| key != shared);
+        saved.push((shared.into(), token));
+    }
+    if let Some(record) = &chosen.record {
+        saved.push(("DOMAIN".into(), chosen.name.clone()));
+        saved.extend(record.settings().map(|(key, value)| (key.to_string(), value)));
+    }
+    Ok((saved, chosen))
+}
+
+fn no_domain<T>() -> Result<T> {
+    let message = "is required, because domains.json has the settings of each domain; nothing was saved";
+    config_error(Problem::with(Input::Domain, message))
+}
+
+fn domain_is_fixed<T>() -> Result<T> {
+    config_error("DOMAIN cannot be changed: domains.json has the settings of each domain; nothing was saved")
 }
 
 /// Every setting without a value.
@@ -599,24 +652,32 @@ impl Config {
     fn merge(path: PathBuf, mut values: HashMap<String, Option<String>>, overrides: &Overrides) -> Result<Config> {
         let place = Place::at(&path)?;
         let path = place.path().to_path_buf();
-        let split = store_beside(&path)?.is_some();
+        if let Place::Split { domain: Some(domain), .. } = place {
+            values.entry("DOMAIN".into()).or_default().get_or_insert(domain);
+        }
         let mut file_domain = String::new();
-        if let Place::Split { domain: Some(domain), .. } = &place {
-            file_domain = domain.clone();
-            values.entry("DOMAIN".into()).or_default().get_or_insert(domain.clone());
-        }
-        if exists_or_link(&path) {
-            for (key, value) in read_file(&path)? {
-                if split && !is_secret(&key) {
-                    continue; // left by an older cmail; `ignored` names it
-                }
-                if key == "DOMAIN" {
-                    file_domain = value.clone();
-                }
-                values.entry(key).or_default().get_or_insert(value);
+        let mut chosen = None;
+        let saved = if let Some(store) = store_beside(&path)? {
+            let current = values.get("DOMAIN").cloned().flatten().unwrap_or_default();
+            let domain = overrides.domain.clone().filter(|domain| !domain.is_empty()).unwrap_or(current.clone());
+            if !current.is_empty() && !domain.eq_ignore_ascii_case(&current) {
+                values.insert("CF_ZONE_ID".into(), None); // an exported one is not for the domain in the options
             }
+            let (saved, domain) = read_split(&path, &store, &domain)?;
+            file_domain = domain.name.clone();
+            chosen = Some(domain);
+            saved
+        } else if exists_or_link(&path) {
+            let saved = read_file(&path)?;
+            file_domain = value_of(&saved, "DOMAIN").to_string();
+            saved
+        } else {
+            Vec::new()
+        };
+        for (key, value) in saved {
+            values.entry(key).or_default().get_or_insert(value);
         }
-        let mut config = Config { path, values };
+        let mut config = Config { path, values, chosen };
         for (key, default) in [("GDDY_ENV", "prod"), ("ADDRESSES", "hello"), ("DRY_RUN", "0")] {
             if !config.is_set(key) {
                 config.put(key, default);
@@ -707,7 +768,20 @@ impl Config {
                 return config_error(format!("{key} has an invalid value"));
             }
         }
-        Ok(())
+        self.check_tokens()
+    }
+
+    /// An error if the domain uses a named token that `.env` does not have. The shared one is never used
+    /// instead.
+    pub fn check_tokens(&self) -> Result<()> {
+        let Some(chosen) = &self.chosen else { return Ok(()) };
+        match chosen.named_tokens().find(|(shared, named)| self.get(shared).is_empty() && self.get(named).is_empty()) {
+            None => Ok(()),
+            Some((_, named)) => config_error(
+                Problem::new(format!("{named} is not set in .env, and domains.json names it for {}", chosen.name))
+                    .next("; ", "add the token there, or correct its name in domains.json"),
+            ),
+        }
     }
 
     pub fn ready(&self) -> Result<()> {
@@ -721,7 +795,8 @@ impl Config {
     }
 
     /// Change one setting in the file, keeping comments and other lines; values are never printed.
-    /// A new DOMAIN clears the zone ID saved for the old one.
+    /// A new DOMAIN clears the zone ID saved for the old one. In the split layout DOMAIN can only be the
+    /// domain that this is for, which adds it to `domains.json` if it is not there.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         if !setting_valid(key, value) {
             return config_error("invalid configuration update");
@@ -729,21 +804,35 @@ impl Config {
         // Errors name the zone ID for a DOMAIN other than the one this has, as when it was saved first.
         let named = if key == "DOMAIN" && self.get("DOMAIN") != value { "CF_ZONE_ID" } else { key };
         let locked = match self.lock() {
-            Err(Error::Config(_)) => {
+            // An error about domains.json says what to correct in it.
+            Err(Error::Config(_)) if store_path(&self.path).is_none() => {
                 let problem = Problem::new(format!("could not save {named}"));
                 return config_error(problem.next("; ", "check file permissions"));
             }
             locked => locked?,
         };
-        let new_domain = key == "DOMAIN" && locked.get("DOMAIN") != value;
+        let new_domain = key == "DOMAIN" && locked.split.is_none() && locked.get("DOMAIN") != value;
         let zone = new_domain.then_some(("CF_ZONE_ID", ""));
         self.save_named(locked, &zone.into_iter().chain([(key, value)]).collect::<Vec<_>>(), named)
     }
 
-    /// Check that the file can be saved, without changing it: create and remove a file beside it, as
-    /// a save does. Setup calls this before it changes anything outside cmail, which it must record.
+    /// In the split layout, add the domain that this is for to `domains.json` if it is not there; an error
+    /// if this is for none. Setup needs it before the first answer that it saves.
+    pub fn ensure_domain(&mut self) -> Result<()> {
+        match &self.chosen {
+            None => Ok(()),
+            Some(chosen) if chosen.name.is_empty() => no_domain(),
+            Some(chosen) => self.set("DOMAIN", &chosen.name.clone()),
+        }
+    }
+
+    /// Check that the settings can be saved, without changing them: create and remove a file beside
+    /// theirs, as a save does. Setup calls this before it changes anything outside cmail, which it must record.
     /// It takes no lock, so another program may still change the file before the next save.
     pub fn check_saveable(&self) -> Result<()> {
+        if self.chosen.as_ref().is_some_and(|chosen| chosen.name.is_empty()) {
+            return no_domain();
+        }
         if try_write(&self.path).is_err() {
             return die(Problem::new("could not save the configuration")
                 .next(" — ", "check file/directory permissions and disk space, then re-run ")
@@ -753,35 +842,62 @@ impl Config {
         Ok(())
     }
 
-    /// Read the file and keep other programs from writing to it until the result is saved or dropped.
+    /// Read the files and keep other programs from writing to them until the result is saved or dropped.
     pub fn lock(&self) -> Result<Locked> {
-        Locked::open(&self.path)
+        self.lock_or_wait(|| {})
     }
 
     /// [`Config::lock`], calling `waiting` once, before it waits, if another program holds the lock.
     pub fn lock_or_wait(&self, waiting: impl FnOnce()) -> Result<Locked> {
-        Locked::open_or_wait(&self.path, waiting)
+        let domain = self.chosen.as_ref().map_or(self.get("DOMAIN"), |chosen| &chosen.name);
+        Locked::open_for(&self.path, Some(domain), waiting)
     }
 
-    /// Save settings chosen from what `locked` read, in one write.
+    /// Save settings chosen from what `locked` read, in one write to each file they belong in.
     pub fn save(&mut self, locked: Locked, changes: &[(&str, &str)]) -> Result<()> {
         let key = changes.last().map_or("", |(key, _)| key); // what the user set, after what follows from it
         self.save_named(locked, changes, key)
     }
 
-    /// [`Config::save`], naming `named` if the write fails.
+    /// [`Config::save`], naming `named` if the write to a single file fails.
     fn save_named(&mut self, locked: Locked, changes: &[(&str, &str)], named: &str) -> Result<()> {
         if !changes.iter().all(|(key, value)| setting_valid(key, value)) {
             return config_error("invalid configuration update");
         }
-        if locked.write(changes).is_err() {
-            return die(Problem::new(format!("could not save {named} in config"))
+        let failed = |problem: String| {
+            die(Problem::new(problem)
                 .next(" — ", "check file/directory permissions and disk space, then re-run ")
                 .step(Step::Setup)
-                .and("; do not share secret values"));
+                .and("; do not share secret values"))
+        };
+        let Some(split) = &locked.split else {
+            if locked.write(changes).is_err() {
+                return failed(format!("could not save {named} in config"));
+            }
+            changes.iter().for_each(|(key, value)| self.put(key, value));
+            return Ok(());
+        };
+        let names = |changes: &[(&str, &str)]| changes.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(", ");
+        let (tokens, settings): (Vec<_>, Vec<_>) = changes.iter().copied().partition(|(key, _)| is_secret(key));
+        let body = split.body(&settings)?; // refuses what cannot be saved, before the first write
+        if !tokens.is_empty() {
+            let keys: Vec<String> = tokens.iter().map(|(key, _)| split.chosen.token_key(key)).collect();
+            let renamed: Vec<_> = keys.iter().zip(&tokens).map(|(key, (_, token))| (key.as_str(), *token)).collect();
+            if locked.write(&renamed).is_err() {
+                return failed(format!("could not save {} in config", names(changes)));
+            }
+            tokens.iter().for_each(|(key, token)| self.put(key, token));
         }
-        for (key, value) in changes {
-            self.put(key, value);
+        if let Some(body) = body {
+            if replace_file(&locked.path.with_file_name(STORE_NAME), &body).is_err() {
+                let unsaved = names(&settings);
+                return failed(if tokens.is_empty() {
+                    format!("could not save {unsaved} in domains.json")
+                } else {
+                    format!("saved {} in .env, but could not save {unsaved} in domains.json", names(&tokens))
+                });
+            }
+            settings.iter().for_each(|(key, value)| self.put(key, value));
         }
         Ok(())
     }
@@ -789,11 +905,21 @@ impl Config {
 
 /// Change one setting as `cmail config set` does: `value` must fit and be valid for `key`, then `read`
 /// reads the file the program's way. With `domain`, the file must be for that domain, or for none yet:
-/// it then becomes this domain's, so the setting is not taken for another domain's later.
+/// it then becomes this domain's, so the setting is not taken for another domain's later. In the split
+/// layout `domain` must be in `domains.json`.
 pub fn set_checked(read: impl FnOnce() -> Result<Config>, domain: Option<&str>, key: &str, value: &str) -> Result<()> {
     check_value(key, value)?;
     // Compare a new DOMAIN with the saved one, as errors name the zone ID it clears.
     let mut config = read()?;
+    if let Some(chosen) = &mut config.chosen {
+        if key == "DOMAIN" {
+            return domain_is_fixed();
+        }
+        if let Some(domain) = domain {
+            chosen.name = domain.to_ascii_lowercase();
+        }
+        return config.set(key, value);
+    }
     if let Ok(saved) = read_file(&config.path) {
         config.put("DOMAIN", value_of(&saved, "DOMAIN"));
         if let Some(domain) = domain {
@@ -836,12 +962,58 @@ fn setting_valid(key: &str, value: &str) -> bool {
     key_valid(key) && (value.is_empty() || field_valid(key, value))
 }
 
-/// A configuration file as it is now, which no other cmail program changes while this lives. Change
-/// it at most once, from what this read, and never keep it during a question or a request.
+/// The configuration files as they are now, which no other cmail program changes while this lives.
+/// Change them at most once, from what this read, and never keep it during a question or a request.
 pub struct Locked {
+    /// The single file, or `.env` in the split layout.
     path: PathBuf,
     saved: Vec<(String, String)>,
+    split: Option<LockedSplit>,
     _lock: Option<fs::File>,
+}
+
+/// `domains.json` as it is now, and the domain to change in it.
+struct LockedSplit {
+    store: Store,
+    chosen: Chosen,
+}
+
+impl LockedSplit {
+    /// The content of `domains.json` with these settings changed for the domain, and nothing else; `None`
+    /// without any. A domain that is not there is an error even then: a token for it would become the
+    /// shared one.
+    fn body(&self, changes: &[(&str, &str)]) -> Result<Option<Vec<u8>>> {
+        let domain = &self.chosen.name;
+        let new_domain = changes.iter().find(|(key, _)| *key == "DOMAIN").map(|(_, value)| value);
+        if new_domain.is_some_and(|new| !new.eq_ignore_ascii_case(domain)) {
+            return domain_is_fixed();
+        }
+        if domain.is_empty() {
+            return if changes.is_empty() { Ok(None) } else { no_domain() };
+        }
+        let Some(mut record) = self.chosen.record.clone().or(new_domain.map(|_| Record::default())) else {
+            return config_error(
+                Problem::new(format!("{domain} is not in domains.json; nothing was saved"))
+                    .next("; ", "to add it, run ")
+                    .step(Step::Setup)
+                    .and(" for that domain"),
+            );
+        };
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        for (key, value) in changes.iter().filter(|(key, _)| *key != "DOMAIN") {
+            if !record.set(key, value) {
+                return config_error(
+                    Problem::new(format!("{key} is not saved in domains.json; nothing was saved"))
+                        .next("; ", "set it in the environment of a run instead"),
+                );
+            }
+        }
+        let mut store = self.store.clone();
+        store.put(domain, &record)?;
+        store.body().map(Some)
+    }
 }
 
 impl Locked {
@@ -851,16 +1023,35 @@ impl Locked {
 
     /// [`Locked::open`], calling `waiting` once, before it waits, if another program holds the lock.
     pub fn open_or_wait(path: &Path, waiting: impl FnOnce()) -> Result<Locked> {
-        let lock = lock_file(path, "nothing was saved", waiting)?;
-        Ok(Locked { path: path.to_path_buf(), saved: read_file(path)?, _lock: lock })
+        Locked::open_for(path, None, waiting)
     }
 
-    /// The saved value of `key`, without the environment or defaults; empty when there is none.
+    /// [`Locked::open_or_wait`] for `domain`, which only the split layout needs; without one, for the
+    /// domain that `path` means.
+    fn open_for(path: &Path, domain: Option<&str>, waiting: impl FnOnce()) -> Result<Locked> {
+        let place = Place::at(path)?;
+        let path = place.path().to_path_buf();
+        let _lock = lock_file(&path, "nothing was saved", waiting)?;
+        // Another program may have changed the files, or the layout, before the lock was free.
+        let Some(store) = store_beside(&path)? else {
+            return Ok(Locked { saved: read_file(&path)?, path, split: None, _lock });
+        };
+        let of_path = match &place {
+            Place::Split { domain, .. } => domain.as_deref(),
+            Place::File(_) => None,
+        };
+        let (saved, chosen) = read_split(&path, &store, domain.or(of_path).unwrap_or_default())?;
+        Ok(Locked { path, saved, split: Some(LockedSplit { store, chosen }), _lock })
+    }
+
+    /// The saved value of `key` for the domain, without the environment or defaults; empty when there is
+    /// none.
     pub fn get(&self, key: &str) -> &str {
         value_of(&self.saved, key)
     }
 
-    fn write(self, changes: &[(&str, &str)]) -> std::io::Result<()> {
+    /// Change these in the single file, or in `.env`.
+    fn write(&self, changes: &[(&str, &str)]) -> std::io::Result<()> {
         write_settings(&self.path, changes)
     }
 }
@@ -975,7 +1166,8 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 fn create_from_template(path: &Path) -> std::io::Result<()> {
     let _lock = lock_directory(path, LOCK_WAIT)?; // no program may change it before it is complete
-    write_new(path, TEMPLATE.as_bytes())
+    let template = if store_path(path).is_some() { SECRETS_TEMPLATE } else { TEMPLATE };
+    write_new(path, template.as_bytes())
 }
 
 /// A new private file, for the holder of the lock. It never replaces one, and leaves none if it fails.
@@ -1256,7 +1448,7 @@ mod tests {
             dir.path(),
             "# keep\nDOMAIN=example.com\nCF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nADDRESSES=hello",
         );
-        let mut config = Config { path: path.clone(), values: HashMap::new() };
+        let mut config = Config { path: path.clone(), values: HashMap::new(), chosen: None };
         for key in KEYS {
             config.values.insert(key.to_string(), None);
         }
@@ -1330,7 +1522,7 @@ mod tests {
     fn a_save_check_leaves_the_directory_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let path = private(dir.path(), "DOMAIN=example.com\n");
-        let config = Config { path: path.clone(), values: HashMap::new() };
+        let config = Config { path: path.clone(), values: HashMap::new(), chosen: None };
         config.check_saveable().unwrap();
         let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(names, ["config"]);
@@ -1451,7 +1643,7 @@ mod tests {
 
     #[test]
     fn redaction() {
-        let mut config = Config { path: PathBuf::new(), values: HashMap::new() };
+        let mut config = Config { path: PathBuf::new(), values: HashMap::new(), chosen: None };
         for key in KEYS {
             config.values.insert(key.to_string(), None);
         }
@@ -1710,6 +1902,340 @@ mod tests {
         // The template's empty settings are not worth a warning.
         tree(dir.path(), &[(".env", "DOMAIN=\nDEST_EMAIL=''\nCLOUDFLARE_API_TOKEN=token\n")]);
         assert!(ignored(&Place::at(&env).unwrap()).is_empty());
+    }
+
+    /// Two domains with fields that cmail does not know, before, between and after those it does.
+    const TWO: &str = r#"{
+  "note": "kept",
+  "version": 1,
+  "default": "example.com",
+  "domains": {
+    "example.com": {
+      "destination": "com@example.net",
+      "color": {"b": 1, "a": 2},
+      "addresses": ["hello", "contact"],
+      "zone_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "example.org": {
+      "sending_token": "client",
+      "destination": "org@example.net",
+      "zone_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "note": null
+    }
+  }
+}"#;
+    const TOKENS: &str = "# mine\nCLOUDFLARE_API_TOKEN=shared\nCF_SENDING_TOKEN=sending\nGDDY_PAT=pat\n\
+        CF_SENDING_TOKEN__CLIENT=client\nDEST_EMAIL=ignored@example.net\n";
+
+    /// A directory in the split layout with [`TWO`] and [`TOKENS`], and the path of its `.env`.
+    fn two_domains() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path(), &[("domains.json", TWO), (".env", TOKENS)]);
+        let env = dir.path().join(".env");
+        (dir, env)
+    }
+
+    fn for_domain(domain: &str) -> Overrides {
+        Overrides { domain: Some(domain.into()), ..Overrides::default() }
+    }
+
+    /// The configuration of a domain, as the files have it.
+    fn saved_as(env: &Path, domain: &str) -> Config {
+        Config::merge(env.to_path_buf(), unset(), &for_domain(domain)).unwrap()
+    }
+
+    fn config_problem<T: std::fmt::Debug>(result: Result<T>) -> Problem {
+        match result {
+            Err(Error::Config(problem)) => problem,
+            other => panic!("expected a configuration error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_saved_setting_changes_only_its_own_file_and_domain() {
+        let (dir, env) = two_domains();
+        let store = dir.path().join("domains.json");
+        let json = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
+        for (key, value, field, saved) in [
+            ("DEST_EMAIL", "new@example.net", "destination", r#""new@example.net""#),
+            ("ADDRESSES", "hello, info", "addresses", r#"["hello", "info"]"#),
+            ("NOTIFY_FROM", "alerts", "notify_from", r#""alerts""#),
+            (
+                "SAVED_INBOXES",
+                "b@example.com:me@example.net a@example.com:me@example.net,you@example.org",
+                "saved_inboxes",
+                r#"{"b@example.com": ["me@example.net"], "a@example.com": ["me@example.net", "you@example.org"]}"#,
+            ),
+            ("REGISTRAR", "godaddy", "registrar", r#""godaddy""#),
+            ("GDDY_ENV", "ote", "godaddy_env", r#""ote""#),
+            ("CF_ZONE_ID", "cccccccccccccccccccccccccccccccc", "zone_id", r#""cccccccccccccccccccccccccccccccc""#),
+            (
+                "CF_ACCOUNT_ID",
+                "dddddddddddddddddddddddddddddddd",
+                "account_id",
+                r#""dddddddddddddddddddddddddddddddd""#,
+            ),
+            ("ADDRESSES", "", "addresses", "[]"),
+            ("NOTIFY_FROM", "", "notify_from", r#""""#),
+        ] {
+            fs::write(&store, TWO).unwrap();
+            let mut config = saved_as(&env, "Example.COM");
+            config.set(key, value).unwrap();
+            assert_eq!(config.get(key), value, "{key}");
+            assert_eq!(saved_as(&env, "example.com").get(key), value.replace(", ", ","), "{key}");
+            let mut expected = json(TWO);
+            expected["domains"]["example.com"][field] = json(saved);
+            // Compared as text, because the order of the fields must be kept too.
+            let expected = serde_json::to_string_pretty(&expected).unwrap() + "\n";
+            assert_eq!(fs::read_to_string(&store).unwrap(), expected, "{key}");
+            assert_eq!(fs::metadata(&store).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(fs::read_to_string(&env).unwrap(), TOKENS, "{key}");
+        }
+        fs::write(&store, TWO).unwrap();
+        for (domain, key, saved_key) in [
+            ("example.com", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN"),
+            ("example.com", "CF_SENDING_TOKEN", "CF_SENDING_TOKEN"),
+            ("example.org", "CF_SENDING_TOKEN", "CF_SENDING_TOKEN__CLIENT"), // the shared one is not its own
+            ("example.org", "GDDY_PAT", "GDDY_PAT"),
+            ("", "CF_SENDING_TOKEN__CLIENT", "CF_SENDING_TOKEN__CLIENT"),
+        ] {
+            fs::write(&env, TOKENS).unwrap();
+            let mut config = saved_as(&env, domain);
+            config.set(key, "it's new").unwrap();
+            assert_eq!((config.get(key), saved_as(&env, domain).get(key)), ("it's new", "it's new"), "{key}");
+            let others = |body: &str| -> Vec<String> {
+                let prefix = format!("{saved_key}=");
+                body.lines().filter(|line| !line.starts_with(&prefix)).map(str::to_string).collect()
+            };
+            let now = fs::read_to_string(&env).unwrap();
+            assert_eq!(others(&now), others(TOKENS), "{key} of {domain}");
+            assert!(now.ends_with(&format!("{saved_key}='it'\\''s new'\n")), "{key} of {domain}: {now}");
+            assert_eq!(fs::read_to_string(&store).unwrap(), TWO, "{key} of {domain}");
+        }
+    }
+
+    #[test]
+    fn options_go_before_the_environment_the_files_and_the_defaults() {
+        let (_dir, env) = two_domains();
+        let read = |exported: &[(&str, &str)], overrides: &Overrides| {
+            let mut values = unset();
+            values.extend(exported.iter().map(|(key, value)| (key.to_string(), Some(value.to_string()))));
+            Config::merge(env.clone(), values, overrides).unwrap()
+        };
+        let options = Overrides {
+            destination: Some("option@example.net".into()),
+            token: Some("option".into()),
+            ..for_domain("example.com")
+        };
+        let exported = [("DEST_EMAIL", "exported@example.net"), ("CLOUDFLARE_API_TOKEN", "exported")];
+        for (exported, overrides, email, token) in [
+            (&exported[..], &options, "option@example.net", "option"),
+            (&exported, &for_domain("example.com"), "exported@example.net", "exported"),
+            (&[], &for_domain("example.com"), "com@example.net", "shared"),
+            (&[("DEST_EMAIL", "")], &for_domain("example.com"), "", "shared"), // exported empty is set
+        ] {
+            let config = read(exported, overrides);
+            assert_eq!((config.get("DEST_EMAIL"), config.get("CLOUDFLARE_API_TOKEN")), (email, token));
+        }
+        let config = read(&[], &for_domain("example.org"));
+        let defaults = ["ADDRESSES", "GDDY_ENV", "REGISTRAR", "DRY_RUN"].map(|key| config.get(key));
+        assert_eq!(defaults, ["hello", "prod", "manual", "0"]);
+
+        // The option goes before an exported DOMAIN, whose zone is never used for the other domain.
+        let zones = ["a", "b", "e"].map(|letter| letter.repeat(32));
+        let of_com = [("DOMAIN", "Example.com"), ("CF_ZONE_ID", zones[2].as_str())];
+        for (exported, overrides, domain, zone) in [
+            (&of_com[..], &Overrides::default(), "example.com", &zones[2]),
+            (&of_com, &for_domain("example.com"), "example.com", &zones[2]),
+            (&of_com, &for_domain("example.org"), "example.org", &zones[1]),
+            (&of_com[..1], &Overrides::default(), "example.com", &zones[0]),
+        ] {
+            let config = read(exported, overrides);
+            assert_eq!((config.get("DOMAIN"), config.get("CF_ZONE_ID")), (domain, zone.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_domain_uses_the_tokens_it_names_and_never_the_shared_ones_instead() {
+        for (key, field) in
+            [("CLOUDFLARE_API_TOKEN", "token"), ("CF_SENDING_TOKEN", "sending_token"), ("GDDY_PAT", "godaddy_token")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = dir.path().join(".env");
+            let store = format!(
+                r#"{{"version": 1, "domains": {{"example.com": {{"{field}": ""}}, "example.org": {{"{field}": "client_2"}}}}}}"#
+            );
+            tree(dir.path(), &[("domains.json", &store), (".env", &format!("{key}=shared\n{key}__CLIENT_2=own\n"))]);
+            assert_eq!(saved_as(&env, "example.com").get(key), "shared", "an empty name is none");
+            let config = saved_as(&env, "example.org");
+            config.validate().unwrap();
+            assert_eq!(config.get(key), "own");
+            assert_eq!(config.lock().unwrap().get(key), "own");
+
+            for missing in ["", &format!("{key}__CLIENT_2=\n"), &format!("{key}__CLIENT=other\n")] {
+                fs::write(&env, format!("{key}=shared\n{missing}")).unwrap();
+                saved_as(&env, "example.com").validate().unwrap();
+                let config = saved_as(&env, "example.org");
+                assert_eq!(config.get(key), "", "{missing}");
+                let message = format!("{key}__CLIENT_2 is not set in .env, and domains.json names it for example.org");
+                for result in [config.validate(), config.ready()] {
+                    assert_eq!(config_problem(result).message, message);
+                }
+                // A token for this run goes before the files, so none is missing.
+                let exported = unset().into_iter().chain([(key.to_string(), Some("exported".to_string()))]).collect();
+                let config = Config::merge(env.clone(), exported, &for_domain("example.org")).unwrap();
+                config.validate().unwrap();
+                assert_eq!(config.get(key), "exported");
+                // Saving the domain's token corrects it.
+                set_checked(|| Ok(saved_as(&env, "example.org")), Some("example.org"), key, "new").unwrap();
+                let config = saved_as(&env, "example.org");
+                config.validate().unwrap();
+                assert_eq!((config.get(key), saved_as(&env, "example.com").get(key)), ("new", "shared"));
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_of_two_domains_and_a_token_all_survive() {
+        let (_dir, env) = two_domains();
+        std::thread::scope(|scope| {
+            for (domain, key) in
+                [("example.com", "NOTIFY_FROM"), ("example.org", "NOTIFY_FROM"), ("example.org", "CF_SENDING_TOKEN")]
+            {
+                let env = &env;
+                scope.spawn(move || {
+                    let mut config = saved_as(env, domain); // read once, so each save must reread the files
+                    for round in 0..20 {
+                        let value = format!("{domain}-{round}");
+                        config.set(key, &value).unwrap();
+                        assert_eq!(saved_as(env, domain).get(key), value);
+                    }
+                });
+            }
+        });
+        let com = saved_as(&env, "example.com");
+        let org = saved_as(&env, "example.org");
+        assert_eq!((com.get("NOTIFY_FROM"), com.get("DEST_EMAIL")), ("example.com-19", "com@example.net"));
+        assert_eq!((org.get("NOTIFY_FROM"), org.get("DEST_EMAIL")), ("example.org-19", "org@example.net"));
+        assert_eq!((org.get("CF_SENDING_TOKEN"), com.get("CF_SENDING_TOKEN")), ("example.org-19", "sending"));
+    }
+
+    #[test]
+    fn a_save_that_fails_halfway_says_what_was_saved() {
+        let changes = [("DEST_EMAIL", "new@example.net"), ("GDDY_PAT", "new"), ("NOTIFY_FROM", "alerts")];
+        let failure = |result: Result<()>| match result {
+            Err(Error::Fail(problem)) => problem.message.clone(),
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        // The second file cannot be replaced: a directory is in its place.
+        let (dir, env) = two_domains();
+        let (store, aside) = (dir.path().join("domains.json"), dir.path().join("aside"));
+        let mut config = saved_as(&env, "example.com");
+        let locked = config.lock().unwrap();
+        fs::rename(&store, &aside).unwrap();
+        fs::create_dir(&store).unwrap();
+        let message = failure(config.save(locked, &changes));
+        assert_eq!(message, "saved GDDY_PAT in .env, but could not save DEST_EMAIL, NOTIFY_FROM in domains.json");
+        assert_eq!((config.get("GDDY_PAT"), config.get("DEST_EMAIL")), ("new", "com@example.net"));
+        fs::remove_dir(&store).unwrap();
+        fs::rename(&aside, &store).unwrap();
+        let now = saved_as(&env, "example.com");
+        assert_eq!((now.get("GDDY_PAT"), now.get("DEST_EMAIL")), ("new", "com@example.net"));
+        assert_eq!(fs::read_to_string(&store).unwrap(), TWO);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "no temporary file is left");
+        // Saving again finishes it.
+        let locked = config.lock().unwrap();
+        config.save(locked, &changes).unwrap();
+        assert_eq!(saved_as(&env, "example.com").get("DEST_EMAIL"), "new@example.net");
+
+        // The first file cannot be replaced: nothing is saved.
+        let (dir, env) = two_domains();
+        let mut config = saved_as(&env, "example.com");
+        let locked = config.lock().unwrap();
+        fs::rename(&env, dir.path().join("aside")).unwrap();
+        let message = failure(config.save(locked, &changes));
+        assert_eq!(message, "could not save DEST_EMAIL, GDDY_PAT, NOTIFY_FROM in config");
+        assert_eq!((config.get("GDDY_PAT"), config.get("DEST_EMAIL")), ("pat", "com@example.net"));
+        assert_eq!(fs::read_to_string(dir.path().join("domains.json")).unwrap(), TWO);
+    }
+
+    #[test]
+    fn a_setting_without_a_place_is_refused_before_anything_is_saved() {
+        let (dir, env) = two_domains();
+        let fixed = "DOMAIN cannot be changed: domains.json has the settings of each domain; nothing was saved";
+        let none = "is required, because domains.json has the settings of each domain; nothing was saved";
+        for (domain, key, value, message) in [
+            ("example.com", "DRY_RUN", "1", "DRY_RUN is not saved in domains.json; nothing was saved"),
+            ("example.com", "DOMAIN", "example.org", fixed),
+            ("example.com", "DOMAIN", "", fixed),
+            ("", "DOMAIN", "example.net", fixed),
+            ("", "DEST_EMAIL", "a@example.net", none),
+            ("example.net", "DEST_EMAIL", "a@example.net", "example.net is not in domains.json; nothing was saved"),
+            // They would become the shared ones.
+            ("example.net", "CLOUDFLARE_API_TOKEN", "x", "example.net is not in domains.json; nothing was saved"),
+            ("example.net", "CF_SENDING_TOKEN", "x", "example.net is not in domains.json; nothing was saved"),
+            ("example.net", "GDDY_PAT", "x", "example.net is not in domains.json; nothing was saved"),
+        ] {
+            let mut config = saved_as(&env, domain);
+            // The token could be saved, but goes with the refused setting.
+            let locked = config.lock().unwrap();
+            let problem = config_problem(config.save(locked, &[("GDDY_PAT", "new"), (key, value)]));
+            assert_eq!(problem.message, message, "{key} for {domain:?}");
+            let checked = set_checked(|| Ok(saved_as(&env, domain)), None, key, value);
+            assert_eq!(config_problem(checked).message, message, "{key} for {domain:?}");
+            assert_eq!(fs::read_to_string(&env).unwrap(), TOKENS);
+            assert_eq!(fs::read_to_string(dir.path().join("domains.json")).unwrap(), TWO);
+        }
+        // An error in domains.json is shown as it is.
+        let broken = TWO.replace(r#""org@example.net""#, "7");
+        let config = saved_as(&env, "example.org");
+        fs::write(dir.path().join("domains.json"), broken).unwrap();
+        let problem = config_problem(config.clone().set("NOTIFY_FROM", "alerts"));
+        assert_eq!(problem.message, "domains.json: destination of example.org must be text");
+        saved_as(&env, "example.com").set("NOTIFY_FROM", "alerts").unwrap(); // the other domain is usable
+    }
+
+    #[test]
+    fn setup_adds_the_domain_that_it_is_for() {
+        let (_dir, env) = two_domains();
+        let problem = config_problem(saved_as(&env, "").ensure_domain());
+        assert_eq!(problem.input, Some(Input::Domain));
+        assert_eq!(config_problem(saved_as(&env, "").check_saveable()).input, Some(Input::Domain));
+        let mut config = saved_as(&env, "Example.NET");
+        config.check_saveable().unwrap();
+        config.ensure_domain().unwrap();
+        config.set("DEST_EMAIL", "net@example.net").unwrap();
+        config.ensure_domain().unwrap(); // which changes nothing now
+        assert_eq!(saved_as(&env, "example.net").get("DEST_EMAIL"), "net@example.net");
+        for domain in ["example.com", "example.org"] {
+            assert!(!saved_as(&env, domain).get("CF_ZONE_ID").is_empty(), "{domain}");
+        }
+        assert_eq!(fs::read_to_string(&env).unwrap(), TOKENS);
+    }
+
+    #[test]
+    fn a_save_goes_where_the_layout_is_when_the_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join(".env");
+        let body = "DOMAIN=example.com\nDEST_EMAIL=old@example.net\n";
+        tree(dir.path(), &[(".env", body)]);
+        let mut config = Config::saved(env.clone()).unwrap();
+        tree(dir.path(), &[("domains.json", TWO)]);
+        config.set("DEST_EMAIL", "new@example.net").unwrap();
+        assert_eq!(fs::read_to_string(&env).unwrap(), body);
+        assert_eq!(saved_as(&env, "example.com").get("DEST_EMAIL"), "new@example.net");
+
+        // The lock is on the directory of both files for the old path of a domain too.
+        let old = dir.path().join("domains/example.org.env");
+        let locked = Locked::open(&old).unwrap();
+        assert_eq!(locked.get("DEST_EMAIL"), "org@example.net");
+        assert!(lock_directory(&env, Duration::ZERO).is_err());
+        drop(locked);
+        // Without .env, the settings of a domain can still be read and saved.
+        fs::remove_file(&env).unwrap();
+        Config::saved(old.clone()).unwrap().set("NOTIFY_FROM", "alerts").unwrap();
+        assert_eq!(Config::saved(old).unwrap().get("NOTIFY_FROM"), "alerts");
+        assert!(!env.exists());
     }
 
     #[test]
