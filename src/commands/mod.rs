@@ -67,7 +67,8 @@ fn single_file(command: Option<&Command>, chosen: Option<&str>, source: &Source)
         None if own => without_domain(Some(&path.display().to_string())),
         _ => "cmail".into(),
     };
-    if domain.is_none() && *path == config::default_path() {
+    let unchanged = name == "cmail" || matches!(command, Some(Command::Forward(_)));
+    if domain.is_none() && *path == config::default_path() && unchanged {
         return Program::for_default_file(name);
     }
     let stands_in = chosen.is_none() && found != *path;

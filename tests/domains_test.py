@@ -1404,6 +1404,11 @@ class Domains(unittest.TestCase):
         _, err = self.cmail('notify', 'hi', env=styled, code=3)
         self.assertIn('run cmail sending enable in a terminal,\n', plain(err))
         self.assertTrue(all(len(line) <= 80 for line in plain(err).splitlines()), err)
+        # But a command for it is whole too when it needs --config, because the environment names another one.
+        named = {**styled, 'CMAIL_CONFIG': str(path)}
+        _, err = self.cmail('notify', 'hi', '--config', self.default, env=named, code=3)
+        with self.changes_only(self.default):
+            self.shell(f"cmail --config '{self.default}' config set CF_SENDING_TOKEN --stdin", plain(err), stdin='token-send\n', env=named)
 
     def test_a_chosen_file_of_another_domain(self):
         chosen = self.home / 'chosen.env'
