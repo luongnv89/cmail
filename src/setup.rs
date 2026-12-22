@@ -83,6 +83,7 @@ impl Setup {
         ctx.step_of(2, SETUP_STEPS, "Configuration");
         config::ensure_file(ctx, &self.config.path)?;
         let mut config = Config::load(self.path, &self.overrides).map_err(Stopped::Unreadable)?;
+        config.ensure_domain()?;
         if let Some(domain) = &self.overrides.domain {
             config.set("DOMAIN", &domain.to_ascii_lowercase())?;
             config.set("CF_ZONE_ID", "")?;

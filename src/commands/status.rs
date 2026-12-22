@@ -200,6 +200,7 @@ fn forwarding(rows: &[(Line, String, Line)], room: usize) -> Vec<Line> {
 pub fn default_list(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
     if !ui.options.json {
         let configured = Config::read(source.path.clone(), &source.overrides())
+            .and_then(|config| config.check_tokens().map(|()| config))
             .map_or(true, |c| !c.get("DOMAIN").is_empty() && !c.get("CLOUDFLARE_API_TOKEN").is_empty());
         if !configured {
             crate::cli::print_help(&ui.options.out);

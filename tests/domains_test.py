@@ -898,6 +898,89 @@ class Domains(unittest.TestCase):
         self.assertEqual(self.cmail('list', '--domain', 'example.org')[1], '')
         self.assertEqual(self.cmail('completion', 'bash')[1], '')
 
+    def split(self, **records):
+        """The split layout with a shared token; each record is for the domain name.org."""
+        self.private(self.default, 'CLOUDFLARE_API_TOKEN=token-shared\n')
+        domains = {name + '.org': record for name, record in records.items()}
+        path = self.default.with_name('domains.json')
+        self.private(path, json.dumps({'version': 1, 'domains': domains}))
+        return path, lambda name: json.loads(path.read_text())['domains'][name + '.org']
+
+    def test_config_set_saves_to_the_domain_in_the_split_layout(self):
+        path, record = self.split(example={'note': 'kept'}, other={'destination': OWNER})
+        env = self.default.read_bytes()
+        ways = ((('--domain', 'Example.org'), {}, 'a'), (('--config', self.own), {}, 'b'), ((), {'CMAIL_CONFIG': str(self.own)}, 'c'),
+                ((), {'DOMAIN': 'example.org'}, 'd'))
+        for args, variables, local in ways:
+            with self.subTest(args=args, env=variables):
+                out, err = self.cmail('config', 'set', 'NOTIFY_FROM', local, *args, env=variables)
+                self.assertEqual((out, err), ('Updated NOTIFY_FROM (value hidden).\n', ''))
+                self.assertEqual(record('example'), {'note': 'kept', 'notify_from': local})
+                shown = json.loads(self.cmail('config', 'show', *args, '--format', 'json', env=variables)[0])['data']['settings']
+                self.assertEqual((shown['DOMAIN'], shown['NOTIFY_FROM']), ('example.org', local))
+        self.assertEqual(record('other'), {'destination': OWNER})
+        self.assertMode(path, 0o600)
+        before = path.read_bytes()
+        for args, message in (
+                (('DEST_EMAIL', OWNER), '--domain is required, because domains.json has the settings of each domain; nothing was saved'),
+                (('DEST_EMAIL', OWNER, '--domain', 'new.example'), 'new.example is not in domains.json; nothing was saved; to add it, run cmail setup for that domain'),
+                (('DRY_RUN', '1', '--domain', 'example.org'), 'DRY_RUN is not saved in domains.json; nothing was saved'),
+                (('DOMAIN', 'new.example', '--domain', 'example.org'), 'DOMAIN cannot be changed')):
+            with self.subTest(args=args):
+                out, err = self.cmail('config', 'set', *args, code=3)
+                self.assertEqual(out, '')
+                self.assertIn(message, ' '.join(err.split()))
+        self.assertEqual((path.read_bytes(), self.default.read_bytes()), (before, env))
+        self.assertFalse(self.own.exists())
+
+    def test_programs_that_save_two_domains_at_once_lose_nothing(self):
+        keys = (('DEST_EMAIL', 'destination', 'me@example.net'), ('NOTIFY_FROM', 'notify_from', 'alerts'),
+                ('REGISTRAR', 'registrar', 'godaddy'), ('GDDY_ENV', 'godaddy_env', 'ote'), ('CF_ZONE_ID', 'zone_id', 'e' * 32))
+        path, record = self.split(example={}, other={})
+        with self.lock(path):  # so that every program is waiting before the first one saves
+            started = [self.start('config', 'set', key, value, '--domain', name + '.org')
+                       for key, _, value in keys for name in ('example', 'other')]
+            time.sleep(0.5)
+            self.assertEqual([process.poll() for process in started], [None] * len(started))
+        for process in started:
+            self.finish(process)
+        for name in ('example', 'other'):
+            self.assertEqual(record(name), {field: value for _, field, value in keys})
+
+    def test_a_missing_named_token_is_an_error_that_names_it(self):
+        self.split(example={'token': 'client'}, other={})
+        message = 'CLOUDFLARE_API_TOKEN__CLIENT is not set in .env, and domains.json names it for example.org'
+        for args in ((), ('list',), ('status',), ('config', 'check'), ('doctor',), ('setup', '--dry-run'), ('notify', 'done')):
+            with self.subTest(args=args):
+                self.assertIn(message, ' '.join(self.cmail(*args, '--domain', 'example.org', code=3)[1].split()))
+        self.assertEqual(self.tokens(), set())
+        self.cmail('config', 'check', '--domain', 'other.org', code=3)  # its own settings are missing, but not a token
+        self.private(self.default, 'CLOUDFLARE_API_TOKEN=token-shared\nCLOUDFLARE_API_TOKEN__CLIENT=token-client\n')
+        self.cmail('list', '--domain', 'example.org')
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-client')})
+
+    def test_setup_and_forward_save_to_the_domain_in_the_split_layout(self):
+        path, record = self.split(other={'destination': 'other@example.net', 'zone_id': 'e' * 32})
+        other, env = record('other'), self.default.read_bytes()
+        # Without a domain there is no place for an answer, so setup asks nothing.
+        err = self.cmail('setup', terminal=True, code=3)[1]
+        self.assertIn('--domain is required', err)
+        out, err = self.cmail('setup', '--domain', 'Example.org', '--destination', OWNER, '--addresses', 'hello', terminal=True)
+        self.assertIn('hello@example.org -> owner@example.net', out)
+        self.assertNotIn('ignored', err)
+        saved = {'destination': OWNER, 'addresses': ['hello'], 'zone_id': 'c' * 32}
+        self.assertEqual(record('example'), saved)
+        self.cmail('forward', 'hello', '--save', 'new@example.org', '--domain', 'example.org', terminal=True)
+        self.assertEqual(record('example'), {**saved, 'saved_inboxes': {'hello@example.org': [OWNER, 'new@example.org']}})
+        self.assertEqual((record('other'), self.default.read_bytes()), (other, env))
+        # A .env that setup creates holds only tokens too.
+        self.default.unlink()
+        err = self.cmail('setup', '--domain', 'example.org', terminal=True, env={'CLOUDFLARE_API_TOKEN': 'token-new'})[1]
+        self.assertNotIn('ignored', err)
+        self.assertEqual(self.cmail('list', '--domain', 'example.org')[1], '')
+        self.assertIn("CLOUDFLARE_API_TOKEN='token-new'\n", self.default.read_text())
+        self.assertNotRegex(self.default.read_text(), r'(?m)^(DOMAIN|DEST_EMAIL|ADDRESSES|REGISTRAR|GDDY_ENV)=')
+
 
 if __name__ == '__main__':
     unittest.main()
