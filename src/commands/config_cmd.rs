@@ -20,15 +20,16 @@ pub fn run(ui: &Ui, command: &ConfigCommand, source: Source) -> Result<()> {
         ConfigCommand::Check => check_ready(ui, source),
         ConfigCommand::Set { key, value, stdin } => set(ui, source, key, value.as_deref(), *stdin),
         ConfigCommand::Path => {
-            ui.print(&source.path.display().to_string());
+            ui.print(&source.place()?.path().display().to_string());
             Ok(())
         }
     }
 }
 
 fn init(ui: &Ui, source: &Source) -> Result<()> {
-    let path = source.path.display().to_string();
-    if !config::init(&source.path, source.domain.as_deref())? {
+    let place = source.place()?;
+    let path = place.path().display().to_string();
+    if !config::init(place.path(), source.domain.as_deref())? {
         ui.print(&format!("Configuration already exists: {path}"));
         return Ok(());
     }

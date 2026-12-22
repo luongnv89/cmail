@@ -4,12 +4,14 @@
 //! The file is `KEY=value` lines with shell-style quoting, mode 600, owned by
 //! the user, and never a symlink. Writes replace it by a same-directory rename.
 //!
-//! A domain may have a file of its own, `domains/<domain>.env` beside the default file. Any program
-//! may write to a file at any time, so every change holds a lock from reading it to the rename
-//! ([`Locked`]).
+//! A domain may have a file of its own, `domains/<domain>.env` beside the default file. With
+//! `domains.json` beside it, a file named `.env` holds only tokens: the split layout ([`Place`]).
+//! Any program may write to a file at any time, so every change holds a lock from reading it to the
+//! rename ([`Locked`]).
 
 use crate::context::Context;
 use crate::error::{config_error, die, Error, Problem, Result, Step};
+use crate::store::Store;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -107,14 +109,87 @@ fn absolute(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Where the settings of a domain are. [`Place::at`] says which place a path means.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// One file with every setting and token.
+    File(PathBuf),
+    /// The split layout: the tokens in `env`, and the settings of each domain in `domains.json` beside
+    /// it. `domain` is the one the path was for, if it was for one.
+    Split { env: PathBuf, domain: Option<String> },
+}
+
+impl Place {
+    /// The place that `path` means. The path of a domain's own file still means that domain once the
+    /// file is gone and `domains.json` has the domain, so scripts that name the file keep working.
+    pub fn at(path: &Path) -> Result<Place> {
+        if store_path(path).is_some() {
+            return Ok(Place::Split { env: path.to_path_buf(), domain: None });
+        }
+        if let Some((env, domain)) = parse_own_path(path).filter(|_| !exists_or_link(path)) {
+            if store_beside(&env)?.is_some_and(|store| store.has(&domain)) {
+                return Ok(Place::Split { env, domain: Some(domain) });
+            }
+        }
+        Ok(Place::File(path.to_path_buf()))
+    }
+
+    /// The file that holds the tokens, and in a single file everything else too.
+    pub fn path(&self) -> &Path {
+        match self {
+            Place::File(path) | Place::Split { env: path, .. } => path,
+        }
+    }
+
+    /// The file that holds the settings of the domain.
+    pub fn settings_path(&self) -> PathBuf {
+        match self {
+            Place::File(path) => path.clone(),
+            Place::Split { env, .. } => env.with_file_name(STORE_NAME),
+        }
+    }
+}
+
+const STORE_NAME: &str = "domains.json";
+
+/// `domains.json` beside `path`, if there is one and `path` is named `.env`. One that cannot be read
+/// counts too: its error must show, instead of `.env` being read as a single file.
+fn store_path(path: &Path) -> Option<PathBuf> {
+    let store = path.with_file_name(STORE_NAME);
+    (path.file_name() == Some(".env".as_ref()) && exists_or_link(&store)).then_some(store)
+}
+
+/// The content of `domains.json` beside `path` in the split layout; `None` when `path` is a single file.
+pub fn store_beside(path: &Path) -> Result<Option<Store>> {
+    store_path(path).map(|store| Store::read(&store)).transpose()
+}
+
+/// For `<dir>/domains/<domain>.env`, `<dir>/.env` and the lowercase domain.
+fn parse_own_path(path: &Path) -> Option<(PathBuf, String)> {
+    let directory = path.parent().filter(|directory| directory.file_name() == Some("domains".as_ref()))?;
+    let domain = path.file_name()?.to_str()?.strip_suffix(".env")?.to_ascii_lowercase();
+    Some((directory.with_file_name(".env"), domain))
+}
+
 /// Where the settings of `domain` belong when the user chose no file: in the default file if it is for
-/// this domain, or for none yet, and otherwise in the domain's own file, which may not exist.
+/// this domain, or for none yet, and otherwise in the domain's own file, which may not exist. In the
+/// split layout the default file stands for every domain.
 pub fn home_path(domain: &str) -> PathBuf {
     home_path_in(&default_path(), domain)
 }
 
 /// [`home_path`] with `default` as the default file, such as the one a program was given to use.
 pub fn home_path_in(default: &Path, domain: &str) -> PathBuf {
+    match store_beside(default) {
+        Ok(None) => {}
+        // A file in domains/ is not hidden by domains.json: it stays in use until its domain is there.
+        Ok(Some(store)) if !store.has(domain) => {
+            let own = domain_path(default, domain).filter(|path| exists_or_link(path));
+            return own.unwrap_or_else(|| default.to_path_buf());
+        }
+        // Reading the default file reports a domains.json that cannot be read.
+        _ => return default.to_path_buf(),
+    }
     if let Some(own) = own_file(default, domain) {
         return own;
     }
@@ -144,9 +219,10 @@ fn own_file(default: &Path, domain: &str) -> Option<PathBuf> {
     (!saved_for(default, domain)).then_some(own)
 }
 
-/// Whether the file at `path` is readable and has this `DOMAIN`.
+/// Whether the file at `path` is readable and has this `DOMAIN`, which a split `.env` never does.
 pub fn saved_for(path: &Path, domain: &str) -> bool {
-    read_file(path).is_ok_and(|saved| value_of(&saved, "DOMAIN").eq_ignore_ascii_case(domain))
+    store_path(path).is_none()
+        && read_file(path).is_ok_and(|saved| value_of(&saved, "DOMAIN").eq_ignore_ascii_case(domain))
 }
 
 /// A configuration file, and the domain to use it for when that is given apart from it.
@@ -163,6 +239,10 @@ impl From<PathBuf> for Source {
 }
 
 impl Source {
+    pub fn place(&self) -> Result<Place> {
+        Place::at(&self.path)
+    }
+
     pub fn overrides(&self) -> Overrides {
         Overrides { domain: self.domain.clone(), ..Overrides::default() }
     }
@@ -181,6 +261,20 @@ pub fn exported(path: &Path, overrides: &Overrides) -> Vec<&'static str> {
 /// The value of `key` among a file's assignments; empty when it has none.
 pub fn value_of<'a>(saved: &'a [(String, String)], key: &str) -> &'a str {
     saved.iter().find(|(k, _)| k == key).map(|(_, value)| value.as_str()).unwrap_or_default()
+}
+
+/// The settings that `saved` has a value for and that do not belong in a file with only tokens, by name.
+pub fn domain_settings(saved: &[(String, String)]) -> Vec<&'static str> {
+    KEYS.into_iter().filter(|key| !is_secret(key) && !value_of(saved, key).is_empty()).collect()
+}
+
+/// The settings that cmail ignores in a split `.env`, by name. An older cmail may have saved them there.
+/// None when the file cannot be read, which every command that uses it reports.
+pub fn ignored(place: &Place) -> Vec<&'static str> {
+    match place {
+        Place::File(_) => Vec::new(),
+        Place::Split { env, .. } => read_file(env).map(|saved| domain_settings(&saved)).unwrap_or_default(),
+    }
 }
 
 /// Values given on the command line (setup, list, forward), or typed into the desktop app.
@@ -503,9 +597,19 @@ impl Config {
     }
 
     fn merge(path: PathBuf, mut values: HashMap<String, Option<String>>, overrides: &Overrides) -> Result<Config> {
+        let place = Place::at(&path)?;
+        let path = place.path().to_path_buf();
+        let split = store_beside(&path)?.is_some();
         let mut file_domain = String::new();
+        if let Place::Split { domain: Some(domain), .. } = &place {
+            file_domain = domain.clone();
+            values.entry("DOMAIN".into()).or_default().get_or_insert(domain.clone());
+        }
         if exists_or_link(&path) {
             for (key, value) in read_file(&path)? {
+                if split && !is_secret(&key) {
+                    continue; // left by an older cmail; `ignored` names it
+                }
                 if key == "DOMAIN" {
                     file_domain = value.clone();
                 }
@@ -1496,5 +1600,144 @@ mod tests {
         let config = Config::load(path, &overrides).unwrap();
         assert_eq!(config.get("GDDY_ENV"), "prod", "an empty environment override changes nothing");
         assert_eq!(config.get("GDDY_PAT"), "", "an empty token override clears the file's");
+    }
+
+    /// Write private files under `dir`, each with its path and content.
+    fn tree(dir: &Path, files: &[(&str, &str)]) {
+        for (name, body) in files {
+            let path = dir.join(name);
+            create_private_dir(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    const STORE: &str = r#"{"version": 1, "domains": {"example.org": {}, "bad.example": "not a record"}}"#;
+
+    #[test]
+    fn a_path_means_a_single_file_or_the_split_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let place = |name: &str| Place::at(&at(name)).unwrap();
+        let split = |domain: Option<&str>| Place::Split { env: at(".env"), domain: domain.map(str::to_string) };
+        let names = [".env", "work.env", "domains/example.org.env", "domains/example.net.env"];
+        for name in names {
+            assert_eq!(place(name), Place::File(at(name)), "without domains.json, {name}");
+        }
+
+        tree(dir.path(), &[("domains.json", STORE)]);
+        assert_eq!(place(".env"), split(None), "a missing .env too");
+        tree(dir.path(), &names.map(|name| (name, "")));
+        assert_eq!(place(".env"), split(None));
+        assert_eq!((place(".env").path(), place(".env").settings_path()), (&*at(".env"), at("domains.json")));
+        for name in &names[1..] {
+            assert_eq!(place(name), Place::File(at(name)), "{name}");
+            assert_eq!(place(name).settings_path(), at(name));
+        }
+
+        // A domain's own path goes on meaning the domain, unless domains.json does not have it.
+        fs::remove_dir_all(at("domains")).unwrap();
+        for name in ["domains/example.org.env", "domains/Example.ORG.env"] {
+            assert_eq!(place(name), split(Some("example.org")), "{name}");
+        }
+        assert_eq!(place("domains/bad.example.env"), split(Some("bad.example")));
+        for name in ["domains/example.net.env", "domains/example.org", "example.org.env", "other/example.org.env"] {
+            assert_eq!(place(name), Place::File(at(name)), "{name}");
+        }
+        create_private_dir(&at("domains")).unwrap();
+        std::os::unix::fs::symlink(at("nowhere"), at("domains/example.org.env")).unwrap();
+        assert_eq!(
+            place("domains/example.org.env"),
+            Place::File(at("domains/example.org.env")),
+            "a broken link is there"
+        );
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_an_error_and_not_a_single_file() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path(), &[("domains.json", STORE), (".env", "DOMAIN=example.com\n"), ("work.env", "")]);
+        fs::set_permissions(dir.path().join("domains.json"), fs::Permissions::from_mode(0o644)).unwrap();
+        for name in [".env", "domains/example.org.env"] {
+            let Err(Error::Config(problem)) = Config::saved(dir.path().join(name)) else { panic!("{name}") };
+            assert_eq!(problem.message, "domains.json must have mode 600", "{name}");
+        }
+        Config::saved(dir.path().join("work.env")).unwrap();
+        assert_eq!(home_path_in(&dir.path().join(".env"), "example.org"), dir.path().join(".env"));
+    }
+
+    #[test]
+    fn a_split_env_gives_only_its_tokens() {
+        const FULL: &str = "DOMAIN=example.com\nDEST_EMAIL=not-an-email\nADDRESSES=contact\nNOTIFY_FROM=alerts\n\
+            SAVED_INBOXES=a@example.com:me@example.net\nREGISTRAR=godaddy\nGDDY_ENV=ote\n\
+            CF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nCF_ACCOUNT_ID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nDRY_RUN=1\n\
+            CLOUDFLARE_API_TOKEN=token\nCF_SENDING_TOKEN=sending\nGDDY_PAT=pat\nGDDY_PAT__CLIENT=client\n";
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path(), &[("domains.json", STORE), (".env", FULL), ("work.env", FULL)]);
+        let single = Config::saved(dir.path().join("work.env")).unwrap();
+        for (key, value) in parse(FULL.as_bytes()).unwrap() {
+            assert_eq!(single.get(&key), value);
+        }
+        let env = dir.path().join(".env");
+        let old = dir.path().join("domains/example.org.env");
+        for (path, domain) in [(&env, ""), (&old, "example.org")] {
+            let config = Config::saved(path.clone()).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.path, env);
+            let expected = [
+                ("DOMAIN", domain),
+                ("DEST_EMAIL", ""),
+                ("ADDRESSES", "hello"),
+                ("NOTIFY_FROM", ""),
+                ("SAVED_INBOXES", ""),
+                ("REGISTRAR", "manual"),
+                ("GDDY_ENV", "prod"),
+                ("CF_ZONE_ID", ""),
+                ("CF_ACCOUNT_ID", ""),
+                ("DRY_RUN", "0"),
+                ("CLOUDFLARE_API_TOKEN", "token"),
+                ("CF_SENDING_TOKEN", "sending"),
+                ("GDDY_PAT", "pat"),
+                ("GDDY_PAT__CLIENT", "client"),
+            ];
+            for (key, value) in expected {
+                assert_eq!(config.get(key), value, "{key} of {}", path.display());
+            }
+            let ignored = ignored(&Place::at(path).unwrap());
+            assert_eq!(ignored, KEYS.into_iter().filter(|key| !is_secret(key)).collect::<Vec<_>>());
+        }
+        assert!(ignored(&Place::at(&dir.path().join("work.env")).unwrap()).is_empty());
+        // The template's empty settings are not worth a warning.
+        tree(dir.path(), &[(".env", "DOMAIN=\nDEST_EMAIL=''\nCLOUDFLARE_API_TOKEN=token\n")]);
+        assert!(ignored(&Place::at(&env).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn domains_json_hides_no_file_of_a_domain_it_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join(".env");
+        let own = |domain: &str| dir.path().join(format!("domains/{domain}.env"));
+        let home = |domain: &str| home_path_in(&env, domain);
+        let files =
+            [(".env", "DOMAIN=example.com\n"), ("domains/example.org.env", ""), ("domains/example.net.env", "")];
+        tree(dir.path(), &files);
+        for (domain, path) in
+            [("example.com", &env), ("example.org", &own("example.org")), ("new.example", &own("new.example"))]
+        {
+            assert_eq!(&home(domain), path, "without domains.json, {domain}");
+        }
+        assert!(saved_for(&env, "example.com"));
+
+        tree(dir.path(), &[("domains.json", STORE)]);
+        for (domain, path) in [
+            ("example.net", &own("example.net")),
+            ("example.org", &env), // domains.json has it
+            ("Example.ORG", &env),
+            ("new.example", &env),
+            ("example.com", &env),
+        ] {
+            assert_eq!(&home(domain), path, "with domains.json, {domain}");
+        }
+        assert!(!saved_for(&env, "example.com"), "that DOMAIN is ignored");
     }
 }
