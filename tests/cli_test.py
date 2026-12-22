@@ -1782,7 +1782,7 @@ esac''')
                 ('not-an-email', {}, 2, '--save must be an email address'),
                 (self.NEW, {'SAVED_INBOXES': ''}, 3, 'unset SAVED_INBOXES in the environment'),
                 (self.NEW, {'SAVED_INBOXES': 'hello@example.com:a@example.net'}, 3, 'unset SAVED_INBOXES in the environment'),
-                (self.NEW, missing, 3, f"missing.env with cmail --config '{missing['ENV_FILE']}' config init")):
+                (self.NEW, missing, 3, f"missing.env with cmail --config '{missing['ENV_FILE']}' --domain example.com config init")):
             with self.subTest(inbox=inbox, env=env):
                 result = self.tty_forward('hello', '--save', inbox, env=env)
                 self.assertEqual(result.returncode, code, result.stderr)

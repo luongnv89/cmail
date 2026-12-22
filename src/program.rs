@@ -45,21 +45,38 @@ impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.name)?;
         match &self.file {
-            Some(SingleFile { domain: Some(domain), path, .. }) if !found_in(path, domain) => {
-                write!(f, " --domain {domain}")
-            }
-            _ => Ok(()),
+            Some(file) => match file.run_domain() {
+                Some(domain) if !found_in(&file.path, &domain) => write!(f, " --domain {domain}"),
+                _ => Ok(()),
+            },
+            None => Ok(()),
         }
     }
 }
 
+impl SingleFile {
+    /// The domain to name: the one given with --domain, else a valid exported DOMAIN, which can be for this run
+    /// only. Without --domain, messages for the default file stay as they are.
+    fn run_domain(&self) -> Option<String> {
+        let exported = || exported_domain().filter(|domain| self.path != default_path() && domain_valid(domain));
+        self.domain.clone().or_else(|| exported().map(|domain| domain.to_ascii_lowercase()))
+    }
+}
+
+/// The exported DOMAIN, which goes before the one in a file, also when it is empty.
+fn exported_domain() -> Option<String> {
+    std::env::var_os("DOMAIN").map(|domain| domain.to_string_lossy().into_owned())
+}
+
+/// Whether no other domain than `domain` is exported.
+fn none_exported_but(domain: &str) -> bool {
+    exported_domain().is_none_or(|other| other.eq_ignore_ascii_case(domain))
+}
+
 /// Whether a run on the file at `path` is for `domain` without --domain, as far as the file tells: one that
-/// cannot be read can be for another. An exported DOMAIN goes before the
-/// one in the file; for the default file that is left as it always was.
+/// cannot be read can be for another.
 fn found_in(path: &Path, domain: &str) -> bool {
-    let same = |other: &str| other.eq_ignore_ascii_case(domain);
-    let exported = std::env::var_os("DOMAIN").filter(|_| path != default_path());
-    saved_domain(path).is_some_and(|saved| same(&saved)) && exported.is_none_or(|other| same(&other.to_string_lossy()))
+    saved_domain(path).is_some_and(|saved| saved.eq_ignore_ascii_case(domain)) && none_exported_but(domain)
 }
 
 /// The DOMAIN in the file at `path`, empty without one or without a file; `None` when it cannot be read.
@@ -100,18 +117,26 @@ impl Program {
     }
 
     /// The name for `config set`, which refuses --domain on a file that is for another domain. The setting
-    /// belongs in the file all the same: the run used what is in it.
+    /// belongs in the file all the same: the run used what is in it. An exported DOMAIN is not saved with it.
     pub fn for_set(&self) -> String {
         match &self.file {
-            Some(file) if saved_domain(&file.path).is_none_or(|saved| !saved.is_empty()) => self.name.clone(),
+            Some(file) if file.domain.is_none() || saved_domain(&file.path) != Some(String::new()) => self.name.clone(),
             _ => self.to_string(),
         }
     }
 
-    /// The name for `config check`. It checks the same default file with or without the domain that was given.
+    /// The name for `config check`. While the default file is missing or cannot be read, the check fails the
+    /// same with or without the domain that was given, unless another one is exported.
     pub fn for_check(&self) -> String {
         match &self.file {
-            Some(file) if self.name == "cmail" && file.path == default_path() => self.name.clone(),
+            Some(SingleFile { path, domain: Some(domain), .. })
+                if self.name == "cmail"
+                    && *path == default_path()
+                    && read_file(path).is_err()
+                    && none_exported_but(domain) =>
+            {
+                self.name.clone()
+            }
             _ => self.to_string(),
         }
     }

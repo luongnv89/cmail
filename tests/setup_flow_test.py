@@ -497,7 +497,7 @@ class Workflow(Flow):
         self.assertIn('expansions/commands are not allowed', text)
         # The advice of this case, in full, not the one a config invalid from the first read gets.
         self.assertIn('cmail: could not load config; use literal NAME=value assignments and valid shell '
-                      f"assignment syntax, without sharing secrets; re-run cmail --config '{target}' setup.", text)
+                      f"assignment syntax, without sharing secrets; re-run cmail --config '{target}' --domain example.com setup.", text)
         self.assertNotIn('correct the selected private configuration', text)
         self.assertEqual(self.log(), '', 'no provider request, tool, browser or sleep before the stop')
         self.assertNotIn(TOKEN, text)
