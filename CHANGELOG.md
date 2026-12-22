@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- For a domain with its own configuration file, the commands on the Setup and
+  Send as screens name that file, as on the Sending screen:
+  `cmail --config FILE setup`. Before, they were plain `cmail` commands, which
+  act on the default file when pasted. The text for the default file is
+  unchanged (#305).
+
 ## v0.8.0 — 2026-12-21
 
 - `install.sh` installs both programs: `cmail` and, next to it, the

@@ -1273,15 +1273,16 @@ mod tests {
     }
 
     /// The environment is one per process and tests run in threads: tests that change it take
-    /// turns, and leave no exported setting behind and PATH as it was.
+    /// turns, and leave no exported setting behind and PATH and XDG_CONFIG_HOME as they were.
     pub fn environment() -> Environment {
         static ENVIRONMENT: Mutex<()> = Mutex::new(());
         let guard = ENVIRONMENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Environment { path: std::env::var_os("PATH"), _guard: guard }
+        let kept = ["PATH", "XDG_CONFIG_HOME"].map(|name| (name, std::env::var_os(name)));
+        Environment { kept, _guard: guard }
     }
 
     pub struct Environment {
-        path: Option<std::ffi::OsString>,
+        kept: [(&'static str, Option<std::ffi::OsString>); 2],
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -1290,9 +1291,11 @@ mod tests {
             drop_exported_settings();
             std::env::remove_var("CMAIL_CF_API");
             std::env::remove_var("CMAIL_DOH_URL");
-            match self.path.take() {
-                Some(path) => std::env::set_var("PATH", path),
-                None => std::env::remove_var("PATH"),
+            for (name, value) in &mut self.kept {
+                match value.take() {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
         }
     }

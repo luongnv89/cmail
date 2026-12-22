@@ -15,12 +15,14 @@
 //! chooses or buys it first, and setup changes its nameservers once asked. A continued domain keeps
 //! the registrar of its file.
 
+use crate::addresses::program;
 use crate::godaddy::{self, CHOOSE};
-use crate::runner::{describe, Message, Operation, Workers};
+use crate::runner::{describe, describe_with, AppWords, Message, Operation, Workers};
 use cmail::config::{self, Config, Overrides};
 use cmail::context::Context;
 use cmail::domains::{self, State};
-use cmail::error::{die, Error, Result};
+use cmail::error::{die, Error, Input, Part, Result, Step, Words};
+use cmail::program::Program;
 use cmail::setup::{self, Plan, Recovery, Setup, Stopped};
 use eframe::egui;
 use egui::accesskit::Live;
@@ -53,6 +55,37 @@ pub struct Request {
     pub overrides: Overrides,
 }
 
+impl Request {
+    /// How messages name cmail: for this file, and for the domain too while the file does not tell it.
+    fn program(&self) -> Program {
+        let name = program(&self.path);
+        if self.path == config::default_path() {
+            return name.into();
+        }
+        Program::for_file(name, self.path.clone(), self.overrides.domain.as_deref(), None)
+    }
+}
+
+/// How the app words why setup stopped, with the file of the run in the command that creates it.
+struct SetupWords(Program);
+
+impl Words for SetupWords {
+    fn step(&self, step: &Step) -> String {
+        match step {
+            Step::CreateSettings => format!("{} config init in a terminal", self.0),
+            _ => AppWords.step(step),
+        }
+    }
+
+    fn input(&self, input: Input) -> String {
+        AppWords.input(input)
+    }
+
+    fn text(&self, text: &str, next: Option<&Part>) -> String {
+        AppWords.text(text, next)
+    }
+}
+
 /// What the user asked for.
 pub enum Action {
     Preview(Request),
@@ -82,6 +115,8 @@ enum Outcome {
     Finished(Summary),
     Stopped {
         error: Error,
+        /// The error as the screen shows it.
+        message: String,
         recovery: Recovery,
     },
     /// Nothing was started or changed.
@@ -177,9 +212,12 @@ impl Wizard {
                 Ok(preview(ctx, request).map_or_else(|error| Outcome::Failed(describe(&error)), Outcome::Plan))
             }),
             Action::Run(request) => Operation::start(workers, window, move |ctx| {
+                let words = SetupWords(request.program());
                 Ok(match run(ctx, request) {
                     Ok(Ran::Finished(summary)) => Outcome::Finished(summary),
-                    Ok(Ran::Stopped(error, recovery)) => Outcome::Stopped { error, recovery },
+                    Ok(Ran::Stopped(error, recovery)) => {
+                        Outcome::Stopped { message: describe_with(&error, &words), error, recovery }
+                    }
                     Err(error) => Outcome::Failed(describe(&error)),
                 })
             }),
@@ -387,13 +425,15 @@ fn target(config: &Path, domain: &str) -> Option<Target> {
 
 /// Setup's read-only plan, as `cmail setup --dry-run` makes it: it asks nothing and sends only reads.
 pub(crate) fn preview(ctx: &Context<'_>, request: Request) -> Result<Plan> {
-    Setup::load(request.path, request.overrides)?.plan(ctx)
+    let cmail = request.program();
+    Setup::load(request.path, request.overrides)?.with_cmail(cmail).plan(ctx)
 }
 
 /// Ask first, then run the nine steps as `cmail setup` does. An error when nothing was started.
 pub(crate) fn run(ctx: &Context<'_>, request: Request) -> Result<Ran> {
+    let cmail = request.program();
     let Request { path, overrides } = request;
-    let setup = Setup::load(path.clone(), overrides)?;
+    let setup = Setup::load(path.clone(), overrides)?.with_cmail(cmail);
     let domain = setup.config().get("DOMAIN").to_string();
     if !ctx.prompts.confirm(&format!("Set up {domain} with {}?", path.display())) {
         return die("cancelled — nothing was changed");
@@ -655,9 +695,9 @@ fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
             );
             ui.label("Delivery is not verified automatically.");
         }
-        Outcome::Stopped { error, recovery } => {
+        Outcome::Stopped { error, message, recovery } => {
             crate::subheading(ui, "Setup stopped");
-            said(ui, &format!("Stopped: {}", describe(error)));
+            said(ui, &format!("Stopped: {message}"));
             ui.label(format!("Setup stopped at: {}", recovery.step));
             // A stop the user asked for needs no fix.
             if !matches!(error, Error::Cancelled(_)) {
@@ -678,7 +718,7 @@ fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::runner::tests::{recording, Log, ACCOUNT, ZONE};
+    use crate::runner::tests::{recording, serving, Log, Reply, ACCOUNT, ZONE};
     use crate::tests::{environment, tree_text, Environment, TempDir};
     use egui::accesskit::Role;
     use egui_kittest::{kittest::Queryable, Harness};
@@ -999,8 +1039,8 @@ pub mod tests {
             next: "Next: set DOMAIN, DEST_EMAIL and ADDRESSES with cmail config set (a bare domain such as example.com; local parts only, e.g. hello,contact). Keep the config private.".into(),
             dns: "This run has not attempted a nameserver update.",
         };
-        window.state_mut().wizard.outcome =
-            Some(Outcome::Stopped { error: die::<()>("synthetic stop").unwrap_err(), recovery });
+        let error = die::<()>("synthetic stop").unwrap_err();
+        window.state_mut().wizard.outcome = Some(Outcome::Stopped { message: describe(&error), error, recovery });
         window.run();
         window.get_by_label("Setup stopped");
         assert!(shown(&window, "Settings screen"), "{}", tree_text(&window).join("\n"));
@@ -1074,6 +1114,91 @@ pub mod tests {
         let saved = Config::saved(own).unwrap();
         assert_eq!((saved.get("DOMAIN"), saved.get("CLOUDFLARE_API_TOKEN")), ("example.com", "synthetic-token"));
         assert_eq!(std::fs::read_to_string(&config).unwrap(), other, "the other domain's file is not changed");
+    }
+
+    #[test]
+    fn commands_name_the_file_of_a_domain_with_its_own() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let own = domain_file(&config, "example.com", &format!("{}ADDRESSES=hello\n", settings("example.com", REUSED)));
+        let mut window = open(&config, "pending");
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        press(&mut window, CONTINUE);
+        window.get_by_label("Yes").click();
+        settle_until(&mut window, |window| window.wizard.waiting().is_some());
+        press(&mut window, CANCEL);
+        window.get_by_label("Setup stopped");
+        let cmail = format!("cmail --config '{}'", own.display());
+        for command in [format!("({cmail} send-as, only if you want it)"), format!("rerun {cmail} setup.")] {
+            assert!(shown(&window, &command), "{command}: {}", tree_text(&window).join("\n"));
+        }
+    }
+
+    #[test]
+    fn commands_for_the_default_file_name_no_file() {
+        let directory = TempDir::new();
+        let config = directory.0.join("cmail/.env");
+        let mut window = open(&config, "pending");
+        std::env::set_var("XDG_CONFIG_HOME", &directory.0); // put back when the window is dropped
+        assert_eq!(config, config::default_path());
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        window.get_by_label("Yes").click();
+        settle_until(&mut window, |window| window.wizard.waiting().is_some());
+        press(&mut window, CANCEL);
+        window.get_by_label("Setup stopped");
+        for command in ["(cmail send-as, only if you want it)", "rerun cmail setup."] {
+            assert!(shown(&window, command), "{command}: {}", tree_text(&window).join("\n"));
+        }
+    }
+
+    #[test]
+    fn a_preview_for_a_domain_without_a_file_says_to_run_setup_for_that_domain_first() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let own = config.with_file_name("domains").join("example.com.env");
+        let mut window = open(&config, "active");
+        // The zone is not there yet, and the token cannot list the accounts to add it to.
+        let refused = json!({"success": false, "errors": [{"code": 9109, "message": "Unauthorized"}]});
+        let (url, ..) = serving(HashMap::from([
+            ("GET /user/tokens/verify".to_string(), vec![Reply::Result(json!({"status": "active"}))]),
+            ("GET /zones?name=example.com".to_string(), vec![Reply::Result(json!([]))]),
+            ("GET /accounts".to_string(), vec![Reply::Status(403, refused)]),
+        ]));
+        std::env::set_var("CMAIL_CF_API", url);
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, PREVIEW);
+        // config set needs a file, and --config alone does not tell setup the domain.
+        let cmail = format!("cmail --config '{}' --domain example.com", own.display());
+        for text in [
+            format!("{} does not exist, so run {cmail} setup first,", own.display()),
+            format!("then rerun {cmail} setup."),
+        ] {
+            assert!(shown(&window, &text), "{text}: {}", tree_text(&window).join("\n"));
+        }
+        assert!(!own.exists(), "Preview creates no file");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_created_is_named_in_the_command_that_creates_it() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let own = config.with_file_name("domains").join("example.com.env");
+        std::fs::write(own.parent().unwrap(), "not a directory").unwrap();
+        let mut window = open(&config, "active");
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, START);
+        press(&mut window, "Yes");
+        window.get_by_label("Setup stopped");
+        let command = format!("cmail --config '{}' --domain example.com config init in a terminal", own.display());
+        assert!(shown(&window, &command), "{command}: {}", tree_text(&window).join("\n"));
     }
 
     /// A token saved for other domains, never shown.

@@ -3,6 +3,7 @@
 //! The steps come from the core, so they are the ones `cmail send-as` prints. The screen only reads
 //! the configuration file: it changes nothing and opens nothing.
 
+use crate::addresses::program;
 use cmail::config::Config;
 use cmail::error::Result;
 use cmail::send_as::{Guide, SendAs, LINKS};
@@ -17,7 +18,7 @@ pub const NOTICE: &str = "Google has announced it will remove third-party \"Send
 
 /// The guide for the configuration file at `path`. It needs the settings receiving needs.
 pub fn load(path: &Path) -> Result<Guide> {
-    Ok(SendAs::check(Config::saved(path.to_path_buf())?)?.guide())
+    Ok(SendAs::check(Config::saved(path.to_path_buf())?)?.with_cmail(program(path)).guide())
 }
 
 /// What the screen says above the guide.
@@ -30,11 +31,15 @@ pub fn summary(guide: &Guide) -> String {
 pub struct Ticks(Vec<bool>);
 
 /// An item's lines as one text: a line the guide wraps joins the one before it, a line it indents
-/// further stays a line of its own, and the spaces that line up columns in a terminal go.
+/// further stays a line of its own, and the spaces that line up columns in a terminal go. Other spaces
+/// stay: they can be in the path of a command.
 pub fn reflow(lines: &[String]) -> String {
     let mut shown: Vec<String> = Vec::new();
     for line in lines {
-        let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = match line.split_once(" : ").filter(|_| line.starts_with(' ')) {
+            Some((name, value)) => format!("{} : {}", name.trim(), value.trim()),
+            None => line.trim().to_string(),
+        };
         match shown.last_mut() {
             Some(last) if !line.starts_with(' ') => *last = format!("{last} {words}"),
             _ => shown.push(words),
@@ -127,6 +132,7 @@ mod tests {
     use crate::runner::describe;
     use crate::tests::{environment, TempDir};
     use crate::{send_as_view, State};
+    use cmail::config;
     use egui::accesskit::Role;
     use egui_kittest::kittest::{NodeT, Queryable};
     use egui_kittest::Harness;
@@ -179,6 +185,41 @@ Password : Google App Password (NOT your Gmail password)
             "Gmail emails a confirmation code to your custom address — it lands back in your Gmail via \
              Cloudflare forwarding. Paste the code."
         );
+    }
+
+    /// The item of the guide that gives commands, as the screen shows it.
+    fn with_commands(guide: Guide) -> String {
+        let window = window(State::Loaded(guide.clone()));
+        let item = guide.blocked.items.iter().map(|item| reflow(item)).find(|item| item.contains("cmail")).unwrap();
+        window.get_by_label(&item);
+        item
+    }
+
+    #[test]
+    fn commands_name_the_file_of_the_guide_as_it_is() {
+        let _environment = environment();
+        let directory = TempDir::new();
+        let path = directory.0.join("my  mail : it's.env"); // two spaces, and the colon of a column
+        std::fs::rename(directory.config(READY), &path).unwrap();
+        let cmail = format!(r"cmail --config '{}/my  mail : it'\''s.env'", directory.0.display());
+        let item = with_commands(load(&path).unwrap());
+        for command in [format!("with {cmail} setup, then"), format!("({cmail} status shows")] {
+            assert!(item.contains(&command), "{command}: {item}");
+        }
+    }
+
+    #[test]
+    fn commands_for_the_default_file_name_no_file() {
+        let _environment = environment();
+        let directory = TempDir::new();
+        std::env::set_var("XDG_CONFIG_HOME", &directory.0); // put back when the test ends
+        let path = config::default_path();
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::rename(directory.config(READY), &path).unwrap();
+        let item = with_commands(load(&path).unwrap());
+        for command in ["with cmail setup, then", "(cmail status shows"] {
+            assert!(item.contains(command), "{command}: {item}");
+        }
     }
 
     #[test]
