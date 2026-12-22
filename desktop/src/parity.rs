@@ -614,9 +614,13 @@ fn both_send(case: &SendCase) -> (Run, Run) {
             (asked, result.map(|_| ()).map_err(|error| format!("the app sent nothing: {}", describe(&error))))
         }
     };
+    // Each program names its own copy of the file in a question; that is the only difference allowed.
+    let named = |asked: Vec<String>, path: &Path| -> Vec<String> {
+        asked.iter().map(|question| question.replace(&addresses::program(path), "cmail --config FILE")).collect()
+    };
     let app = Run {
         requests: app_requests.lock().unwrap().clone(),
-        asked,
+        asked: named(asked, &app_file),
         file: std::fs::read_to_string(&app_file).unwrap(),
         outcome,
     };
@@ -628,7 +632,7 @@ fn both_send(case: &SendCase) -> (Run, Run) {
     let (_, stderr) = run_cli(&cli_file, &cli_url, &args, case.typed);
     let cli = Run {
         requests: cli_requests.lock().unwrap().clone(),
-        asked: questions(&stderr),
+        asked: named(questions(&stderr), &cli_file),
         file: std::fs::read_to_string(&cli_file).unwrap(),
         outcome: Ok(()),
     };
