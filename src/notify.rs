@@ -10,8 +10,8 @@
 use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
 use crate::config::{self, Config, Source};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Input, Part, Problem, Result, Step};
-use crate::sending::{failure_text, find, require_sending_token};
+use crate::error::{config_error, die, usage, Input, Problem, Result, Step};
+use crate::sending::{add_domain_first, failure_text, find, require_sending_token};
 use serde_json::{json, Value};
 
 const DEFAULT_SUBJECT: &str = "cmail notification";
@@ -161,6 +161,7 @@ impl Notify {
             )),
         }
 
+        let unconfigured = config.is_unconfigured();
         let mut sending = Cf::sending(config)?;
         sending.set_cmail(cmail);
         let onboarding = onboarding(ctx, &sending, zone.as_deref(), domain)?;
@@ -169,11 +170,11 @@ impl Notify {
         let response = match sending.call(ctx, "POST", &path, Some(&payload), None)? {
             Ok(response) => response,
             Err(error) => {
-                match send_hint(error.status, &error.codes, &error.detail, domain, to, cmail) {
+                match send_hint(error.status, &error.codes, &error.detail, domain, to, cmail, unconfigured) {
                     Some(hint) => ctx.warn(&hint),
                     // Only an answer cmail has no documented hint for can mean "not onboarded".
                     None => {
-                        ctx.warn(sending_hint(error.status, &error.codes, domain, cmail));
+                        ctx.warn(sending_hint(error.status, &error.codes, domain, cmail, unconfigured));
                         if onboarding == Onboarding::Missing && matches!(error.status, 403 | 404) {
                             ctx.warn(format!("onboard first: {cmail} sending enable"));
                         }
@@ -231,20 +232,6 @@ fn parties(config: &Config, options: &Options) -> Result<(String, String)> {
         }
     };
     Ok((to, local))
-}
-
-/// Until setup adds a domain to `domains.json`, no setting can be saved for it, so an error that says to
-/// set one says to run setup first instead.
-fn add_domain_first(error: Error, config: &Config) -> Error {
-    let sets = |problem: &Problem| problem.next.iter().any(|part| matches!(part, Part::Step(Step::Set(_))));
-    match error {
-        Error::Config(problem) if config.is_unconfigured() && sets(&problem) => {
-            let (message, domain) = (problem.message, config.get("DOMAIN"));
-            let problem = Problem::new(format!("{message}, and {domain} is not in domains.json"));
-            Error::Config(problem.next(" — ", "run ").step(Step::Setup).and(" first"))
-        }
-        error => error,
-    }
 }
 
 /// Refuse a recipient Cloudflare would not send to for free, before any send.

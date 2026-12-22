@@ -318,7 +318,8 @@ pub struct Config {
 struct Chosen {
     /// Lowercase; empty when none was given.
     name: String,
-    /// Its settings when they were read; `None` when `domains.json` does not have it.
+    /// Its settings when they were read, empty once this run has added it; `None` when `domains.json` does
+    /// not have it.
     record: Option<Record>,
 }
 
@@ -881,10 +882,10 @@ impl Config {
         self.chosen.is_some()
     }
 
-    /// Whether this is for a domain that `domains.json` did not have when it was read, so that no setting
-    /// can be saved for it. Never in a single file.
+    /// Whether this is for a domain that `domains.json` did not have when it was read, and that this has not
+    /// added since, so that no setting can be saved for it. Never in a single file or without a domain.
     pub fn is_unconfigured(&self) -> bool {
-        self.chosen.as_ref().is_some_and(|chosen| chosen.record.is_none())
+        self.chosen.as_ref().is_some_and(|chosen| chosen.record.is_none() && !chosen.name.is_empty())
     }
 
     /// What is saved for the domain now, for [`value_of`], without the environment or defaults; `None` when
@@ -957,6 +958,9 @@ impl Config {
                 });
             }
             settings.iter().for_each(|(key, value)| self.put(key, value));
+            if let Some(chosen) = &mut self.chosen {
+                chosen.record.get_or_insert_with(Record::default); // the domain is there now
+            }
         }
         Ok(())
     }

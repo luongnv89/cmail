@@ -12,7 +12,7 @@
 use crate::cloudflare::{codes_text, nonempty_str, sending_hint, warn_transport, ApiError, Cf, Failure, ListError};
 use crate::config::{Config, Source};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
+use crate::error::{config_error, die, usage, Error, Part, Problem, Result, Step};
 use crate::output::{check, Check};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -99,13 +99,13 @@ impl Enable {
         let (mut config, cmail) = (self.config, self.cmail);
         let domain = config.get("DOMAIN").to_string();
         let zone = config.get("CF_ZONE_ID").to_string();
-        require_sending_token(&config)?;
+        require_sending_token(&config).map_err(|error| add_domain_first(error, &config))?;
         if domain.is_empty() || zone.is_empty() {
             let problem = Problem::new("DOMAIN and CF_ZONE_ID are required");
             return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
         if config.get("CF_SENDING_TOKEN").is_empty() {
-            ensure_token(ctx, &mut config, &domain, &zone, &cmail)?;
+            ensure_token(ctx, &mut config, &domain, &zone, &cmail).map_err(|error| add_domain_first(error, &config))?;
         }
         let mut cf = Cf::sending(&config)?;
         cf.set_cmail(&cmail);
@@ -159,7 +159,7 @@ impl Enable {
     pub fn plan(&self, ctx: &Context<'_>) -> Result<Plan> {
         let (config, cmail) = (&self.config, &self.cmail);
         let (domain, zone) = (config.get("DOMAIN"), config.get("CF_ZONE_ID"));
-        require_sending_token(config)?;
+        require_sending_token(config).map_err(|error| add_domain_first(error, config))?;
         let mut actions: Vec<Check> = Vec::new();
         let mut act =
             |name: &str, state: &str, message: &str, next: &str| actions.push(check(name, state, message, next));
@@ -181,12 +181,12 @@ impl Enable {
         if token {
             act("token", "ready", "CF_SENDING_TOKEN is set, separate from CLOUDFLARE_API_TOKEN.", "");
         } else {
-            act(
-                "token",
-                "blocked",
-                "CF_SENDING_TOKEN is not set.",
-                &format!("Run {cmail} sending enable in a terminal to create one, or {cmail} config set CF_SENDING_TOKEN --stdin."),
-            );
+            let next = if config.is_unconfigured() {
+                format!("Run {cmail} setup first.")
+            } else {
+                format!("Run {cmail} sending enable in a terminal to create one, or {cmail} config set CF_SENDING_TOKEN --stdin.")
+            };
+            act("token", "blocked", "CF_SENDING_TOKEN is not set.", &next);
         }
         if !token {
             act("sending", "manual", "Not checked: Email Sending state needs CF_SENDING_TOKEN.", "");
@@ -269,6 +269,21 @@ pub(crate) fn require_sending_token(config: &Config) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Until setup adds a domain to `domains.json`, no setting can be saved for it, so an error that says to
+/// set one says to run setup first instead.
+pub(crate) fn add_domain_first(error: Error, config: &Config) -> Error {
+    let sets = |problem: &Problem| problem.next.iter().any(|part| matches!(part, Part::Step(Step::Set(_))));
+    let add = |problem: Problem| {
+        let message = format!("{}, and {} is not in domains.json", problem.message, config.get("DOMAIN"));
+        Problem::new(message).next(" — ", "run ").step(Step::Setup).and(" first")
+    };
+    match error {
+        Error::Config(problem) if config.is_unconfigured() && sets(&problem) => Error::Config(add(problem)),
+        Error::Fail(problem) if config.is_unconfigured() && sets(&problem) => Error::Fail(add(problem)),
+        error => error,
+    }
 }
 
 /// POST once, then trust only the read-back: an error counts as success only when
@@ -374,7 +389,7 @@ fn list_after_write(
     match cf.sending_subdomains(ctx, zone) {
         Ok(entries) => Ok(entries),
         Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
-            ctx.warn(sending_hint(error.status, &error.codes, domain, cf.cmail()));
+            ctx.warn(sending_hint(error.status, &error.codes, domain, cf.cmail(), cf.is_unconfigured()));
             let reason = format!("Cloudflare API error: GET {path} (HTTP {}): {}", error.status, error.detail);
             die(unconfirmed(&reason, posted))
         }
@@ -708,7 +723,7 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
                 return Ok(());
             }
             Err(error) if error.status == 401 || error.status == 403 => {
-                ctx.warn(sending_hint(error.status, &error.codes, domain, cmail));
+                ctx.warn(sending_hint(error.status, &error.codes, domain, cmail, cf.is_unconfigured()));
             }
             Err(error) => return cf.fail(ctx, "GET", &path, error),
         }

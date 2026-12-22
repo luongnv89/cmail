@@ -1215,6 +1215,82 @@ class Domains(unittest.TestCase):
         self.assertEqual(out, f'sent (message_id m1) to {OWNER}\n')
         self.assertEqual(store.read_bytes(), before)
 
+    def unconfigured(self, sending='', **answers):
+        """The split layout without example.org, with this sending token and these Cloudflare answers."""
+        self.store('other.org')
+        self.private(self.default, f'CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN={sending}\n')
+        self.answer(**answers)
+
+    def add_example_org(self, text, code=0):
+        """Run the setup that `text` must suggest instead of a config set, which would be refused."""
+        self.assertNotIn('config set', text)
+        self.assertIn('is not in domains.json', ' '.join(text.split()))
+        self.assertIn('cmail --domain example.org setup first', ' '.join(text.split()))
+        out, err = self.typed('--domain', 'example.org', 'setup', text=OWNER + '\nhello\n', code=code)
+        self.assertIn('example.org', json.loads(self.default.with_name('domains.json').read_text())['domains'])
+        return out + err
+
+    SET_SENDING = 'cmail --domain example.org config set CF_SENDING_TOKEN --stdin'
+
+    def test_a_rejected_sending_token_of_an_unconfigured_domain_says_to_add_it_first(self):
+        self.unconfigured('token-send', **{'POST /accounts/' + 'd' * 32 + '/email/sending/send': self.REJECTED,
+                                           self.SENDING_LIST: self.REJECTED})
+        notify = ('notify', 'done', '--to', OWNER, '--from', 'hello', '--domain', 'example.org')
+        _, err = self.cmail(*notify, code=1)
+        self.assertIn('sending token rejected, and example.org is not in domains.json', err)
+        # With an exported zone ID, sending enable reads the list before setup has run.
+        zone = {'CF_ZONE_ID': 'c' * 32}
+        enable = ('sending', 'enable', '--domain', 'example.org')
+        for args in (enable, (*enable, '--dry-run')):
+            _, shown = self.typed(*args, env=zone, code=1)
+            self.assertIn('sending token rejected, and example.org is not in domains.json', shown)
+            self.assertNotIn('config set', shown)
+        self.add_example_org(err)
+        _, err = self.cmail(*notify, code=1)
+        self.paste(self.SET_SENDING, err, stdin='token-new\n')
+        # The same when the token is typed, or not typed at all.
+        self.unconfigured()
+        _, err = self.typed(*enable, env=zone, text='token-bad\n\x04', code=1)
+        self.assertIn('sending token rejected, and example.org is not in domains.json', err)
+        self.assertIn('no token input, and example.org is not in domains.json', err)
+        self.add_example_org(err)
+
+    def test_sending_enable_for_an_unconfigured_domain_says_to_add_it_first(self):
+        enable = ('sending', 'enable', '--domain', 'example.org')
+        for args in (enable, (*enable, '--dry-run')):
+            with self.subTest(args=args):
+                self.unconfigured('token-shared')
+                _, err = self.typed(*args, code=3)
+                self.assertIn('not CLOUDFLARE_API_TOKEN, and example.org is not in domains.json', err)
+                self.add_example_org(err)
+                _, err = self.typed(*args, code=3)
+                self.paste(self.SET_SENDING, err, stdin='token-send\n')
+        # The plan without a token.
+        self.unconfigured()
+        token = lambda: {row['name']: row for row in json.loads(self.cmail(*enable, '--dry-run', '--format', 'json')[0])['data']['actions']}['token']
+        self.assertEqual((token()['message'], token()['next']),
+                         ('CF_SENDING_TOKEN is not set.', 'Run cmail --domain example.org setup first.'))
+        self.store('example.org')
+        self.paste(self.SET_SENDING, token()['next'], stdin='token-send\n')
+        # Without any domain, the user fills it in as before.
+        self.unconfigured('token-shared')
+        self.assertIn('set it with cmail --domain DOMAIN config set CF_SENDING_TOKEN --stdin\n',
+                      self.cmail('sending', 'enable', '--dry-run', code=3)[1])
+
+    def test_a_setup_preview_for_an_unconfigured_domain_says_to_add_it_before_the_account(self):
+        forbidden = {'_status': 403, 'success': False, 'errors': [{'code': 9109, 'message': 'forbidden'}]}
+        self.unconfigured(**{'/zones?name=example.org': {'success': True, 'result': []}, '/accounts': forbidden})
+        preview = ('setup', '--dry-run', '--domain', 'example.org', '--destination', OWNER, '--addresses', 'hello')
+        out, err = self.cmail(*preview, code=1)
+        # The real setup adds the domain, stops at the same answer, and its command works.
+        shown = self.add_example_org(out + err, code=1)
+        command = 'cmail --domain example.org config set CF_ACCOUNT_ID <32-character account ID>\n'
+        self.assertIn(command, shown)
+        self.assertIn(command, ''.join(self.cmail(*preview, code=1)))
+        self.cmail(*shlex.split(command.replace('<32-character account ID>', 'd' * 32))[1:])
+        saved = json.loads(self.default.with_name('domains.json').read_text())['domains']['example.org']
+        self.assertEqual(saved['account_id'], 'd' * 32)
+
 
 if __name__ == '__main__':
     unittest.main()

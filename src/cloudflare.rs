@@ -18,6 +18,8 @@ pub struct Cf {
     domain: String,
     /// How hints name this program: `cmail`, with the `--config` or `--domain` that the caller passes on.
     cmail: String,
+    /// [`Config::is_unconfigured`]: hints say to run setup first instead of setting something.
+    unconfigured: bool,
 }
 
 /// A Cloudflare answer that was not a success: HTTP status, `errors[].code` values, redacted detail.
@@ -78,8 +80,9 @@ fn whole_number(value: &Value) -> Option<u64> {
 /// Hint for a failed `/email/sending/` call: Cloudflare's documented codes first, then a generic
 /// message that names the HTTP status and code, so an unknown answer is never mistaken for a known one.
 /// `cmail` is how the hint names this program: `cmail`, or such as `cmail --domain example.com`.
-pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> String {
-    documented_sending_hint(status, codes, domain, cmail).unwrap_or_else(|| {
+/// With `unconfigured` ([`Config::is_unconfigured`]) it says to run setup before a setting is changed.
+pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str, unconfigured: bool) -> String {
+    documented_sending_hint(status, codes, domain, cmail, unconfigured).unwrap_or_else(|| {
         let code = codes_text(codes);
         let mut hint = format!(
             "Cloudflare answered HTTP {status} with {code}, which cmail does not recognise for Email Sending — see https://developers.cloudflare.com/email-service/reference/troubleshooting/"
@@ -93,8 +96,17 @@ pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> St
 
 /// The answer for a documented Email Sending failure (a known code, a rate limit or a service
 /// error), or None when only the generic message fits.
-fn documented_sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> Option<String> {
+fn documented_sending_hint(
+    status: u16,
+    codes: &[i64],
+    domain: &str,
+    cmail: &str,
+    unconfigured: bool,
+) -> Option<String> {
     let known = codes.iter().find_map(|code| match (status, code) {
+        (401, 10101) if unconfigured => Some(format!(
+            "sending token rejected, and {domain} is not in domains.json — run {cmail} setup first, then replace CF_SENDING_TOKEN with an active token"
+        )),
         (401, 10101) => Some(format!(
             "sending token rejected — replace CF_SENDING_TOKEN ({cmail} config set CF_SENDING_TOKEN --stdin) with an active token"
         )),
@@ -138,6 +150,7 @@ pub fn send_hint(
     domain: &str,
     recipient: &str,
     cmail: &str,
+    unconfigured: bool,
 ) -> Option<String> {
     if status == 403 && codes.contains(&10208) {
         return Some(format!(
@@ -149,7 +162,7 @@ pub fn send_hint(
             "Cloudflare suppressed {recipient} after a bounce or complaint — check Compute > Email Service > Email Sending > Suppressions; hard bounces expire after 7 days"
         ));
     }
-    documented_sending_hint(status, codes, domain, cmail)
+    documented_sending_hint(status, codes, domain, cmail, unconfigured)
 }
 
 /// `no error code`, `error code 10102`, or `error codes 1000, 1001`.
@@ -170,8 +183,20 @@ pub fn warn_transport(ctx: &Context<'_>, method: &str) {
     }
 }
 
-/// `cmail` is how the commands name this program, as in [`sending_hint`].
-pub fn account_recovery(ctx: &Context<'_>, domain: &str, cmail: &str) {
+/// `cmail` and `unconfigured` are as in [`sending_hint`].
+pub fn account_recovery(ctx: &Context<'_>, domain: &str, cmail: &str, unconfigured: bool) {
+    let add = if unconfigured {
+        format!(
+            "Copy its Account ID (not Zone ID) from the dashboard. {domain}
+     is not in domains.json, so run {cmail} setup first,
+     then add the ID to your config as setup says."
+        )
+    } else {
+        format!(
+            "Copy its Account ID (not Zone ID) from the dashboard and add it to your config:
+       {cmail} config set CF_ACCOUNT_ID <32-character account ID>"
+        )
+    };
     ctx.text(&format!(
         "To unlock account discovery:
   1. Open https://dash.cloudflare.com/profile/api-tokens and edit your token.
@@ -182,8 +207,7 @@ pub fn account_recovery(ctx: &Context<'_>, domain: &str, cmail: &str) {
      needs Zone > Zone > Edit. Destination registration needs
      Account > Email Routing Addresses > Edit.
   2. Open https://dash.cloudflare.com/ and select the intended account/domain.
-     Copy its Account ID (not Zone ID) from the dashboard and add it to your config:
-       {cmail} config set CF_ACCOUNT_ID <32-character account ID>
+     {add}
      This skips account listing; it does NOT grant zone read/create permissions.
      If the domain already exists but was not found, fix its token scope first.
   3. If you create a replacement token, update CLOUDFLARE_API_TOKEN in your config
@@ -200,6 +224,7 @@ impl Cf {
             base: base_url()?,
             domain: config.get("DOMAIN").to_string(),
             cmail: "cmail".to_string(),
+            unconfigured: config.is_unconfigured(),
         })
     }
 
@@ -211,6 +236,7 @@ impl Cf {
             base: base_url()?,
             domain: config.get("DOMAIN").to_string(),
             cmail: "cmail".to_string(),
+            unconfigured: config.is_unconfigured(),
         })
     }
 
@@ -225,6 +251,11 @@ impl Cf {
     /// How hints name this program: `cmail`, or such as `cmail --domain example.com`.
     pub fn cmail(&self) -> &str {
         &self.cmail
+    }
+
+    /// Whether the configuration was for a domain that is not in `domains.json`.
+    pub fn is_unconfigured(&self) -> bool {
+        self.unconfigured
     }
 
     fn send(
@@ -361,7 +392,7 @@ impl Cf {
         let route = path.split('?').next().unwrap_or(path);
         if route.contains("/email/sending/") {
             // Sending routes use their own token and table; the receive-token hints below would mislead.
-            ctx.warn(sending_hint(status, &codes, domain, &self.cmail));
+            ctx.warn(sending_hint(status, &codes, domain, &self.cmail, self.unconfigured));
             return die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"));
         }
         if status == 401 || status == 403 {
@@ -372,7 +403,7 @@ impl Cf {
             } else if route.starts_with("/zones/") && route.contains("/email/routing") {
                 ctx.warn("check token access to this zone and grant Zone > Zone Settings > Edit");
             } else if route == "/accounts" {
-                account_recovery(ctx, domain, &self.cmail);
+                account_recovery(ctx, domain, &self.cmail, self.unconfigured);
             } else if route == "/zones" && method == "POST" {
                 ctx.warn(format!(
                     "this token cannot see {domain}. If it is already on Cloudflare, set Zone Resources -> Specific zone -> {domain} and Account Resources -> its owning account. Only to let cmail add it, grant Zone > Zone > Edit with Zone Resources: All zones from that account"
@@ -777,6 +808,15 @@ mod tests {
         assert_eq!(describe_targets(&json!([{"type": "forward", "value": []}]), false), "forward (no destination)");
     }
 
+    /// The hints for a configured domain; tests/domains_test.py covers one that is not.
+    fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> String {
+        super::sending_hint(status, codes, domain, cmail, false)
+    }
+
+    fn send_hint(s: u16, codes: &[i64], detail: &str, domain: &str, to: &str, cmail: &str) -> Option<String> {
+        super::send_hint(s, codes, detail, domain, to, cmail, false)
+    }
+
     #[test]
     fn sending_hints_follow_the_error_table() {
         assert!(sending_hint(401, &[10101], "example.com", "cmail")
@@ -856,6 +896,7 @@ mod tests {
             base: String::new(),
             domain: String::new(),
             cmail: String::new(),
+            unconfigured: false,
         };
         // The token starts 10 characters before the 500-character cut, so a cut taken first would keep
         // its first 10 characters.
@@ -876,7 +917,8 @@ mod tests {
         let short = long[..20].to_string();
         // Either client may hold the shorter token; the longer one must still vanish whole.
         for (token, other_secret) in [(short.clone(), long.clone()), (long.clone(), short.clone())] {
-            let cf = Cf { token, other_secret, base: String::new(), domain: String::new(), cmail: String::new() };
+            let empty = String::new;
+            let cf = Cf { token, other_secret, base: empty(), domain: empty(), cmail: empty(), unconfigured: false };
             let detail = cf.error_detail(&format!("echo {long} and {short}"), None);
             assert_eq!(detail, "non-JSON response: echo [redacted] and [redacted]");
         }
