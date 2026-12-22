@@ -11,7 +11,7 @@ mod setup;
 mod status;
 
 use crate::cli::{self, Command, ConfigCommand, Global, Invocation, SendingCommand, Shell};
-use crate::config::{self, Config, Overrides, Source};
+use crate::config::{self, Config, Overrides, Place, Source};
 use crate::context::Context;
 use crate::error::{config_error, Problem, Result};
 use crate::ui::Ui;
@@ -66,8 +66,10 @@ fn require_file(command: &Command, source: &Source) -> Result<()> {
             | Command::Notify(_)
             | Command::Config { command: Some(ConfigCommand::Show | ConfigCommand::Check | ConfigCommand::Set { .. }) }
     );
-    match &source.domain {
-        Some(domain) if needed && config::is_own_file(&source.path) && !config::exists_or_link(&source.path) => {
+    match (&source.domain, source.place()) {
+        (Some(domain), Ok(Place::File(path)))
+            if needed && config::is_own_file(&path) && !config::exists_or_link(&path) =>
+        {
             let domain = domain.to_ascii_lowercase();
             config_error(Problem::new(format!("{domain} has no configuration file")).next(
                 " — ",
@@ -121,10 +123,28 @@ fn warn_exported(ui: &Ui, command: Option<&Command>, source: &Source) {
     }
 }
 
+/// Name the settings that cmail ignores in a split `.env`, whatever the command does with the others.
+fn warn_ignored(ui: &Ui, command: Option<&Command>, source: &Source) {
+    if matches!(command, Some(Command::Completion { .. } | Command::App { .. })) {
+        return;
+    }
+    let Ok(place) = source.place() else { return }; // the command reports it
+    let names = config::ignored(&place);
+    if !names.is_empty() {
+        let is = if names.len() == 1 { "is" } else { "are" };
+        ui.warn(&format!(
+            "{} in {} {is} ignored: with domains.json beside it, that file is only for tokens",
+            names.join(", "),
+            place.path().display()
+        ));
+    }
+}
+
 pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source) -> Result<()> {
     let command = invocation.cli.command.as_ref();
     command.map_or(Ok(()), |command| require_file(command, &path))?;
     warn_exported(ui, command, &path);
+    warn_ignored(ui, command, &path);
     let Some(command) = command else { return status::default_list(ctx, ui, path) };
     match command {
         Command::Setup(args) => {

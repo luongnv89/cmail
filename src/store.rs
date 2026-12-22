@@ -133,6 +133,11 @@ impl Store {
         self.records().into_iter().flat_map(|records| records.keys().map(String::as_str))
     }
 
+    /// Whether `domain` is configured, in any case, even with a record that [`Store::record`] refuses.
+    pub fn has(&self, domain: &str) -> bool {
+        self.domains().any(|configured| configured.eq_ignore_ascii_case(domain))
+    }
+
     /// The settings of `domain`; `None` when it is not configured.
     pub fn record(&self, domain: &str) -> Result<Option<Record>> {
         let domain = domain.to_ascii_lowercase();
@@ -171,7 +176,7 @@ impl Store {
             Some(Value::String(domain)) => domain.to_ascii_lowercase(),
             Some(_) => return config_error("domains.json: \"default\" must be text"),
         };
-        if !self.domains().any(|configured| configured == domain) {
+        if !self.has(&domain) {
             return config_error(
                 Problem::new("domains.json: \"default\" is not one of its domains")
                     .next("; ", "set it to a domain in the file"),

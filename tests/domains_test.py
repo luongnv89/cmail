@@ -796,6 +796,108 @@ class Domains(unittest.TestCase):
         for shell in ('bash', 'zsh', 'fish'):
             self.assertIn('domain', self.cmail('completion', shell)[0])
 
+    def store(self, *domains, path=None):
+        """Switch to the split layout, with these domains in domains.json."""
+        path = path or self.default.with_name('domains.json')
+        self.private(path, json.dumps({'version': 1, 'domains': {domain: {} for domain in domains}}))
+        return path
+
+    def test_domains_json_makes_only_the_env_beside_it_split(self):
+        work = self.default.with_name('work.env')
+        self.private(work, config('example.com', 'token-work'))
+        shown = lambda path: json.loads(self.cmail('config', 'show', '--config', path, '--format', 'json')[0])['data']
+        self.assertEqual(shown(self.default)['settings']['DOMAIN'], 'example.com')
+        store = self.store('example.org')
+        data = shown(self.default)
+        self.assertEqual((data['settings']['DOMAIN'], data['secrets']['CLOUDFLARE_API_TOKEN']), ('', 'set'))
+        self.assertEqual(shown(work)['settings']['DOMAIN'], 'example.com')
+        self.assertIn('hello@example.com', self.cmail('list', '--config', work)[0])
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-work')})
+        # A domains.json that cannot be used never turns .env back into a single file.
+        store.chmod(0o644)
+        out, err = self.cmail('list', code=3)
+        self.assertEqual(out, '')
+        self.assertIn('domains.json must have mode 600; run chmod 600 on it', err)
+        self.assertIn('domains.json must have mode 600', self.cmail('doctor', '--offline', code=3)[1])
+        self.assertIn('hello@example.com', self.cmail('list', '--config', work)[0])
+
+    def test_domains_json_hides_no_file_in_domains(self):
+        self.private(self.own, config('example.org', 'token-org'))
+        store = self.store('example.com')
+        self.assertIn('hello@example.org', self.cmail('list', '--domain', 'example.org')[0])
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-org')})
+        states = lambda: {row['domain']: row['state'] for row in self.domains('list')['domains'] if row['domain']}
+        self.assertEqual(states(), {'example.org': 'ready'})
+        # A domain that domains.json has is used from there, with the token in .env.
+        self.store('example.com', 'example.org')
+        self.assertIn('hello@example.org', self.cmail('list', '--domain', 'example.org')[0])
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-com')})
+        self.assertEqual(states(), {'example.org': 'unused'})
+        self.own.unlink()
+        self.assertEqual(self.domains('add', 'Example.org'), {'domain': 'example.org', 'path': str(store), 'created': False})
+        self.private(self.home / 'copy', config('example.org', 'token-org'))
+        self.assertIn(f'example.org is already configured in {store}', self.domains('import', 'copy', code=1))
+        self.assertFalse(self.own.exists())
+
+    def test_the_path_of_a_domains_file_works_once_the_file_is_gone(self):
+        directory = self.home / 'elsewhere'
+        env, old = directory / '.env', directory / 'domains/example.org.env'
+        self.private(env, 'CLOUDFLARE_API_TOKEN=token-shared\n')
+        self.private(old, config('example.org', 'token-org'))
+        store = self.store('example.org', path=directory / 'domains.json')
+        ways = ((('--config', old), {}), (('--config', 'elsewhere/domains/example.org.env'), {}),
+                ((), {'CMAIL_CONFIG': str(old)}), ((), {'ENV_FILE': str(old)}))
+
+        def check(token, path):
+            for args, variables in ways:
+                with self.subTest(args=args, env=variables, path=path):
+                    out, err = self.cmail('list', *args, env=variables)
+                    self.assertIn('hello@example.org', out)
+                    self.assertEqual(err, '')
+                    self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer ' + token)})
+                    self.assertEqual(Path(self.cmail('config', 'path', *args, env=variables)[0].strip()).resolve(), path.resolve())
+        check('token-org', old)
+        old.unlink()
+        check('token-shared', env)
+        # The same commands find the domain, and none creates the file again.
+        self.assertEqual(self.cmail('config', 'init', '--config', old)[0], f'Configuration already exists: {env}\n')
+        out, _ = self.cmail('doctor', '--offline', '--config', old, '--format', 'json', code=3)
+        self.assertEqual(json.loads(out)['data']['checks'][0]['message'], 'configuration incomplete')
+        self.assertNotIn('has no configuration file', self.cmail(
+            'notify', 'done', '--domain', 'example.org', env={'CMAIL_CONFIG': str(old)}, code=3)[1])
+        out, _ = self.cmail('setup', '--config', old, '--destination', OWNER, terminal=True)
+        self.assertIn('hello@example.org -> owner@example.net', out)
+        # An exported DOMAIN and --domain still go before the domain of the path.
+        for args, variables in ((('--domain', 'example.com'), {}), ((), {'DOMAIN': 'example.com'})):
+            self.assertIn('hello@example.com', self.cmail('list', '--config', old, *args, env=variables)[0])
+        self.assertFalse(old.exists())
+        # Without the domain in domains.json, the path is that of a missing file again.
+        self.private(env, 'CLOUDFLARE_API_TOKEN=token-shared\n')
+        self.store('example.net', path=store)
+        self.assertEqual(self.cmail('config', 'path', '--config', old)[0], f'{old}\n')
+        self.assertIn('are required', self.cmail('list', '--config', old, code=3)[1])
+
+    def test_settings_left_in_a_split_env_are_ignored_and_named_once(self):
+        self.private(self.default, 'DOMAIN=example.com\nDEST_EMAIL=not-an-email\nNOTIFY_FROM=\nDRY_RUN=1\nCLOUDFLARE_API_TOKEN=token-com\n')
+        self.store('example.org')
+        warning = f'DOMAIN, DEST_EMAIL, DRY_RUN in {self.default} are ignored: with domains.json beside it, that file is only for tokens'
+        for args in ((), ('list',), ('--quiet', 'list'), ('doctor', '--offline'), ('config', 'show'),
+                     ('setup', '--dry-run', '--destination', OWNER)):
+            with self.subTest(args=args):
+                code = 3 if 'doctor' in args else 0
+                out, err = self.cmail(*args, '--domain', 'example.org', '--format', 'json', code=code)
+                json.loads(out)
+                self.assertEqual(err.count('ignored'), 1, err)
+                self.assertIn(warning, err)
+        self.assertNotIn('token-com', err)
+        # DRY_RUN is ignored too, so setup is not only a preview.
+        self.assertIn('requires terminal input', self.cmail('setup', '--domain', 'example.org', code=2)[1])
+        self.private(self.default, 'ADDRESSES=hello\nCLOUDFLARE_API_TOKEN=token-com\n')
+        self.assertIn(f'ADDRESSES in {self.default} is ignored', self.cmail('list', '--domain', 'example.org')[1])
+        self.private(self.default, 'DOMAIN=\nCLOUDFLARE_API_TOKEN=token-com\n')
+        self.assertEqual(self.cmail('list', '--domain', 'example.org')[1], '')
+        self.assertEqual(self.cmail('completion', 'bash')[1], '')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,7 +9,8 @@ use cmail::doctor::{checks, Next};
 
 pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, offline: bool) -> Result<()> {
     let registrar = std::env::var("REGISTRAR").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| "manual".into());
-    let config = config::exists_or_link(&source.path).then(|| Config::read(source.path.clone(), &source.overrides()));
+    let exists = source.place().map_or(true, |place| config::exists_or_link(place.path()));
+    let config = exists.then(|| Config::read(source.path.clone(), &source.overrides()));
     let report = checks(ctx, config, &registrar, offline)?;
     let mut rows: Vec<Check> = Vec::new();
     for row in &report.rows {

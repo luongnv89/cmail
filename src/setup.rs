@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 /// Setup with its configuration loaded; nothing has been sent or saved yet.
 pub struct Setup {
+    /// The path given for this run. It may name a domain, which the path of `config` may not.
+    path: PathBuf,
     config: Config,
     /// Values given for this run, which it saves.
     overrides: Overrides,
@@ -47,7 +49,7 @@ pub struct Plan {
 
 impl Setup {
     pub fn load(path: PathBuf, overrides: Overrides) -> Result<Setup> {
-        Ok(Setup { config: Config::load(path, &overrides)?, overrides })
+        Ok(Setup { config: Config::load(path.clone(), &overrides)?, path, overrides })
     }
 
     pub fn config(&self) -> &Config {
@@ -80,7 +82,7 @@ impl Setup {
         ctx.check()?;
         ctx.step_of(2, SETUP_STEPS, "Configuration");
         config::ensure_file(ctx, &self.config.path)?;
-        let mut config = Config::load(self.config.path, &self.overrides).map_err(Stopped::Unreadable)?;
+        let mut config = Config::load(self.path, &self.overrides).map_err(Stopped::Unreadable)?;
         if let Some(domain) = &self.overrides.domain {
             config.set("DOMAIN", &domain.to_ascii_lowercase())?;
             config.set("CF_ZONE_ID", "")?;
