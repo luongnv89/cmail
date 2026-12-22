@@ -18,8 +18,8 @@ spec = importlib.util.spec_from_file_location("check_config", SCRIPT)
 config = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(config)
 BIN = Path(os.environ.get("CMAIL_BIN", ROOT / "target" / "debug" / "cmail"))
-# The config template `cmail config init` writes (include_str! in src/config.rs).
-ENV_TEMPLATE = ROOT / ".env.example"
+# The config templates in src/config.rs (include_str!): every setting, and tokens only.
+ENV_TEMPLATES = (ROOT / ".env.example", ROOT / "secrets.env.example")
 # A credential-shaped run: 20+ token characters mixing letters and digits, or a well-known key prefix.
 TOKEN_SHAPED = re.compile(
     r"(?<![A-Za-z0-9_\-])(?=[A-Za-z0-9_\-]*[0-9])(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{20,}"
@@ -305,12 +305,14 @@ def template_problems(text, secrets):
 
 
 class TemplateTests(unittest.TestCase):
-    def test_env_template_leaves_every_secret_empty_and_holds_no_token(self):
-        # CI keeps the shipped template credential-free, independent of the IDD scanner's filename rule.
+    def test_env_templates_leave_every_secret_empty_and_hold_no_token(self):
+        # CI keeps the shipped templates credential-free, independent of the IDD scanner's filename rule.
         keys, secrets = secret_keys()
         self.assertTrue(secrets, "is_secret lists no keys")
         self.assertLessEqual(set(secrets), set(keys))
-        self.assertEqual(template_problems(ENV_TEMPLATE.read_text(), secrets), [])
+        for template in ENV_TEMPLATES:
+            with self.subTest(template=template.name):
+                self.assertEqual(template_problems(template.read_text(), secrets), [])
         # The check itself must bite: a filled secret and a token-shaped comment are both caught.
         fake = "x9" * 20
         broken = "CLOUDFLARE_API_TOKEN=" + fake + "\n# pasted: " + fake + "\n"
