@@ -130,7 +130,7 @@ impl Ui {
     }
 
     /// The checks for a reader. In a box a long command can be broken over several lines, so one that names
-    /// more than `cmail` is also printed below it as it must be run.
+    /// its file or domain is also printed below it as it must be run.
     pub fn print_check_list(&self, title: &str, checks: &[Check]) {
         let Options { out, program, .. } = &self.options;
         let list = checks_text(out, title, checks, None);
@@ -138,7 +138,8 @@ impl Ui {
         if !out.styled || !program.is_unbroken() {
             return;
         }
-        let broken = |c: &&Check| c.next.contains(program.without_domain()) && !list.contains(&c.next);
+        let names = |next: &str| next.contains(" --config") || next.contains(" --domain");
+        let broken = |c: &&Check| names(&c.next) && !list.contains(&c.next);
         for check in checks.iter().filter(broken) {
             self.print(&format!("{}: {}", check.name, check.next));
         }

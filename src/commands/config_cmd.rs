@@ -37,7 +37,10 @@ fn init(ui: &Ui, source: &Source) -> Result<()> {
     let setup = match &source.domain {
         _ if matches!(place, Place::Split { .. }) => format!("{} setup", ui.options.program),
         None => format!("{} setup", ui.options.program),
-        Some(domain) if config::chosen_by().is_none() && config::home_path(domain) == source.path => {
+        Some(domain)
+            if config::home_path(domain) == source.path
+                && (config::chosen_by().is_none() || config::resolve_path(None) == source.path) =>
+        {
             format!("cmail setup --domain {}", domain.to_ascii_lowercase())
         }
         // --domain alone would find another file.
@@ -158,7 +161,7 @@ fn check_ready(ui: &Ui, source: Source) -> Result<()> {
                 "config",
                 "fail",
                 "configuration invalid or incomplete",
-                &format!("Correct the fields reported on stderr, then rerun {cmail} config check."),
+                &format!("Correct the fields reported on stderr, then rerun {} config check.", cmail.for_check()),
             )]
         }
     };

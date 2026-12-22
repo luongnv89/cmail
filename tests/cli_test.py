@@ -28,7 +28,9 @@ class CLI(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.directory = Path(self.tmp.name)
-        self.config = self.directory / 'private config.env'
+        # The default file, so that messages name cmail without --config.
+        self.config = self.directory / 'cmail/.env'
+        self.config.parent.mkdir(mode=0o700)
         self.config.write_text(FIXTURE)
         self.config.chmod(0o600)
         self.mock = self.directory / 'bin'
@@ -36,6 +38,7 @@ class CLI(unittest.TestCase):
         self.calls = self.directory / 'calls'
         self.env = {k: v for k, v in os.environ.items() if k not in KEYS and not k.startswith('CMAIL_')}
         self.env['PATH'] = str(self.mock) + os.pathsep + self.env['PATH']
+        self.env['XDG_CONFIG_HOME'] = str(self.directory)
         self.env['ENV_FILE'] = str(self.config)
         self.env['TEST_CALLS'] = str(self.calls)
         self.env['TERM'] = 'xterm-256color'
@@ -1555,7 +1558,7 @@ esac''')
         result = self.tty_forward('hello', '--destination', self.NEW, env={'ENV_FILE': str(config)})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('could not save DEST_EMAIL=new@example.org; set it with '
-                      'cmail config set DEST_EMAIL new@example.org\n', result.stderr)
+                      f"cmail --config '{config}' config set DEST_EMAIL new@example.org\n", result.stderr)
         result = self.tty_forward('hello', '--destination', self.NEW, '-c', str(config))
         self.assertEqual(result.returncode, 0, result.stderr)
         hint = result.stderr.split('could not save DEST_EMAIL=new@example.org; set it with ')[1].splitlines()[0]
@@ -1779,7 +1782,7 @@ esac''')
                 ('not-an-email', {}, 2, '--save must be an email address'),
                 (self.NEW, {'SAVED_INBOXES': ''}, 3, 'unset SAVED_INBOXES in the environment'),
                 (self.NEW, {'SAVED_INBOXES': 'hello@example.com:a@example.net'}, 3, 'unset SAVED_INBOXES in the environment'),
-                (self.NEW, missing, 3, 'missing.env with cmail config init')):
+                (self.NEW, missing, 3, f"missing.env with cmail --config '{missing['ENV_FILE']}' config init")):
             with self.subTest(inbox=inbox, env=env):
                 result = self.tty_forward('hello', '--save', inbox, env=env)
                 self.assertEqual(result.returncode, code, result.stderr)
@@ -1945,11 +1948,14 @@ esac''')
     def test_forward_save_and_switch_on_another_domain(self):
         self.forward_fixtures()
         # The configured domain is another one, so the fixture zone is reached by --domain.
-        self.config.write_text(FIXTURE.replace('DOMAIN=example.com', 'DOMAIN=example.org'))
-        result = self.tty_forward('hello', '--save', self.NEW, '--domain', 'example.com', answer='')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('Switch with: cmail forward hello@example.com --domain example.com\n', result.stdout)
-        self.assertEqual(self.saved_value(), ["SAVED_INBOXES='hello@example.com:owner@example.net,new@example.org'"])
+        # Without ENV_FILE, --domain alone can find another file later, so a run that has ENV_FILE names the file.
+        for env, cmail in (({'ENV_FILE': ''}, 'cmail'), ({}, f"cmail --config '{self.config}'")):
+            with self.subTest(env=env):
+                self.config.write_text(FIXTURE.replace('DOMAIN=example.com', 'DOMAIN=example.org'))
+                result = self.tty_forward('hello', '--save', self.NEW, '--domain', 'example.com', answer='', env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'Switch with: {cmail} forward hello@example.com --domain example.com\n', result.stdout)
+                self.assertEqual(self.saved_value(), ["SAVED_INBOXES='hello@example.com:owner@example.net,new@example.org'"])
         before = self.config.read_bytes()
         result = self.tty_forward('hello', '--domain', 'example.com')
         self.assertEqual(result.returncode, 0, result.stderr)

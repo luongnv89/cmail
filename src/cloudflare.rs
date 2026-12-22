@@ -157,8 +157,13 @@ pub fn send_hint(
     first: Option<&str>,
 ) -> Option<String> {
     if status == 403 && codes.contains(&10208) {
+        let verify = if cmail.is_bare() {
+            "cmail forward/setup or the dashboard".to_string()
+        } else {
+            format!("{cmail} setup, with {cmail} forward ADDRESS or in the dashboard")
+        };
         return Some(format!(
-            "{recipient} is not a verified destination address. On the Workers Free plan Cloudflare only sends to verified destinations; verify it with {cmail} forward/setup or the dashboard. Sending to anyone needs Workers Paid (see docs)."
+            "{recipient} is not a verified destination address. On the Workers Free plan Cloudflare only sends to verified destinations; verify it with {verify}. Sending to anyone needs Workers Paid (see docs)."
         ));
     }
     if status == 400 && detail.to_ascii_lowercase().contains("suppress") {
@@ -880,6 +885,11 @@ mod tests {
         let unverified = send_hint(403, &[10208], "", "example.com", "Owner@Example.net", "cmail").unwrap();
         assert!(unverified.starts_with("Owner@Example.net is not a verified destination address."), "{unverified}");
         assert!(unverified.contains("Workers Free plan") && unverified.contains("Workers Paid"), "{unverified}");
+        assert!(unverified.contains("; verify it with cmail forward/setup or the dashboard. Sending"), "{unverified}");
+        // With a file or a domain in the name, each command is whole.
+        let named = send_hint(403, &[10208], "", "example.com", "me@example.net", "cmail --config 'a b'").unwrap();
+        let commands = "cmail --config 'a b' setup, with cmail --config 'a b' forward ADDRESS or in the dashboard";
+        assert!(named.contains(&format!("; verify it with {commands}. Sending")), "{named}");
         let detail = r#"[{"code":10001,"message":"Recipient is SUPPRESSED"}]"#;
         assert_eq!(
             send_hint(400, &[10001], detail, "example.com", "me@example.net", "cmail").as_deref(),

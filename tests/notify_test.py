@@ -44,7 +44,9 @@ class Notify(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.config = self.dir / 'config'
+        # The default file, so that messages name cmail without --config.
+        self.config = self.dir / 'cmail/.env'
+        self.config.parent.mkdir(mode=0o700, exist_ok=True)
         self.write_config()
         self.calls, self.payloads, self.auth = self.dir / 'calls', self.dir / 'payloads', self.dir / 'auth'
         self.fixtures = {
@@ -60,7 +62,7 @@ class Notify(unittest.TestCase):
         self.addCleanup(self.api.close)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('CMAIL_', 'GDDY_')) and k not in SCRUB}
         self.env.update(ENV_FILE=str(self.config), CMAIL_CF_API=self.api.url, NO_COLOR='1',
-                        CMAIL_DOH_URL='http://127.0.0.1:9/dns-query')
+                        CMAIL_DOH_URL='http://127.0.0.1:9/dns-query', XDG_CONFIG_HOME=str(self.dir))
 
     def write_config(self, **changes):
         """The default settings with `changes` applied; None drops a key."""

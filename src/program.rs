@@ -108,6 +108,14 @@ impl Program {
         }
     }
 
+    /// The name for `config check`. It checks the same default file with or without the domain that was given.
+    pub fn for_check(&self) -> String {
+        match &self.file {
+            Some(file) if self.name == "cmail" && file.path == default_path() => self.name.clone(),
+            _ => self.to_string(),
+        }
+    }
+
     /// Whether `config set` could change DOMAIN in a file that is for another domain than the one given,
     /// because the file cannot be read.
     pub fn is_doubtful(&self) -> bool {

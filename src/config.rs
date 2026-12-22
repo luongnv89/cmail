@@ -72,8 +72,8 @@ fn nonempty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-/// The file the user chose, if any.
-fn chosen_path(cli: Option<&str>) -> Option<String> {
+/// The file the user chose, if any, as it was given.
+pub fn chosen_path(cli: Option<&str>) -> Option<String> {
     cli.map(str::to_string).or_else(|| nonempty_env("CMAIL_CONFIG")).or_else(|| nonempty_env("ENV_FILE"))
 }
 

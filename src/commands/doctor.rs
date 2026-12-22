@@ -1,6 +1,6 @@
 //! `cmail doctor`: read-only configuration, tool, and authentication checks.
 
-use super::{split_domain, without_domain};
+use super::{split_domain, split_name};
 use crate::config::{self, Config, Place, Source};
 use crate::context::Context;
 use crate::error::{Error, Result};
@@ -22,10 +22,10 @@ pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, chosen: Option<&str>, 
             Some(Next::CreateSettings) => match (&place, &source.domain) {
                 // The tokens are for every domain, so this command works without one.
                 (Ok(place @ Place::Split { .. }), _) if split_domain(None, &source, place).is_none() => {
-                    format!("Run {} config init.", without_domain(chosen))
+                    format!("Run {} config init.", split_name(chosen, None, place))
                 }
                 (Ok(Place::Split { .. }), _) => format!("Run {} config init.", ui.options.program),
-                _ if chosen.is_some() && !ui.options.program.is_bare() => {
+                _ if config::is_chosen(chosen) && ui.options.program.without_domain() != "cmail" => {
                     format!("Run {} config init.", ui.options.program)
                 }
                 (_, Some(domain)) => format!("Run cmail config init --domain {}.", domain.to_ascii_lowercase()),
@@ -33,7 +33,7 @@ pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, chosen: Option<&str>, 
             },
             Some(Next::CorrectSettings(problem)) => {
                 ui.print_config_error(problem);
-                format!("Run {} config check.", ui.options.program)
+                format!("Run {} config check.", ui.options.program.for_check())
             }
             Some(Next::Text(text)) => text.to_string(),
         };

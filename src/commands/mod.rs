@@ -36,43 +36,48 @@ pub fn select(cli: &cli::Cli) -> (Source, Program) {
     if let Ok(place @ Place::Split { .. }) = source.place() {
         // Without a valid domain, `DOMAIN` is for the user to fill in.
         let domain = split_domain(cli.command.as_ref(), &source, &place).unwrap_or_else(|| "DOMAIN".into());
-        // --domain alone would find a file in domains/ that is still there for a domain that is not in domains.json.
-        let hidden = !config::is_chosen(chosen) && config::home_path(&domain) != source.path;
-        let env = hidden.then(|| place.path().display().to_string());
-        let name = format!("{} --domain {domain}", without_domain(chosen.or(env.as_deref())));
+        let name = format!("{} --domain {domain}", split_name(chosen, Some(&domain), &place));
         return (source, Program::for_split(name, place.path().into()));
     }
     let program = single_file(cli.command.as_ref(), chosen, &source);
     (source, program)
 }
 
-/// How messages name this program for a run on a single file.
-fn single_file(command: Option<&Command>, chosen: Option<&str>, source: &Source) -> Program {
+/// How messages name this program for a run on a single file. `option` is the file given with --config.
+fn single_file(command: Option<&Command>, option: Option<&str>, source: &Source) -> Program {
     let (path, domain) = (&source.path, source.domain.as_deref());
-    // The file that a command finds without --config.
-    let found = match domain {
-        Some(domain) if !config::is_chosen(None) => config::home_path(domain),
-        _ => config::resolve_path(None),
-    };
+    let chosen = config::chosen_path(option);
+    // The file for the domain when none is chosen.
+    let home = domain.map_or_else(config::default_path, config::home_path);
+    // A variable that chooses the file can be for this run only, so a command must find the file with it and
+    // without it. Once the file is for the domain, the name has no --domain to find it by.
+    let found = [&home, &config::default_path(), &config::resolve_path(None)].into_iter().all(|found| found == path);
+    let named_always = option.is_some() && matches!(command, Some(Command::Forward(_)));
     let own = domain.is_some() && config::is_own_file(path);
-    let name = match chosen {
-        // Once the file is for the domain, the name has no --domain to find it by.
-        Some(_)
-            if found != *path
-                || config::resolve_path(None) != *path
-                || matches!(command, Some(Command::Forward(_))) =>
-        {
-            without_domain(chosen)
-        }
+    let name = match &chosen {
+        Some(_) if !found || named_always => without_domain(chosen.as_deref()),
         None if own => without_domain(Some(&path.display().to_string())),
         _ => "cmail".into(),
     };
-    let unchanged = name == "cmail" || matches!(command, Some(Command::Forward(_)));
+    let unchanged = name == "cmail" || named_always;
     if domain.is_none() && *path == config::default_path() && unchanged {
         return Program::for_default_file(name);
     }
-    let stands_in = chosen.is_none() && found != *path;
-    Program::for_file(name, path.clone(), domain, stands_in.then_some(found))
+    let stands_in = chosen.is_none() && home != *path;
+    Program::for_file(name, path.clone(), domain, stands_in.then_some(home))
+}
+
+/// How messages name this program in the split layout, before the `domain` they add. `option` is the file
+/// given with --config. A file that a variable chooses is named unless the command also finds the same tokens
+/// without the variable. So is the file when `domain` alone would find one in domains/ that is still there for
+/// a domain that is not in domains.json.
+fn split_name(option: Option<&str>, domain: Option<&str>, place: &Place) -> String {
+    let home = domain.map_or_else(config::default_path, config::home_path);
+    if option.is_none() && home == place.path() {
+        return without_domain(None);
+    }
+    let path = config::chosen_path(option).unwrap_or_else(|| place.path().display().to_string());
+    without_domain(Some(&path))
 }
 
 /// How messages name this program with the file `chosen`, if any, and no domain.
