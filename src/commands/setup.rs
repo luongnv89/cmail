@@ -2,7 +2,7 @@
 //! and [`cmail::send_as`]. How results look and what to do after a stop are worded here.
 
 use crate::cli::SetupArgs;
-use crate::config::{Config, Overrides, Source};
+use crate::config::{Config, Overrides, Place, Source};
 use crate::context::{Context, Trail};
 use crate::error::{config_error, die, usage, Error, Result};
 use crate::output::{self, checks_json, checks_text, envelope};
@@ -17,15 +17,30 @@ use std::sync::Arc;
 /// Printed once when setup stops early, including interrupts. Never holds
 /// failed commands or values: they may contain credentials.
 fn recovery(trail: &Trail) -> String {
-    let Recovery { step, next, dns } = setup::recovery(trail);
+    recovery_text(trail, setup::recovery(trail), "cmail")
+}
+
+/// [`recovery`] in the split layout, where every command names the domain and no command changes DOMAIN.
+fn split_recovery(trail: &Trail, cmail: &str) -> String {
+    let mut found = setup::recovery(trail);
+    if found.step.starts_with("Configuration") {
+        found.next = format!("Next: give the inbox and addresses with {cmail} setup --destination EMAIL --addresses LIST (local parts only, e.g. hello,contact), and correct what the error above names.");
+    }
+    recovery_text(trail, found, cmail)
+}
+
+fn recovery_text(trail: &Trail, Recovery { step, next, dns }: Recovery, cmail: &str) -> String {
     format!(
-        "\nSetup stopped at: {step}\n    {next}\n    {dns}\n    After fixing the cause, rerun cmail setup. Use cmail status to inspect saved Cloudflare state; never share your config or tokens.\nElapsed time: {}\n",
+        "\nSetup stopped at: {step}\n    {next}\n    {dns}\n    After fixing the cause, rerun {cmail} setup. Use {cmail} status to inspect saved Cloudflare state; never share your config or tokens.\nElapsed time: {}\n",
         output::elapsed(trail.elapsed_seconds())
     )
 }
 
 /// The recovery guide of this run. Its commands need --config for a domain's own file.
-fn stopped(trail: &Trail, ui: &Ui) -> String {
+fn stopped(trail: &Trail, ui: &Ui, split: bool) -> String {
+    if split {
+        return split_recovery(trail, &ui.options.program);
+    }
     let guide = recovery(trail);
     match ui.options.program.as_str() {
         "cmail" => guide,
@@ -39,7 +54,8 @@ fn stopped(trail: &Trail, ui: &Ui) -> String {
 pub fn setup(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, args: &SetupArgs) -> Result<()> {
     ctx.step_silently("Configuration file");
     let trail = Arc::clone(ctx.trail());
-    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&stopped(&trail, ui)))));
+    let split = matches!(source.place(), Ok(Place::Split { .. }));
+    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&stopped(&trail, ui, split)))));
     let result = run(ctx, ui, source, file_note, args);
     ui.on_interrupt(None);
     match result {
@@ -47,7 +63,7 @@ pub fn setup(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<Strin
         Err(error @ Error::Usage(_)) => Err(error),
         Err(error) => {
             let code = ui.report(&error);
-            ctx.text(&stopped(ctx.trail(), ui));
+            ctx.text(&stopped(ctx.trail(), ui, split));
             Err(Error::Exit(if matches!(code, 2 | 3 | 130 | 143) { code } else { 1 }))
         }
     }
@@ -74,8 +90,9 @@ fn unreadable(ctx: &Context<'_>, ui: &Ui, error: &Error, advice: &str) -> Result
 }
 
 fn run(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, args: &SetupArgs) -> Result<()> {
+    let cmail = &ui.options.program;
     let setup = match Setup::load(source.path, overrides(source.domain, args)) {
-        Ok(setup) => setup,
+        Ok(setup) => setup.with_cmail(cmail),
         Err(error) => {
             let advice = "cmail: could not load config; correct the selected private configuration.\n";
             return unreadable(ctx, ui, &error, advice);
@@ -101,8 +118,8 @@ fn run(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, ar
         Ok(config) => config,
         Err(Stopped::Failed(error)) => return Err(error),
         Err(Stopped::Unreadable(error)) => {
-            let advice = "cmail: could not load config; use literal NAME=value assignments and valid shell assignment syntax, without sharing secrets; re-run cmail setup.\n";
-            return unreadable(ctx, ui, &error, advice);
+            let advice = format!("cmail: could not load config; use literal NAME=value assignments and valid shell assignment syntax, without sharing secrets; re-run {cmail} setup.\n");
+            return unreadable(ctx, ui, &error, &advice);
         }
     };
     Screen { ctx, ui }.summary(&config);
@@ -173,8 +190,8 @@ fn print_plan(ctx: &Context<'_>, ui: &Ui, plan: &Plan) {
     }
 }
 
-pub fn send_as(source: Source) -> Result<SendAs> {
-    SendAs::load(source)
+pub fn send_as(source: Source, ui: &Ui) -> Result<SendAs> {
+    Ok(SendAs::load(source)?.with_cmail(&ui.options.program))
 }
 
 /// Follow the guide that [`send_as`] loaded.

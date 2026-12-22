@@ -51,7 +51,7 @@ class Domains(unittest.TestCase):
         doh = FixtureServer(str(dns), str(self.home / 'dns-calls'), prefix='')
         self.addCleanup(doh.close)
         self.env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'CMAIL_CF_API': server.url,
-                    'CMAIL_DOH_URL': doh.url + '/dns-query'}
+                    'CMAIL_DOH_URL': doh.url + '/dns-query', 'BROWSER': 'true'}  # which opens nothing
 
     @staticmethod
     def private(path, text):
@@ -927,7 +927,7 @@ class Domains(unittest.TestCase):
         before = path.read_bytes()
         for args, message in (
                 (('DEST_EMAIL', OWNER), '--domain is required, because domains.json has the settings of each domain; nothing was saved'),
-                (('DEST_EMAIL', OWNER, '--domain', 'new.example'), 'new.example is not in domains.json; nothing was saved; to add it, run cmail setup for that domain'),
+                (('DEST_EMAIL', OWNER, '--domain', 'new.example'), 'new.example is not in domains.json; nothing was saved; to add it, run cmail --domain new.example setup for that domain'),
                 (('DRY_RUN', '1', '--domain', 'example.org'), 'DRY_RUN is not saved in domains.json; nothing was saved'),
                 (('DOMAIN', 'new.example', '--domain', 'example.org'), 'DOMAIN cannot be changed')):
             with self.subTest(args=args):
@@ -984,6 +984,133 @@ class Domains(unittest.TestCase):
         self.assertEqual(self.cmail('list', '--domain', 'example.org')[1], '')
         self.assertIn("CLOUDFLARE_API_TOKEN='token-new'\n", self.default.read_text())
         self.assertNotRegex(self.default.read_text(), r'(?m)^(DOMAIN|DEST_EMAIL|ADDRESSES|REGISTRAR|GDDY_ENV)=')
+
+    NEW = 'new@example.net'
+
+    def ways(self, elsewhere):
+        """Each way to choose example.org in the split layout: arguments, environment, and how messages then name cmail."""
+        by_name = 'cmail --domain example.org'
+        return ((('--domain', 'Example.org'), {}, by_name), ((), {'DOMAIN': 'example.org'}, by_name),
+                (('--config', self.own), {}, f"cmail --config '{self.own}' --domain example.org"),
+                ((), {'CMAIL_CONFIG': str(self.own)}, by_name),
+                (('--config', elsewhere, '--domain', 'example.org'), {}, f"cmail --config '{elsewhere}' --domain example.org"))
+
+    def two_domains(self, env, **example):
+        """The split layout at `env`, whose rule for hello@example.org can forward to NEW; a way to read a record."""
+        zone = 'c' * 32
+        rules, inboxes = f'/zones/{zone}/email/routing/rules', f"/accounts/{'d' * 32}/email/routing/addresses?per_page=50&page=1"
+        rule = self.cloudflare('example.org', zone)[rules + '?per_page=50&page=1']['result'][0]
+        changed = {'success': True, 'result': {**rule, 'actions': [{'type': 'forward', 'value': [self.NEW]}]}}
+        verified = [{'email': email, 'verified': '2026-01-01T00:00:00Z'} for email in (OWNER, self.NEW)]
+        self.responses.write_text(json.dumps({**self.fixtures, f'PUT {rules}/r1': changed, f'{rules}/r1': changed,
+                                              inboxes: {'success': True, 'result': verified}}))
+        self.private(env, 'CLOUDFLARE_API_TOKEN=token-shared\n')
+        store = env.with_name('domains.json')
+        domains = {'example.org': example, 'other.org': {'destination': OWNER, 'addresses': ['hello']}}
+        self.private(store, json.dumps({'version': 1, 'domains': domains}))
+        return lambda name: json.loads(store.read_text())['domains'][name]
+
+    def paste(self, command, text, stdin=None, env=None, code=0):
+        """Run `command` as printed in `text`: with `stdin` on a pipe, else at a terminal where y is typed."""
+        self.assertIn(command, ' '.join(text.split()))
+        name, *args = shlex.split(command)
+        self.assertEqual(name, 'cmail')
+        if stdin is None:
+            return self.typed(*args, text='y\n', env=env, code=code)
+        result = subprocess.run([str(BIN), *args], input=stdin, capture_output=True, text=True, env={**self.env, **(env or {})},
+                                cwd=self.home, timeout=20)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout, result.stderr
+
+    def assertNamesTheDomain(self, text):
+        self.assertNotRegex(text, r'cmail (setup|status|list|config|forward|send-as|sending|notify|doctor)\b(?! --help)')
+
+    def test_forward_changes_the_inbox_of_the_right_domain_in_the_split_layout(self):
+        elsewhere = self.home / 'elsewhere/.env'
+        for args, variables, _ in self.ways(elsewhere):
+            with self.subTest(args=args, env=variables):
+                env = elsewhere if elsewhere in args else self.default
+                record = self.two_domains(env, destination=OWNER, addresses=['hello'])
+                other, tokens = record('other.org'), env.read_bytes()
+                _, err = self.typed('forward', 'hello', '--destination', self.NEW, *args, text='y\n', env=variables)
+                self.assertIn(f'saved DEST_EMAIL={self.NEW}: every configured address now forwards there', err)
+                self.assertEqual(record('example.org'), {'destination': self.NEW, 'addresses': ['hello']})
+                self.assertEqual((record('other.org'), env.read_bytes()), (other, tokens))
+
+    def test_suggested_commands_work_as_printed_in_the_split_layout(self):
+        elsewhere = self.home / 'elsewhere/.env'
+        for args, variables, cmail in self.ways(elsewhere):
+            with self.subTest(args=args, env=variables):
+                env = elsewhere if elsewhere in args else self.default
+                record = self.two_domains(env, destination=OWNER, addresses=['hello'])
+                other = record('other.org')
+                out, err = self.typed('forward', 'hello', '--save', self.NEW, *args, env=variables)
+                self.assertNamesTheDomain(out + err)
+                self.assertIn(f'Switch with: {cmail} forward hello@example.org\n', out)  # the domain once
+                self.paste(f'{cmail} forward hello@example.org', out, env=variables)
+                self.assertEqual(record('example.org')['destination'], self.NEW)
+                _, err = self.cmail('notify', 'done', *args, env=variables, code=3)
+                self.assertNamesTheDomain(err)
+                self.paste(f'{cmail} config set CF_SENDING_TOKEN --stdin', err, stdin='token-send\n', env=variables)
+                self.assertIn("CF_SENDING_TOKEN='token-send'\n", env.read_text())
+                if '--domain' not in args:
+                    continue  # the other commands take the same name for cmail
+                out, err = self.typed('send-as', *args, env=variables)
+                self.assertNamesTheDomain(out + err)
+                self.assertIn(f'({cmail} status shows the saved state)', out)
+                # The fixture's rule still forwards to the first inbox, so setup stops and says how to go on.
+                out, err = self.typed('setup', *args, env=variables, code=1)
+                self.assertNamesTheDomain(out + err)
+                self.paste(f'{cmail} send-as', err, env=variables)
+                self.paste(f'{cmail} config set DEST_EMAIL {OWNER}', f'{cmail} config set DEST_EMAIL {OWNER}', env=variables)
+                self.assertIn(f'{cmail} send-as\n', self.paste(f'{cmail} setup', err, env=variables)[0])
+                self.assertEqual(record('other.org'), other)
+                env.unlink()
+                out, _ = self.cmail('doctor', '--offline', *args, '--format', 'json', env=variables, code=3)
+                self.assertEqual(json.loads(out)['data']['checks'][0]['next'], f'Run {cmail} config init.')
+                self.assertIn(f'Next: {cmail} setup\n', self.paste(f'{cmail} config init', out, env=variables)[0])
+
+    def test_a_stopped_setup_names_the_domain_in_the_split_layout(self):
+        record = self.two_domains(self.default)
+        _, err = self.typed('setup', '--domain', 'example.org', code=1)
+        self.assertNamesTheDomain(err)
+        self.assertNotIn('set DOMAIN', err)
+        self.assertIn('when re-running cmail --domain example.org setup', err)
+        self.assertIn('Use cmail --domain example.org status to inspect', err)
+        command = 'cmail --domain example.org setup --destination EMAIL --addresses LIST'
+        self.assertIn(command, err)
+        self.typed(*shlex.split(command.replace('EMAIL', OWNER).replace('LIST', 'hello'))[1:])
+        self.assertEqual(record('example.org'), {'destination': OWNER, 'addresses': ['hello'], 'zone_id': 'c' * 32})
+        # Without a domain, the user fills it in.
+        out, _ = self.cmail('config', 'check', '--format', 'json', code=3)
+        self.assertIn('rerun cmail --domain DOMAIN config check', json.loads(out)['data']['checks'][0]['next'])
+
+    def test_the_send_as_guide_names_the_domains_own_file(self):
+        self.private(self.own, self.ORG)
+        cmail = f"cmail --config '{self.own}'"
+        out, _ = self.typed('send-as', '--domain', 'example.org')
+        self.assertIn(f'pending steps with {cmail} setup, then\n', out)
+        self.assertIn(f'({cmail} status shows the saved state)', out)
+        out, _ = self.typed('send-as')  # the default file needs no option
+        self.assertIn('pending steps with cmail setup, then\n', out)
+
+    def test_an_unconfigured_domain_is_added_before_an_inbox_is_saved(self):
+        self.two_domains(self.default)
+        store = self.store('other.org')
+        before = store.read_bytes()
+        cmail = 'cmail --domain example.org'
+        _, err = self.typed('forward', 'hello', '--save', self.NEW, '--domain', 'example.org', code=3)
+        self.assertIn(f'to save an inbox, add example.org to {store} with {cmail} setup\n', err)
+        self.assertEqual(self.tokens(), set())
+        _, err = self.typed('forward', 'hello', '--domain', 'example.org', code=2)
+        self.assertNamesTheDomain(err)
+        self.assertIn(f'To save one, add example.org to {store} with {cmail} setup, then run: {cmail} forward', err)
+        self.assertEqual(store.read_bytes(), before)
+        self.typed(*shlex.split(f'{cmail} setup')[1:], text=OWNER + '\nhello\n')
+        self.typed(*shlex.split(f'{cmail} forward hello@example.org --save {self.NEW}')[1:])
+        saved = json.loads(store.read_text())['domains']
+        self.assertEqual(saved['example.org']['saved_inboxes'], {'hello@example.org': [OWNER, self.NEW]})
+        self.assertEqual(saved['other.org'], {})
 
 
 if __name__ == '__main__':

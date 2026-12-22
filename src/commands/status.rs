@@ -11,13 +11,14 @@ use crate::style::{
 use crate::ui::Ui;
 use serde_json::Value;
 
-fn load(source: Source, missing: &str) -> Result<(Config, Cf)> {
+fn load(source: Source, ui: &Ui, missing: &str) -> Result<(Config, Cf)> {
     let overrides = source.overrides();
     let config = Config::load(source.path, &overrides)?;
     if config.get("DOMAIN").is_empty() || config.get("CLOUDFLARE_API_TOKEN").is_empty() {
         return config_error(missing);
     }
-    let cf = Cf::new(&config)?;
+    let mut cf = Cf::new(&config)?;
+    cf.set_cmail(&ui.options.program);
     Ok((config, cf))
 }
 
@@ -44,7 +45,7 @@ fn cell(role: Role, value: &str) -> Line {
 
 pub fn status(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
     let missing = format!("DOMAIN and CLOUDFLARE_API_TOKEN are required; run {} setup", ui.options.program);
-    let (config, cf) = load(source, &missing)?;
+    let (config, cf) = load(source, ui, &missing)?;
     let zone = cf.zone_id_for_domain(ctx, &config)?;
     let data = cf.status_data(ctx, &zone, config.get("DOMAIN"))?;
     if ui.options.json {
@@ -211,7 +212,7 @@ pub fn default_list(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
 }
 
 pub fn list(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
-    let (config, cf) = load(source, "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN are required")?;
+    let (config, cf) = load(source, ui, "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN are required")?;
     let zone = cf.zone_id_for_domain(ctx, &config)?;
     let data = cf.list_data(ctx, &zone, config.get("DOMAIN"))?;
     if ui.options.json {

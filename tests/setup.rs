@@ -13,7 +13,7 @@ use cmail::setup::{Setup, Stopped};
 use probe::Probe;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use support::{Answer, Fixture, Scripted};
+use support::{Answer, Fixture, Layout, Scripted, LAYOUTS};
 
 const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ACCOUNT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -66,7 +66,12 @@ fn rules(method: &str) -> String {
 
 /// Cloudflare before setup: an account and nothing in it. Every write setup may make succeeds.
 fn empty_account(config: &str) -> Fixture {
-    let fixture = Fixture::new(config);
+    account(Layout::File, config)
+}
+
+/// [`empty_account`] with the configuration in either layout.
+fn account(layout: Layout, config: &str) -> Fixture {
+    let fixture = Fixture::with(layout, config);
     fixture.route("GET /user/tokens/verify", json!({"status": "active"}));
     fixture.route(&zones(), json!([]));
     fixture.route("GET /accounts", json!([{"id": ACCOUNT, "name": "Owner"}]));
@@ -82,8 +87,8 @@ fn empty_account(config: &str) -> Fixture {
 }
 
 /// Cloudflare after setup, with `existing` as its rules.
-fn finished_account(existing: Value) -> Fixture {
-    let fixture = empty_account(CONFIG);
+fn finished_account(layout: Layout, existing: Value) -> Fixture {
+    let fixture = account(layout, CONFIG);
     fixture.route(&zones(), json!([zone("active")]));
     fixture.route(&format!("GET /zones/{ZONE}"), zone("active"));
     fixture.route(&routing(), json!({"enabled": true}));
@@ -92,8 +97,13 @@ fn finished_account(existing: Value) -> Fixture {
     fixture
 }
 
+fn load(fixture: &Fixture) -> Setup {
+    let source = fixture.source();
+    Setup::load(source.path.clone(), source.overrides()).unwrap()
+}
+
 fn setup(fixture: &Fixture, ctx: &Context<'_>) -> Result<Config, Stopped> {
-    Setup::load(fixture.config_path(), Overrides::default()).unwrap().run_in(ctx)
+    load(fixture).run_in(ctx)
 }
 
 fn failure(result: Result<Config, Stopped>) -> String {
@@ -157,73 +167,82 @@ fn nine_steps_run_with_scripted_answers() {
 
 #[test]
 fn a_rerun_after_a_stop_skips_the_finished_steps() {
-    let fixture = empty_account(CONFIG);
-    fixture.route_each(&format!("GET /zones/{ZONE}"), ["pending", "pending", "active"].map(zone));
-    let prompts = Probe::new([], 0, &|| ());
-    let ctx = Context::new(&prompts);
-    let result = setup(&fixture, &ctx);
-    assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
-    assert_eq!(ctx.trail().step(), STEPS[7]);
-    let first = fixture.writes();
-    assert_eq!(requests(&first), ["POST /zones", &format!("POST /zones/{ZONE}/email/routing/dns"), &inboxes("POST")]);
+    for layout in LAYOUTS {
+        let fixture = account(layout, CONFIG);
+        fixture.route_each(&format!("GET /zones/{ZONE}"), ["pending", "pending", "active"].map(zone));
+        let prompts = Probe::new([], 0, &|| ());
+        let ctx = Context::new(&prompts);
+        let result = setup(&fixture, &ctx);
+        assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
+        assert_eq!(ctx.trail().step(), STEPS[7]);
+        let first = fixture.writes();
+        assert_eq!(
+            requests(&first),
+            ["POST /zones", &format!("POST /zones/{ZONE}/email/routing/dns"), &inboxes("POST")]
+        );
 
-    // What the first run left at Cloudflare, and the user has clicked the link since.
-    fixture.route(&zones(), json!([zone("active")]));
-    fixture.route(&routing(), json!({"enabled": true}));
-    fixture.route(&inboxes("GET"), json!([inbox(true)]));
-    let prompts = Scripted::new([]);
-    setup(&fixture, &Context::new(&prompts)).unwrap();
-    let said = prompts.transcript();
-    for skipped in [
-        "done: zone already exists",
-        "done: zone already active on Cloudflare — no registrar changes needed",
-        "done: email routing already enabled",
-        "done: owner@example.net verified",
-    ] {
-        assert!(said.iter().any(|line| line == skipped), "{skipped}: {said:?}");
+        // What the first run left at Cloudflare, and the user has clicked the link since.
+        fixture.route(&zones(), json!([zone("active")]));
+        fixture.route(&routing(), json!({"enabled": true}));
+        fixture.route(&inboxes("GET"), json!([inbox(true)]));
+        let prompts = Scripted::new([]);
+        setup(&fixture, &Context::new(&prompts)).unwrap();
+        let said = prompts.transcript();
+        for skipped in [
+            "done: zone already exists",
+            "done: zone already active on Cloudflare — no registrar changes needed",
+            "done: email routing already enabled",
+            "done: owner@example.net verified",
+        ] {
+            assert!(said.iter().any(|line| line == skipped), "{skipped}: {said:?}");
+        }
+        assert!(said.iter().all(|line| !line.starts_with("ask") && !line.starts_with("wait")), "{said:?}");
+        assert_eq!(requests(&fixture.writes()[first.len()..]), [rules("POST"), rules("POST")]);
+
+        // With both rules there as well, another run changes nothing.
+        fixture.route(&rules("GET"), json!([rule("hello", "owner@example.net"), rule("contact", "owner@example.net")]));
+        let before = fixture.writes().len();
+        let prompts = Scripted::new([]);
+        setup(&fixture, &Context::new(&prompts)).unwrap();
+        assert_eq!(prompts.transcript().last().unwrap(), "done: contact@example.com already exists");
+        assert_eq!(fixture.writes().len(), before);
     }
-    assert!(said.iter().all(|line| !line.starts_with("ask") && !line.starts_with("wait")), "{said:?}");
-    assert_eq!(requests(&fixture.writes()[first.len()..]), [rules("POST"), rules("POST")]);
-
-    // With both rules there as well, another run changes nothing.
-    fixture.route(&rules("GET"), json!([rule("hello", "owner@example.net"), rule("contact", "owner@example.net")]));
-    let before = fixture.writes().len();
-    let prompts = Scripted::new([]);
-    setup(&fixture, &Context::new(&prompts)).unwrap();
-    assert_eq!(prompts.transcript().last().unwrap(), "done: contact@example.com already exists");
-    assert_eq!(fixture.writes().len(), before);
 }
 
 #[test]
 fn a_conflicting_rule_is_never_overwritten() {
-    let good = || rule("hello", "owner@example.net");
-    let mut disabled = good();
-    disabled["enabled"] = json!(false);
-    let mut dropped = good();
-    dropped["actions"] = json!([{"type": "drop"}]);
-    let mut also = good();
-    also["actions"][0]["value"] = json!(["owner@example.net", "other@example.net"]);
-    for (name, existing) in [
-        ("another inbox", json!([rule("hello", "other@example.net")])),
-        ("disabled", json!([disabled])),
-        ("dropped", json!([dropped])),
-        ("a second inbox", json!([also])),
-        ("two rules", json!([good(), rule("hello", "other@example.net")])),
-    ] {
-        let fixture = finished_account(existing);
-        let prompts = Scripted::new([]);
-        let ctx = Context::new(&prompts);
-        let message = failure(setup(&fixture, &ctx));
-        assert!(message.starts_with("hello@example.com has an existing disabled, conflicting"), "{name}: {message}");
-        assert!(message.ends_with("Existing rules were not overwritten"), "{name}: {message}");
-        assert_eq!(ctx.trail().step(), STEPS[8], "{name}");
-        assert_eq!(fixture.writes(), [], "{name}");
+    for layout in LAYOUTS {
+        let good = || rule("hello", "owner@example.net");
+        let mut disabled = good();
+        disabled["enabled"] = json!(false);
+        let mut dropped = good();
+        dropped["actions"] = json!([{"type": "drop"}]);
+        let mut also = good();
+        also["actions"][0]["value"] = json!(["owner@example.net", "other@example.net"]);
+        for (name, existing) in [
+            ("another inbox", json!([rule("hello", "other@example.net")])),
+            ("disabled", json!([disabled])),
+            ("dropped", json!([dropped])),
+            ("a second inbox", json!([also])),
+            ("two rules", json!([good(), rule("hello", "other@example.net")])),
+        ] {
+            let fixture = finished_account(layout, existing);
+            let prompts = Scripted::new([]);
+            let ctx = Context::new(&prompts);
+            let message = failure(setup(&fixture, &ctx));
+            assert!(
+                message.starts_with("hello@example.com has an existing disabled, conflicting"),
+                "{name}: {message}"
+            );
+            assert!(message.ends_with("Existing rules were not overwritten"), "{name}: {message}");
+            assert_eq!(ctx.trail().step(), STEPS[8], "{name}");
+            assert_eq!(fixture.writes(), [], "{name}");
 
-        let prompts = Scripted::new([]);
-        let load = Setup::load(fixture.config_path(), Overrides::default()).unwrap();
-        let plan = load.plan(&Context::new(&prompts)).unwrap();
-        let action = plan.actions.iter().find(|action| action.name == "hello@example.com").unwrap();
-        assert_eq!(action.state, "blocked", "{name}");
+            let prompts = Scripted::new([]);
+            let plan = load(&fixture).plan(&Context::new(&prompts)).unwrap();
+            let action = plan.actions.iter().find(|action| action.name == "hello@example.com").unwrap();
+            assert_eq!(action.state, "blocked", "{name}");
+        }
     }
 }
 
@@ -268,22 +287,27 @@ fn a_configuration_that_cannot_be_saved_stops_before_cloudflare_is_changed() {
 
 #[test]
 fn the_plan_asks_nothing_and_changes_nothing() {
-    let fixture = empty_account(&format!("{CONFIG}DRY_RUN=1\n"));
-    let before = fixture.config();
-    let load = || Setup::load(fixture.config_path(), Overrides::default()).unwrap();
-    assert!(load().dry_run());
-    let prompts = Scripted::new([]);
-    let plan = load().plan(&Context::new(&prompts)).unwrap();
-    assert_eq!(prompts.transcript(), Vec::<String>::new());
-    assert_eq!((plan.domain.as_str(), plan.registrar.as_str()), ("example.com", "manual"));
-    let states: Vec<_> = plan.actions.iter().map(|action| (action.name.as_str(), action.state.as_str())).collect();
-    assert!(states.contains(&("zone", "planned")) && states.contains(&("hello@example.com", "planned")), "{states:?}");
+    for layout in LAYOUTS {
+        let fixture = account(layout, &format!("{CONFIG}DRY_RUN=1\n"));
+        let before = fixture.files();
+        let load = || load(&fixture);
+        assert!(load().dry_run());
+        let prompts = Scripted::new([]);
+        let plan = load().plan(&Context::new(&prompts)).unwrap();
+        assert_eq!(prompts.transcript(), Vec::<String>::new());
+        assert_eq!((plan.domain.as_str(), plan.registrar.as_str()), ("example.com", "manual"));
+        let states: Vec<_> = plan.actions.iter().map(|action| (action.name.as_str(), action.state.as_str())).collect();
+        assert!(
+            states.contains(&("zone", "planned")) && states.contains(&("hello@example.com", "planned")),
+            "{states:?}"
+        );
 
-    // A program that forgets to check is refused: DRY_RUN=1 never runs the steps.
-    let read = fixture.requests();
-    let result = load().run_in(&Context::new(&Scripted::new([])));
-    assert!(matches!(result, Err(Stopped::Failed(Error::Usage(_)))), "{result:?}");
-    assert_eq!((fixture.requests(), fixture.writes(), fixture.config()), (read, vec![], before));
+        // A program that forgets to check is refused: DRY_RUN=1 never runs the steps.
+        let read = fixture.requests();
+        let result = load().run_in(&Context::new(&Scripted::new([])));
+        assert!(matches!(result, Err(Stopped::Failed(Error::Usage(_)))), "{result:?}");
+        assert_eq!((fixture.requests(), fixture.writes(), fixture.files()), (read, vec![], before));
+    }
 }
 
 /// Where a domain without a file of its own gets one, beside the fixture's file.
@@ -331,7 +355,10 @@ fn the_plan_of_a_domain_without_a_file_uses_the_given_token_and_writes_nothing()
 
 #[test]
 fn a_given_token_is_saved_once_cloudflare_says_it_is_active() {
-    let fixture = finished_account(json!([rule("hello", "owner@example.net"), rule("contact", "owner@example.net")]));
+    let fixture = finished_account(
+        Layout::File,
+        json!([rule("hello", "owner@example.net"), rule("contact", "owner@example.net")]),
+    );
     std::fs::write(fixture.config_path(), CONFIG.replace("CLOUDFLARE_API_TOKEN=synthetic-token\n", "")).unwrap();
     let given = Overrides { token: Some("synthetic-token".into()), ..Overrides::default() };
     let prompts = Scripted::new([]);
@@ -351,33 +378,35 @@ fn a_given_token_is_saved_once_cloudflare_says_it_is_active() {
 
 #[test]
 fn a_stop_between_steps_sends_nothing_more_and_keeps_what_was_saved() {
-    // Asked to stop while the zone is created: the zone is still recorded, then setup stops.
-    let fixture = empty_account(CONFIG);
-    let prompts = Scripted::new([]).stop_after("step: Cloudflare zone: example.com");
-    let ctx = Context::new(&prompts);
-    let result = setup(&fixture, &ctx);
-    let Err(Stopped::Failed(Error::Cancelled(problem))) = result else { panic!("expected a stop, got {result:?}") };
-    assert_eq!(
-        problem.message,
-        "stopped after step \"Cloudflare zone: example.com\"; nothing more was sent, and what earlier steps saved is kept"
-    );
-    assert_eq!(ctx.trail().step(), STEPS[3]);
-    assert_eq!(requests(&fixture.writes()), ["POST /zones"]);
-    assert!(fixture.config().contains(&format!("CF_ZONE_ID='{ZONE}'\n")), "{}", fixture.config());
-    drop(fixture); // one fixture at a time
+    for layout in LAYOUTS {
+        // Asked to stop while the zone is created: the zone is still recorded, then setup stops.
+        let fixture = account(layout, CONFIG);
+        let prompts = Scripted::new([]).stop_after("step: Cloudflare zone: example.com");
+        let ctx = Context::new(&prompts);
+        let result = setup(&fixture, &ctx);
+        let Err(Stopped::Failed(Error::Cancelled(problem))) = result else { panic!("expected a stop, got {result:?}") };
+        assert_eq!(
+            problem.message,
+            "stopped after step \"Cloudflare zone: example.com\"; nothing more was sent, and what earlier steps saved is kept"
+        );
+        assert_eq!(ctx.trail().step(), STEPS[3]);
+        assert_eq!(requests(&fixture.writes()), ["POST /zones"]);
+        assert_eq!(fixture.saved("CF_ZONE_ID"), ZONE, "{layout:?}");
+        drop(fixture); // one fixture at a time
 
-    // Asked to stop once the first address forwards: the second rule is not sent.
-    let fixture = finished_account(json!([]));
-    let prompts = Scripted::new([]).stop_after("done: hello@example.com -> owner@example.net");
-    let result = setup(&fixture, &Context::new(&prompts));
-    assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
-    assert_eq!(requests(&fixture.writes()), [rules("POST")]);
-    assert_eq!(fixture.writes()[0].1, rule("hello", "owner@example.net"));
+        // Asked to stop once the first address forwards: the second rule is not sent.
+        let fixture = finished_account(layout, json!([]));
+        let prompts = Scripted::new([]).stop_after("done: hello@example.com -> owner@example.net");
+        let result = setup(&fixture, &Context::new(&prompts));
+        assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
+        assert_eq!(requests(&fixture.writes()), [rules("POST")]);
+        assert_eq!(fixture.writes()[0].1, rule("hello", "owner@example.net"));
+    }
 }
 
 #[test]
 fn a_setup_stopped_before_its_token_was_saved_asks_for_it_when_run_again() {
-    let fixture = finished_account(json!([]));
+    let fixture = finished_account(Layout::File, json!([]));
     let path = new_file(&fixture);
     let prompts = Scripted::new([]).stop_after("step: Configuration");
     let result = Setup::load(path.clone(), given("hello,contact")).unwrap().run_in(&Context::new(&prompts));

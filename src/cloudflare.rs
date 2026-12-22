@@ -16,7 +16,7 @@ pub struct Cf {
     other_secret: String,
     base: String,
     domain: String,
-    /// How hints name this program: `cmail`, plus `--config FILE` when the caller passes it on.
+    /// How hints name this program: `cmail`, with the `--config` or `--domain` that the caller passes on.
     cmail: String,
 }
 
@@ -77,7 +77,7 @@ fn whole_number(value: &Value) -> Option<u64> {
 
 /// Hint for a failed `/email/sending/` call: Cloudflare's documented codes first, then a generic
 /// message that names the HTTP status and code, so an unknown answer is never mistaken for a known one.
-/// `cmail` is how the hint names this program: `cmail`, or `cmail --config FILE`.
+/// `cmail` is how the hint names this program: `cmail`, or such as `cmail --domain example.com`.
 pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> String {
     documented_sending_hint(status, codes, domain, cmail).unwrap_or_else(|| {
         let code = codes_text(codes);
@@ -170,7 +170,8 @@ pub fn warn_transport(ctx: &Context<'_>, method: &str) {
     }
 }
 
-pub fn account_recovery(ctx: &Context<'_>, domain: &str) {
+/// `cmail` is how the commands name this program, as in [`sending_hint`].
+pub fn account_recovery(ctx: &Context<'_>, domain: &str, cmail: &str) {
     ctx.text(&format!(
         "To unlock account discovery:
   1. Open https://dash.cloudflare.com/profile/api-tokens and edit your token.
@@ -182,11 +183,11 @@ pub fn account_recovery(ctx: &Context<'_>, domain: &str) {
      Account > Email Routing Addresses > Edit.
   2. Open https://dash.cloudflare.com/ and select the intended account/domain.
      Copy its Account ID (not Zone ID) from the dashboard and add it to your config:
-       cmail config set CF_ACCOUNT_ID <32-character account ID>
+       {cmail} config set CF_ACCOUNT_ID <32-character account ID>
      This skips account listing; it does NOT grant zone read/create permissions.
      If the domain already exists but was not found, fix its token scope first.
   3. If you create a replacement token, update CLOUDFLARE_API_TOKEN in your config
-     locally (do not share it), then rerun cmail setup.
+     locally (do not share it), then rerun {cmail} setup.
 "
     ));
 }
@@ -221,7 +222,7 @@ impl Cf {
         self.cmail = cmail.to_string();
     }
 
-    /// How hints name this program: `cmail`, or `cmail --config FILE`.
+    /// How hints name this program: `cmail`, or such as `cmail --domain example.com`.
     pub fn cmail(&self) -> &str {
         &self.cmail
     }
@@ -371,7 +372,7 @@ impl Cf {
             } else if route.starts_with("/zones/") && route.contains("/email/routing") {
                 ctx.warn("check token access to this zone and grant Zone > Zone Settings > Edit");
             } else if route == "/accounts" {
-                account_recovery(ctx, domain);
+                account_recovery(ctx, domain, &self.cmail);
             } else if route == "/zones" && method == "POST" {
                 ctx.warn(format!(
                     "this token cannot see {domain}. If it is already on Cloudflare, set Zone Resources -> Specific zone -> {domain} and Account Resources -> its owning account. Only to let cmail add it, grant Zone > Zone > Edit with Zone Resources: All zones from that account"

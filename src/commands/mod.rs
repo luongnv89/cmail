@@ -17,9 +17,10 @@ use crate::error::{config_error, Problem, Result};
 use crate::ui::Ui;
 use std::path::{Path, PathBuf};
 
-/// The configuration file and domain of this run, and how messages name this program. They repeat
-/// --config for a domain's own file, because the same command without it would use the default file; a
-/// file the user chose is repeated only by forward.
+/// The configuration file and domain of this run, and how messages name this program, so that a command
+/// they suggest is for the same domain. In the split layout they name it with --domain. For single files
+/// they repeat --config for a domain's own file, because the same command without it would use the default
+/// file; a file the user chose is repeated only by forward.
 pub fn select(cli: &cli::Cli) -> (Source, String) {
     let Global { config: chosen, domain, .. } = &cli.global;
     if let Some(Command::Domains { .. }) = &cli.command {
@@ -31,12 +32,33 @@ pub fn select(cli: &cli::Cli) -> (Source, String) {
         Some(domain) if !config::is_chosen(chosen) => domain_file(cli.command.as_ref(), domain),
         _ => config::resolve_path(chosen),
     };
+    let source = Source { path, domain: domain.clone() };
+    if let Ok(place @ Place::Split { .. }) = source.place() {
+        let cmail = chosen.map_or("cmail".into(), with);
+        let domain = split_domain(cli.command.as_ref(), &source, &place);
+        return (source, format!("{cmail} --domain {domain}"));
+    }
+    let path = &source.path;
     let program = match (&cli.command, chosen) {
         (Some(Command::Forward(_)), Some(path)) => with(path),
-        (_, None) if domain.is_some() && config::is_own_file(&path) => with(&path.display().to_string()),
+        (_, None) if domain.is_some() && config::is_own_file(path) => with(&path.display().to_string()),
         _ => "cmail".into(),
     };
-    (Source { path, domain: domain.clone() }, program)
+    (source, program)
+}
+
+/// The domain that suggested commands name in the split layout, or `DOMAIN` for the user to fill in when
+/// the run has none that is valid.
+fn split_domain(command: Option<&Command>, source: &Source, place: &Place) -> String {
+    let given = match (command, place) {
+        // config set goes by the path before an exported DOMAIN; the other commands do not.
+        (Some(Command::Config { command: Some(ConfigCommand::Set { .. }) }), Place::Split { domain, .. }) => {
+            source.domain.as_ref().or(domain.as_ref())
+        }
+        _ => source.domain.as_ref(),
+    };
+    let domain = place.domain(given.map(String::as_str));
+    domain.filter(|domain| config::domain_valid(domain)).unwrap_or_else(|| "DOMAIN".into())
 }
 
 /// The file for `domain`. If it has none, commands that only look at Cloudflare or change a rule there
@@ -156,7 +178,7 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Sourc
         Command::List => status::list(ctx, ui, path),
         Command::Forward(args) => forward::forward(ctx, path, args, &ui.options.program),
         Command::Doctor { offline } => doctor::doctor(ctx, ui, path, *offline),
-        Command::SendAs => setup::send_as(path).and_then(|guide| setup::guide(ctx, ui, &guide)),
+        Command::SendAs => setup::send_as(path, ui).and_then(|guide| setup::guide(ctx, ui, &guide)),
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),
         Command::Notify(args) => notify::notify(ctx, ui, path, args),

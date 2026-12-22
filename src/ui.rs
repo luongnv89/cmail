@@ -20,7 +20,7 @@ pub struct Options {
     pub no_browser: bool,
     /// `cmail config set`, for usage hints.
     pub command: String,
-    /// How errors name this program: `cmail`, or `cmail --config FILE`.
+    /// How errors name this program: `cmail`, or such as `cmail --domain example.com`.
     pub program: String,
     /// stderr and stdout are decided separately: stdout may be piped while stderr is a terminal.
     pub err: Mode,

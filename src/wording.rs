@@ -3,7 +3,7 @@
 use cmail::config::is_secret;
 use cmail::error::{Input, Step, Words};
 
-/// The words of a run started as this: `cmail`, or `cmail --config FILE`.
+/// The words of a run started as this: `cmail`, `cmail --config FILE` or `cmail --domain DOMAIN`.
 pub struct Commands<'a>(pub &'a str);
 
 impl Words for Commands<'_> {

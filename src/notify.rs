@@ -79,7 +79,7 @@ pub struct Notify {
     to: String,
     subject: String,
     text: String,
-    /// How hints name this program: `cmail`, or `cmail --config FILE`.
+    /// How hints name this program: `cmail`, or such as `cmail --domain example.com`.
     cmail: String,
 }
 
@@ -150,7 +150,7 @@ impl Notify {
     }
 
     /// How hints name this program: `cmail` unless the caller passes another name, such as
-    /// `cmail --config FILE` for a domain's own file, so a hint run as printed changes that file.
+    /// `cmail --domain example.com`, so a hint run as printed is for the same domain.
     pub fn with_cmail(mut self, cmail: &str) -> Notify {
         self.cmail = cmail.to_string();
         self
