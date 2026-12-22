@@ -1130,6 +1130,91 @@ class Domains(unittest.TestCase):
         self.assertEqual(saved['example.org']['saved_inboxes'], {'hello@example.org': [OWNER, self.NEW]})
         self.assertEqual(saved['other.org'], {})
 
+    def test_the_question_about_dmarc_names_the_domain(self):
+        self.two_domains(self.default, destination=OWNER, addresses=['hello'], zone_id='c' * 32)
+        self.private(self.default, 'CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN=token-send\n')
+        self.answer(**{self.SENDING_LIST: {'success': True, 'result': []}})
+        for args, variables, cmail in self.ways(self.default):
+            with self.subTest(args=args, env=variables):
+                out, err = self.typed('sending', 'enable', *args, text='n\nn\n', env=variables, code=1)
+                self.assertNamesTheDomain(out + err)
+                self.assertIn(f'from Gmail ({cmail} send-as) or any other service?', ' '.join(err.split()))
+                self.assertIn('hello@example.org', self.paste(f'{cmail} send-as', err, env=variables)[0])
+
+    def test_the_question_about_dmarc_is_the_same_for_every_single_file(self):
+        chosen = self.home / 'chosen.env'
+        sending = lambda domain, zone: config(domain, 'token-main') + f'CF_ZONE_ID={zone * 32}\nCF_SENDING_TOKEN=token-send\n'
+        self.private(self.default, sending('example.com', 'a'))
+        self.private(self.own, sending('example.org', 'c'))
+        self.private(chosen, sending('example.org', 'c'))
+        empty = {'success': True, 'result': []}
+        self.answer(**{self.SENDING_LIST: empty, self.SENDING_LIST.replace('c' * 32, 'a' * 32): empty})
+        for args, domain in (((), 'example.com'), (('--config', chosen), 'example.org'), (('--domain', 'example.org'), 'example.org')):
+            with self.subTest(args=args):
+                _, err = self.typed('sending', 'enable', *args, text='n\nn\n', code=1)
+                self.assertIn(f'Do you send as @{domain} from Gmail (cmail send-as) or any other service?', ' '.join(err.split()))
+
+    def test_doctor_without_a_domain_suggests_a_command_that_works(self):
+        elsewhere = self.home / 'elsewhere/.env'
+        chosen = f"cmail --config '{elsewhere}'"
+        for args, variables, cmail in (((), {}, 'cmail'), (('--domain', 'bad'), {}, 'cmail'), ((), {'DOMAIN': 'bad'}, 'cmail'),
+                                       (('--config', elsewhere), {}, chosen), ((), {'CMAIL_CONFIG': str(elsewhere)}, 'cmail'),
+                                       *self.ways(elsewhere)):
+            with self.subTest(args=args, env=variables):
+                env, other = self.default, elsewhere
+                if elsewhere in args or str(elsewhere) in variables.values():
+                    env, other = other, env
+                self.two_domains(env, destination=OWNER)
+                env.unlink()
+                other.unlink(missing_ok=True)
+                out, _ = self.cmail('doctor', '--offline', *args, '--format', 'json', env=variables, code=3)
+                self.assertEqual(json.loads(out)['data']['checks'][0]['next'], f'Run {cmail} config init.')
+                out, _ = self.paste(f'{cmail} config init', out, env=variables)
+                self.assertIn(f'Created private configuration: {env}\n', out)
+                self.assertEqual((env.exists(), other.exists()), (True, False))
+
+    def test_notify_for_an_unconfigured_domain_says_to_add_it_first(self):
+        self.two_domains(self.default)
+        cmail = 'cmail --domain example.org'
+        separate = 'CF_SENDING_TOKEN must be a separate sending-only token, not CLOUDFLARE_API_TOKEN'
+        set_token = f'{cmail} config set CF_SENDING_TOKEN --stdin'
+        # The sending token, the problem, and the next step once the domain is in domains.json.
+        for token, problem, then in (
+                ('', 'CF_SENDING_TOKEN is not set', f' — run {cmail} sending enable in a terminal, or set it with {set_token}\n'),
+                ('token-shared', separate, f' — create one with only Email Sending · Edit and set it with {set_token}\n'),
+                ('token-send', 'no recipient', None)):
+            with self.subTest(problem=problem):
+                store = self.store('other.org')
+                self.private(self.default, f'CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN={token}\n')
+                self.tokens()
+                _, err = self.cmail('notify', 'done', '--domain', 'example.org', code=3)
+                self.assertIn(f'{problem}, and example.org is not in domains.json — run {cmail} setup first\n', err)
+                self.assertNotIn('config set', err)
+                self.assertEqual(self.tokens(), set())
+                self.typed(*shlex.split(f'{cmail} setup')[1:], text=OWNER + '\nhello\n')
+                self.assertEqual(json.loads(store.read_text())['domains']['example.org']['destination'], OWNER)
+                if then:  # the domain is there now, so the next hint works too
+                    _, err = self.cmail('notify', 'done', '--domain', 'example.org', code=3)
+                    self.assertIn(problem + then, err)
+                    self.paste(set_token, err, stdin='token-send\n')
+                    self.assertIn("CF_SENDING_TOKEN='token-send'\n", self.default.read_text())
+        # A configured domain without an inbox keeps its hint.
+        self.store('example.org')
+        _, err = self.cmail('notify', 'done', '--domain', 'example.org', code=3)
+        self.assertIn(f'no recipient — pass --to EMAIL, or set DEST_EMAIL ({cmail} config set DEST_EMAIL EMAIL)\n', err)
+
+    def test_notify_sends_for_an_unconfigured_domain_with_a_recipient_and_a_sender(self):
+        self.two_domains(self.default)
+        store = self.store('other.org')
+        before = store.read_bytes()
+        self.private(self.default, 'CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN=token-send\n')
+        sent = {'message_id': 'm1', 'delivered': [OWNER], 'queued': []}
+        self.answer(**{self.SENDING_LIST: {'success': True, 'result': [{'tag': 't1', 'name': 'example.org', 'enabled': True}]},
+                       'POST /accounts/' + 'd' * 32 + '/email/sending/send': {'success': True, 'result': sent}})
+        out, _ = self.cmail('notify', 'done', '--to', OWNER, '--from', 'hello', '--domain', 'example.org')
+        self.assertEqual(out, f'sent (message_id m1) to {OWNER}\n')
+        self.assertEqual(store.read_bytes(), before)
+
 
 if __name__ == '__main__':
     unittest.main()

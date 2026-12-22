@@ -26,7 +26,6 @@ pub fn select(cli: &cli::Cli) -> (Source, String) {
     if let Some(Command::Domains { .. }) = &cli.command {
         return (config::default_path().into(), "cmail".into()); // it manages the files there, whatever file is chosen
     }
-    let with = |path: &str| format!("cmail --config {}", cmail::forward::quoted(path));
     let chosen = chosen.as_deref();
     let path = match domain {
         Some(domain) if !config::is_chosen(chosen) => domain_file(cli.command.as_ref(), domain),
@@ -34,22 +33,26 @@ pub fn select(cli: &cli::Cli) -> (Source, String) {
     };
     let source = Source { path, domain: domain.clone() };
     if let Ok(place @ Place::Split { .. }) = source.place() {
-        let cmail = chosen.map_or("cmail".into(), with);
-        let domain = split_domain(cli.command.as_ref(), &source, &place);
-        return (source, format!("{cmail} --domain {domain}"));
+        // Without a valid domain, `DOMAIN` is for the user to fill in.
+        let domain = split_domain(cli.command.as_ref(), &source, &place).unwrap_or_else(|| "DOMAIN".into());
+        return (source, format!("{} --domain {domain}", without_domain(chosen)));
     }
     let path = &source.path;
     let program = match (&cli.command, chosen) {
-        (Some(Command::Forward(_)), Some(path)) => with(path),
-        (_, None) if domain.is_some() && config::is_own_file(path) => with(&path.display().to_string()),
+        (Some(Command::Forward(_)), Some(_)) => without_domain(chosen),
+        (_, None) if domain.is_some() && config::is_own_file(path) => without_domain(Some(&path.display().to_string())),
         _ => "cmail".into(),
     };
     (source, program)
 }
 
-/// The domain that suggested commands name in the split layout, or `DOMAIN` for the user to fill in when
-/// the run has none that is valid.
-fn split_domain(command: Option<&Command>, source: &Source, place: &Place) -> String {
+/// How messages name this program with the file `chosen`, if any, and no domain.
+fn without_domain(chosen: Option<&str>) -> String {
+    chosen.map_or("cmail".into(), |path| format!("cmail --config {}", cmail::forward::quoted(path)))
+}
+
+/// The domain that suggested commands name in the split layout; `None` when the run has none that is valid.
+fn split_domain(command: Option<&Command>, source: &Source, place: &Place) -> Option<String> {
     let given = match (command, place) {
         // config set goes by the path before an exported DOMAIN; the other commands do not.
         (Some(Command::Config { command: Some(ConfigCommand::Set { .. }) }), Place::Split { domain, .. }) => {
@@ -58,7 +61,7 @@ fn split_domain(command: Option<&Command>, source: &Source, place: &Place) -> St
         _ => source.domain.as_ref(),
     };
     let domain = place.domain(given.map(String::as_str));
-    domain.filter(|domain| config::domain_valid(domain)).unwrap_or_else(|| "DOMAIN".into())
+    domain.filter(|domain| config::domain_valid(domain))
 }
 
 /// The file for `domain`. If it has none, commands that only look at Cloudflare or change a rule there
@@ -177,7 +180,7 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Sourc
         Command::Status => status::status(ctx, ui, path),
         Command::List => status::list(ctx, ui, path),
         Command::Forward(args) => forward::forward(ctx, path, args, &ui.options.program),
-        Command::Doctor { offline } => doctor::doctor(ctx, ui, path, *offline),
+        Command::Doctor { offline } => doctor::doctor(ctx, ui, path, invocation.cli.global.config.as_deref(), *offline),
         Command::SendAs => setup::send_as(path).and_then(|guide| setup::guide(ctx, ui, guide)),
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),

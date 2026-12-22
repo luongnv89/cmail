@@ -10,7 +10,7 @@
 use crate::cloudflare::{codes_text, destination, nonempty_str, send_hint, sending_hint, Cf, ListError};
 use crate::config::{self, Config, Source};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Input, Problem, Result, Step};
+use crate::error::{config_error, die, usage, Error, Input, Part, Problem, Result, Step};
 use crate::sending::{failure_text, find, require_sending_token};
 use serde_json::{json, Value};
 
@@ -108,43 +108,7 @@ impl Notify {
             let problem = Problem::new("DOMAIN is required");
             return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
-        if config.get("CF_SENDING_TOKEN").is_empty() {
-            return config_error(
-                Problem::new("CF_SENDING_TOKEN is not set")
-                    .next(" — ", "run ")
-                    .step(Step::StartSending)
-                    .and(", or set it with ")
-                    .step(Step::Set("CF_SENDING_TOKEN")),
-            );
-        }
-        require_sending_token(&config)?;
-        let to = match &options.to {
-            Some(to) => to.clone(),
-            None if !config.get("DEST_EMAIL").is_empty() => config.get("DEST_EMAIL").to_string(),
-            None => {
-                return config_error(
-                    Problem::new("no recipient")
-                        .next(" — ", "")
-                        .step(Step::Give(Input::Recipient))
-                        .and(", or set DEST_EMAIL (")
-                        .step(Step::Set("DEST_EMAIL"))
-                        .and(")"),
-                )
-            }
-        };
-        let local = match (&options.from, config.get("NOTIFY_FROM"), config.addresses().first()) {
-            (Some(from), _, _) => from.clone(),
-            (None, from, _) if !from.is_empty() => from.to_string(),
-            (None, _, Some(first)) => first.clone(),
-            (None, _, None) => {
-                return config_error(
-                    Problem::new("no sender")
-                        .next(" — ", "")
-                        .step(Step::Give(Input::Sender))
-                        .and(", or set NOTIFY_FROM or ADDRESSES"),
-                );
-            }
-        };
+        let (to, local) = parties(&config, &options).map_err(|error| add_domain_first(error, &config))?;
         let from = format!("{local}@{domain}");
         Ok(Notify { config, domain, from, to, subject: options.subject, text, cmail: "cmail".into() })
     }
@@ -224,6 +188,62 @@ impl Notify {
             }
         };
         sent(&response)
+    }
+}
+
+/// The recipient and the local part of the sender, once there is a sending token.
+fn parties(config: &Config, options: &Options) -> Result<(String, String)> {
+    if config.get("CF_SENDING_TOKEN").is_empty() {
+        return config_error(
+            Problem::new("CF_SENDING_TOKEN is not set")
+                .next(" — ", "run ")
+                .step(Step::StartSending)
+                .and(", or set it with ")
+                .step(Step::Set("CF_SENDING_TOKEN")),
+        );
+    }
+    require_sending_token(config)?;
+    let to = match &options.to {
+        Some(to) => to.clone(),
+        None if !config.get("DEST_EMAIL").is_empty() => config.get("DEST_EMAIL").to_string(),
+        None => {
+            return config_error(
+                Problem::new("no recipient")
+                    .next(" — ", "")
+                    .step(Step::Give(Input::Recipient))
+                    .and(", or set DEST_EMAIL (")
+                    .step(Step::Set("DEST_EMAIL"))
+                    .and(")"),
+            )
+        }
+    };
+    let local = match (&options.from, config.get("NOTIFY_FROM"), config.addresses().first()) {
+        (Some(from), _, _) => from.clone(),
+        (None, from, _) if !from.is_empty() => from.to_string(),
+        (None, _, Some(first)) => first.clone(),
+        (None, _, None) => {
+            return config_error(
+                Problem::new("no sender")
+                    .next(" — ", "")
+                    .step(Step::Give(Input::Sender))
+                    .and(", or set NOTIFY_FROM or ADDRESSES"),
+            );
+        }
+    };
+    Ok((to, local))
+}
+
+/// Until setup adds a domain to `domains.json`, no setting can be saved for it, so an error that says to
+/// set one says to run setup first instead.
+fn add_domain_first(error: Error, config: &Config) -> Error {
+    let sets = |problem: &Problem| problem.next.iter().any(|part| matches!(part, Part::Step(Step::Set(_))));
+    match error {
+        Error::Config(problem) if config.is_unconfigured() && sets(&problem) => {
+            let (message, domain) = (problem.message, config.get("DOMAIN"));
+            let problem = Problem::new(format!("{message}, and {domain} is not in domains.json"));
+            Error::Config(problem.next(" — ", "run ").step(Step::Setup).and(" first"))
+        }
+        error => error,
     }
 }
 

@@ -876,6 +876,11 @@ impl Config {
         }
     }
 
+    /// Whether this was read in the split layout, not from a single file.
+    pub fn is_split(&self) -> bool {
+        self.chosen.is_some()
+    }
+
     /// Whether this is for a domain that `domains.json` did not have when it was read, so that no setting
     /// can be saved for it. Never in a single file.
     pub fn is_unconfigured(&self) -> bool {

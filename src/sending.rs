@@ -124,9 +124,11 @@ impl Enable {
             (DmarcState::Missing, Dmarc::Monitor) => Outcome::AddNone,
             (DmarcState::Missing, Dmarc::Auto) => {
                 ctx.warn(format!("_dmarc.{domain} has no DMARC record"));
+                // For a single file the question does not depend on how the caller names this program.
+                let cmail = if config.is_split() { &cmail } else { "cmail" };
                 if ctx
                     .prompts
-                    .confirm(&format!("Do you send as @{domain} from Gmail (cmail send-as) or any other service?"))
+                    .confirm(&format!("Do you send as @{domain} from Gmail ({cmail} send-as) or any other service?"))
                 {
                     Outcome::AddNone
                 } else {
