@@ -11,8 +11,8 @@
 //! rename ([`Locked`]).
 
 use crate::context::Context;
-use crate::error::{config_error, die, Error, Input, Problem, Result, Step};
-use crate::store::{Record, Store};
+use crate::error::{about, config_error, die, Error, Input, Problem, Result, Step};
+use crate::store::{Matched, Record, Store};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -56,7 +56,7 @@ pub fn is_secret(key: &str) -> bool {
 /// Whether `key` is a secret with a name after it, such as `CF_SENDING_TOKEN__CLIENT`: a token for the
 /// domains that name it. These are not in [`KEYS`], so cmail reads them from files only, never from
 /// the environment.
-fn is_named_token(key: &str) -> bool {
+pub(crate) fn is_named_token(key: &str) -> bool {
     let name_valid = |name: &str| {
         !name.is_empty() && name.bytes().all(|b| !b.is_ascii_lowercase() && token_name_byte(b.to_ascii_lowercase()))
     };
@@ -477,11 +477,16 @@ pub fn literal(raw: &[u8], number: usize) -> Result<String> {
 
 /// Check the file is private, then parse every assignment (no evaluation).
 pub fn read_file(path: &Path) -> Result<Vec<(String, String)>> {
+    parse(&read_private(path)?)
+}
+
+/// The content of a file that only the user can read.
+fn read_private(path: &Path) -> Result<Vec<u8>> {
     let (bytes, mode) = read_owned(path)?;
     if mode != 0o600 {
         return config_error("selected config must have mode 600 (chmod 600 on the selected file)");
     }
-    parse(&bytes)
+    Ok(bytes)
 }
 
 /// The content and the mode of a regular file the user owns, whatever its mode is.
@@ -1165,13 +1170,67 @@ fn lock_file(path: &Path, unchanged: &str, waiting: impl FnOnce()) -> Result<Opt
 /// Change `domains.json` beside `env`, from what is in it once no other cmail program can write to it. When
 /// `change` fails nothing is saved; `unchanged` says so if the lock is not free. Never ask a question in it.
 pub(crate) fn change_store<T>(env: &Path, unchanged: &str, change: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-    let _lock = lock_file(env, unchanged, || {})?;
-    let Some(mut store) = store_beside(env)? else {
-        return config_error(format!("{} is gone; {unchanged}", env.with_file_name(STORE_NAME).display()));
-    };
+    let (_lock, mut store) = lock_store(env, unchanged)?;
     let result = change(&mut store)?;
     store.write(&env.with_file_name(STORE_NAME))?;
     Ok(result)
+}
+
+/// The lock on the files beside `env`, and what is in `domains.json` then.
+fn lock_store(env: &Path, unchanged: &str) -> Result<(Option<fs::File>, Store)> {
+    let lock = lock_file(env, unchanged, || {})?;
+    match store_beside(env)? {
+        Some(store) => Ok((lock, store)),
+        None => config_error(format!("{} is gone; {unchanged}", env.with_file_name(STORE_NAME).display())),
+    }
+}
+
+/// [`change_store`] for domains that bring tokens: `change` also gets what is in `env`, and the tokens it matched
+/// are saved there. Both files are changed, or neither. `env` is first, so that a record never names a token that
+/// is not there yet.
+pub(crate) fn change_split<T>(
+    env: &Path,
+    unchanged: &str,
+    change: impl FnOnce(&[(String, String)], &mut Store) -> Result<(Matched, T)>,
+) -> Result<T> {
+    let (_lock, mut store) = lock_store(env, unchanged)?;
+    let in_env = |error| about(error, format!("{unchanged} — {}", env.display()));
+    let old = exists_or_link(env).then(|| read_private(env)).transpose().map_err(in_env)?;
+    let saved = parse(old.as_deref().unwrap_or_default()).map_err(in_env)?;
+    let (matched, result) = change(&saved, &mut store)?;
+    let tokens: Vec<(&str, &str)> =
+        matched.changes().iter().map(|(key, token)| (key.as_str(), token.as_str())).collect();
+    // Check both files before the first write.
+    let store_body = store.body()?;
+    let env_body = with_settings(old.as_deref().unwrap_or(SECRETS_TEMPLATE.as_bytes()), &tokens);
+    parse(&env_body).map_err(|error| about(error, format!("{unchanged} — {} with the new tokens", env.display())))?;
+
+    let failed = |problem| die(Problem::new(problem).next(" — ", "check file/directory permissions and disk space"));
+    if !tokens.is_empty() {
+        let written = if old.is_some() { replace_file(env, &env_body) } else { write_new(env, &env_body) };
+        if written.is_err() {
+            return failed(format!("could not save .env; {unchanged}"));
+        }
+    }
+    if replace_file(&env.with_file_name(STORE_NAME), &store_body).is_err() {
+        return failed(undo_tokens(env, old.as_deref(), &tokens, unchanged));
+    }
+    Ok(result)
+}
+
+/// Put back what was in `env` before `tokens` were saved there, `None` for no file, because `domains.json` could
+/// not be saved. The message for the user, which names the tokens that are still there if that fails too.
+fn undo_tokens(env: &Path, old: Option<&[u8]>, tokens: &[(&str, &str)], unchanged: &str) -> String {
+    let undone = match old {
+        _ if tokens.is_empty() => Ok(()),
+        Some(old) => replace_file(env, old),
+        None => fs::remove_file(env),
+    };
+    let left = tokens.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(", ");
+    match undone {
+        Ok(()) => format!("could not save domains.json; {unchanged}"),
+        Err(_) => format!("could not save domains.json; {unchanged}, but .env still has the new {left}"),
+    }
 }
 
 /// Lock the files in the directory of `path` against other cmail programs and threads until the result
@@ -1393,6 +1452,7 @@ pub fn public_value(config: &Config, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{match_tokens, FileTokens};
 
     fn lit(raw: &str) -> std::result::Result<String, String> {
         literal(raw.as_bytes(), 1).map_err(|e| format!("{e:?}"))
@@ -2309,6 +2369,138 @@ mod tests {
         assert_eq!(message, "could not save DEST_EMAIL, GDDY_PAT, NOTIFY_FROM in config");
         assert_eq!((config.get("GDDY_PAT"), config.get("DEST_EMAIL")), ("pat", "com@example.net"));
         assert_eq!(fs::read_to_string(dir.path().join("domains.json")).unwrap(), TWO);
+    }
+
+    /// Add example.net with this Cloudflare token to the files beside `env`, after `before`, which gets the store.
+    fn import_net(env: &Path, token: &str, before: impl FnOnce(&mut Store)) -> Result<()> {
+        change_split(env, "nothing was imported", |saved, store| {
+            before(store);
+            let file = [("CLOUDFLARE_API_TOKEN".to_string(), token.to_string())];
+            let matched = match_tokens(saved, &store.all_token_keys(), &[FileTokens::new("example.net", &file)]);
+            store.add("example.net", &Record::from_file(&file, &matched.uses()[0]))?;
+            Ok((matched, ()))
+        })
+    }
+
+    #[test]
+    fn an_import_that_fails_halfway_puts_the_tokens_back() {
+        for tokens in [Some(TOKENS), None] {
+            let (dir, env) = two_domains();
+            if tokens.is_none() {
+                fs::remove_file(&env).unwrap();
+            }
+            let (store, aside) = (dir.path().join("domains.json"), dir.path().join("aside"));
+            // A directory in place of domains.json, once it has been read, cannot be replaced.
+            let result = import_net(&env, "new", |_| {
+                fs::rename(&store, &aside).unwrap();
+                fs::create_dir(&store).unwrap();
+            });
+            let Err(Error::Fail(problem)) = result else { panic!("expected a failure, got {result:?}") };
+            assert_eq!(problem.message, "could not save domains.json; nothing was imported");
+            assert_eq!(fs::read_to_string(&env).ok().as_deref(), tokens);
+            fs::remove_dir(&store).unwrap();
+            fs::rename(&aside, &store).unwrap();
+            let files = 1 + usize::from(tokens.is_some());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), files, "no temporary file is left");
+            // Trying again works, and .env starts from the template if there is none.
+            import_net(&env, "new", |_| {}).unwrap();
+            assert_eq!(saved_as(&env, "example.net").get("CLOUDFLARE_API_TOKEN"), "new");
+            let shared = tokens.map_or("new", |_| "shared");
+            assert_eq!(saved_as(&env, "example.com").get("CLOUDFLARE_API_TOKEN"), shared);
+            assert!(fs::read_to_string(&env).unwrap().starts_with(tokens.map_or("# cmail tokens.", |_| "# mine\n")));
+            assert_eq!(fs::metadata(&env).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn tokens_that_cannot_be_put_back_are_named_without_their_values() {
+        const NEW: [(&str, &str); 2] = [("CLOUDFLARE_API_TOKEN__EXAMPLE_NET", "value-1"), ("GDDY_PAT", "value-2")];
+        let undo = |env: &Path, old: Option<&str>, tokens: &[(&str, &str)]| {
+            undo_tokens(env, old.map(str::as_bytes), tokens, "nothing was imported")
+        };
+        for old in [Some(TOKENS), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = dir.path().join(".env");
+            fs::write(&env, with_settings(old.unwrap_or_default().as_bytes(), &NEW)).unwrap();
+            assert_eq!(undo(&env, old, &NEW), "could not save domains.json; nothing was imported");
+            assert_eq!(fs::read_to_string(&env).ok().as_deref(), old);
+            // A directory in place of .env can be neither replaced nor removed as a file.
+            let _ = fs::remove_file(&env);
+            fs::create_dir(&env).unwrap();
+            assert_eq!(
+                undo(&env, old, &NEW),
+                "could not save domains.json; nothing was imported, but .env still has the new \
+                 CLOUDFLARE_API_TOKEN__EXAMPLE_NET, GDDY_PAT"
+            );
+            // Without a new token there is nothing to put back.
+            assert_eq!(undo(&env, old, &[]), "could not save domains.json; nothing was imported");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left");
+        }
+    }
+
+    #[test]
+    fn an_import_that_cannot_save_its_tokens_leaves_domains_json_alone() {
+        for exists in [true, false] {
+            let (dir, env) = two_domains();
+            if !exists {
+                fs::remove_file(&env).unwrap();
+            }
+            // A directory in place of .env, once it has been read, can be neither replaced nor created.
+            let result = import_net(&env, "new", |_| {
+                if exists {
+                    fs::rename(&env, dir.path().join("aside")).unwrap();
+                }
+                fs::create_dir(&env).unwrap();
+            });
+            let Err(Error::Fail(problem)) = result else { panic!("expected a failure, got {result:?}") };
+            assert_eq!(problem.message, "could not save .env; nothing was imported");
+            assert_eq!(fs::read_to_string(dir.path().join("domains.json")).unwrap(), TWO);
+            let files = 2 + usize::from(exists);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), files, "no temporary file is left");
+        }
+    }
+
+    #[test]
+    fn an_import_without_a_new_token_leaves_env_alone() {
+        let (_dir, env) = two_domains();
+        let file = fs::metadata(&env).unwrap().ino();
+        import_net(&env, "shared", |_| {}).unwrap();
+        assert_eq!(fs::metadata(&env).unwrap().ino(), file, "it was replaced");
+        fs::remove_file(&env).unwrap();
+        import_net(&env, "", |store| assert!(store.remove("example.net"))).unwrap();
+        assert!(!env.exists());
+        assert_eq!(saved_as(&env, "example.net").get("DOMAIN"), "example.net");
+    }
+
+    #[test]
+    fn an_import_that_cannot_be_saved_is_refused_before_the_first_write() {
+        let large_store = format!(r#"{{"version":1,"x":[{}0]}}"#, "0,".repeat(200_000)); // too large once indented
+        let large_env = format!("{TOKENS}#{}\n", "x".repeat(65_536 - TOKENS.len() - 2));
+        for (tokens, store, mode, message) in [
+            (TOKENS, large_store.as_str(), 0o600, "domains.json would exceed 1 MiB; nothing was saved"),
+            (&large_env, TWO, 0o600, "nothing was imported — ENV with the new tokens: selected config exceeds 64 KiB"),
+            (
+                TOKENS,
+                TWO,
+                0o644,
+                "nothing was imported — ENV: selected config must have mode 600 (chmod 600 on the selected file)",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = dir.path().join(".env");
+            tree(dir.path(), &[(".env", tokens), ("domains.json", store)]);
+            fs::set_permissions(&env, fs::Permissions::from_mode(mode)).unwrap();
+            let problem = config_problem(import_net(&env, "new", |_| {}));
+            assert_eq!(problem.message, message.replace("ENV", &env.display().to_string()));
+            assert_eq!(fs::read_to_string(&env).unwrap(), tokens);
+            assert_eq!(fs::read_to_string(dir.path().join("domains.json")).unwrap(), store);
+        }
+        // Another program removed domains.json while this one waited for the lock.
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path(), &[(".env", TOKENS)]);
+        let gone = format!("{} is gone; nothing was imported", dir.path().join("domains.json").display());
+        assert_eq!(config_problem(import_net(&dir.path().join(".env"), "new", |_| {})).message, gone);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

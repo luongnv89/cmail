@@ -7,18 +7,18 @@
 
 use crate::config::{
     address_list, domain_valid, field_valid, format_saved, local_valid, parse_saved, read_regular, replace_file,
-    token_name_byte,
+    token_name_byte, value_of,
 };
 use crate::error::{config_error, die, Input, Problem, Result, Step};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The largest file cmail reads or writes: 1 MiB.
 const MAX_BYTES: usize = 1 << 20;
 
 /// Each field that names a token, with the key of the shared token that the domain then does not use.
-const TOKEN_FIELDS: [(&str, &str); 3] =
+pub const TOKEN_FIELDS: [(&str, &str); 3] =
     [("token", "CLOUDFLARE_API_TOKEN"), ("sending_token", "CF_SENDING_TOKEN"), ("godaddy_token", "GDDY_PAT")];
 
 /// The key in `.env` of the token `name` that a domain uses instead of the `shared` one.
@@ -28,6 +28,129 @@ fn named_key(shared: &str, name: &str) -> String {
 
 fn token_name_valid(name: &str) -> bool {
     name.bytes().all(token_name_byte)
+}
+
+/// The tokens in the configuration file of one domain, to be matched with those in `.env`. It has no `Debug`, so
+/// that no message can hold one.
+pub struct FileTokens {
+    domain: String,
+    /// In the order of [`TOKEN_FIELDS`]; empty when the file has none.
+    tokens: [String; 3],
+}
+
+impl FileTokens {
+    /// Those among the assignments `saved` of the file for `domain`. Named tokens are not used in such a file.
+    pub fn new(domain: &str, saved: &[(String, String)]) -> FileTokens {
+        let tokens = TOKEN_FIELDS.map(|(_, shared)| value_of(saved, shared).to_string());
+        FileTokens { domain: domain.to_ascii_lowercase(), tokens }
+    }
+}
+
+/// Which token of one kind a domain uses once the tokens of its file are matched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenUse {
+    /// None: neither the file nor `.env` has one.
+    NotSet,
+    /// The shared one, which is the same as the one in the file.
+    SharedSame,
+    /// The one in the file, which becomes the shared one because there was none.
+    SharedSet,
+    /// The shared one, although the file has none.
+    SharedInherited,
+    /// Its own one, under this name. It is `added` to `.env`, or there already.
+    Named { name: String, added: bool },
+}
+
+impl TokenUse {
+    /// The name for the record of the domain; `None` when it uses the shared token.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            TokenUse::Named { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The same for the user, without the token; `shared` is the key of the shared one.
+    pub fn sentence(&self, shared: &str) -> String {
+        let used = match self {
+            TokenUse::NotSet => "not set".into(),
+            TokenUse::SharedSame => "the shared token, the same as in the file".into(),
+            TokenUse::SharedSet => "now the shared token, for every domain without one of its own".into(),
+            TokenUse::SharedInherited => "the shared token, because the file has none".into(),
+            TokenUse::Named { name, added: true } => format!("{}, added to .env", named_key(shared, name)),
+            TokenUse::Named { name, added: false } => format!("{}, which .env has already", named_key(shared, name)),
+        };
+        format!("{shared}: {used}")
+    }
+}
+
+/// What [`match_tokens`] found. It has no `Debug` either.
+pub struct Matched {
+    changes: Vec<(String, String)>,
+    uses: Vec<[TokenUse; 3]>,
+}
+
+impl Matched {
+    /// The tokens to save in `.env` by key, each new there or empty until now.
+    pub fn changes(&self) -> &[(String, String)] {
+        &self.changes
+    }
+
+    /// Which tokens the domain of each file uses then, in the order of the files and of [`TOKEN_FIELDS`].
+    pub fn uses(&self) -> &[[TokenUse; 3]] {
+        &self.uses
+    }
+}
+
+/// Give the domain of each file the tokens it has there, each kind apart. The first one becomes the shared token if
+/// `saved`, the assignments in `.env`, has none. One that differs from the shared token is saved under a name made
+/// from the domain. A token that is saved is never replaced. A key that is `named` by a record but missing in
+/// `.env` is not used either: the domain of that record would get the token too.
+pub fn match_tokens(saved: &[(String, String)], named: &HashSet<String>, files: &[FileTokens]) -> Matched {
+    let mut now: HashMap<String, String> = saved.iter().cloned().collect();
+    let mut changes = Vec::new();
+    let mut save = |now: &mut HashMap<String, String>, key: String, token: &str| {
+        now.insert(key.clone(), token.to_string());
+        changes.push((key, token.to_string()));
+    };
+    let mut uses: Vec<[TokenUse; 3]> = Vec::new();
+    for file in files {
+        uses.push(std::array::from_fn(|kind| {
+            let (shared, token) = (TOKEN_FIELDS[kind].1, file.tokens[kind].as_str());
+            if token.is_empty() {
+                return TokenUse::NotSet;
+            }
+            match now.get(shared).map_or("", String::as_str) {
+                "" => {
+                    save(&mut now, shared.to_string(), token);
+                    return TokenUse::SharedSet;
+                }
+                same if same == token => return TokenUse::SharedSame,
+                _ => {}
+            }
+            let base = file.domain.replace(['.', '-'], "_");
+            let names = std::iter::once(base.clone()).chain((2..).map(|number| format!("{base}_{number}")));
+            let usable = |name: &String| {
+                let key = named_key(shared, name);
+                now.get(&key).map_or(!named.contains(&key), |there| there == token)
+            };
+            let name = names.into_iter().find(usable).expect("there are more numbers than names");
+            let key = named_key(shared, &name);
+            let added = !saved.iter().any(|(there, _)| *there == key);
+            if !now.contains_key(&key) {
+                save(&mut now, key, token);
+            }
+            TokenUse::Named { name, added }
+        }));
+    }
+    // Only now, because a later file may have set the shared token.
+    for used in uses.iter_mut().flat_map(|uses| uses.iter_mut().zip(TOKEN_FIELDS)) {
+        let (used, (_, shared)) = used;
+        if *used == TokenUse::NotSet && now.get(shared).is_some_and(|token| !token.is_empty()) {
+            *used = TokenUse::SharedInherited;
+        }
+    }
+    Matched { changes, uses }
 }
 
 /// The settings of one domain. `None` is a field the file does not have; an empty value is kept as it
@@ -187,15 +310,16 @@ impl Store {
         Ok(())
     }
 
-    /// Add `domain` without settings, so that it uses the shared tokens. When the file names no default domain,
-    /// the one that commands use until now becomes it, or `domain` if it is the first: with two domains and no
-    /// default, commands would stop to ask which one. Returns the default domain that this wrote, if any.
-    pub fn add(&mut self, domain: &str) -> Result<Option<String>> {
+    /// Add `domain` with the settings in `record`; without any, it uses the shared tokens. When the file names no
+    /// default domain, the one that commands use until now becomes it, or `domain` if it is the first: with two
+    /// domains and no default, commands would stop to ask which one. Returns the default domain that this wrote, if
+    /// any.
+    pub fn add(&mut self, domain: &str, record: &Record) -> Result<Option<String>> {
         let used = match self.default_domain() {
             Ok(None) => self.implied_domain().unwrap_or(None).or((self.domains().count() == 0).then(|| domain.into())),
             _ => None,
         };
-        self.put(domain, &Record::default())?;
+        self.put(domain, record)?;
         match used.filter(|used| domain_valid(used)) {
             Some(used) => self.set_default(&used).map(Some),
             None => Ok(None),
@@ -234,15 +358,22 @@ impl Store {
         TOKEN_FIELDS.iter().filter_map(|(field, _)| Some((*field, name(field)?))).collect()
     }
 
+    /// The keys in `.env` of the tokens that [`Store::token_names`] has for `domain`.
+    fn token_keys(&self, domain: &str) -> Vec<String> {
+        let shared = |field| TOKEN_FIELDS.iter().find(|(name, _)| *name == field).map_or("", |(_, shared)| shared);
+        self.token_names(domain).into_iter().map(|(field, name)| named_key(shared(field), name)).collect()
+    }
+
+    /// The keys in `.env` of the named tokens that any domain uses, whether they are there or not.
+    pub fn all_token_keys(&self) -> HashSet<String> {
+        self.domains().flat_map(|domain| self.token_keys(domain)).collect()
+    }
+
     /// The keys in `.env` of the named tokens that `domain` uses and no other domain does.
     pub fn tokens_only_for(&self, domain: &str) -> Vec<String> {
-        let keys = |domain: &str| -> Vec<String> {
-            let shared = |field| TOKEN_FIELDS.iter().find(|(name, _)| *name == field).map_or("", |(_, shared)| shared);
-            self.token_names(domain).into_iter().map(|(field, name)| named_key(shared(field), name)).collect()
-        };
-        let others: HashSet<String> =
-            self.domains().filter(|other| !other.eq_ignore_ascii_case(domain)).flat_map(keys).collect();
-        keys(domain).into_iter().filter(|key| !others.contains(key)).collect()
+        let others = self.domains().filter(|other| !other.eq_ignore_ascii_case(domain));
+        let others: HashSet<String> = others.flat_map(|other| self.token_keys(other)).collect();
+        self.token_keys(domain).into_iter().filter(|key| !others.contains(key)).collect()
     }
 
     /// The domain to use when none is given, in lowercase, if the file names one.
@@ -286,6 +417,19 @@ impl Store {
 }
 
 impl Record {
+    /// The settings in the assignments `saved` of a single file, with the tokens that `uses` names. An empty value
+    /// is kept only where a missing one would get a default.
+    pub fn from_file(saved: &[(String, String)], uses: &[TokenUse; 3]) -> Record {
+        let [token, sending_token, godaddy_token] = uses.each_ref().map(|used| used.name().map(str::to_string));
+        let mut record = Record { token, sending_token, godaddy_token, ..Record::default() };
+        for (key, value) in saved {
+            if !value.is_empty() || matches!(key.as_str(), "ADDRESSES" | "GDDY_ENV") {
+                record.set(key, value); // which has no place for DOMAIN, DRY_RUN and the tokens
+            }
+        }
+        record
+    }
+
     /// The settings under the names they have in a single file, without those the record does not have.
     pub fn settings(&self) -> impl Iterator<Item = (&'static str, String)> {
         [
@@ -918,6 +1062,130 @@ mod tests {
         for domain in ["c.example", "d.example", "e.example"] {
             assert_eq!(store.token_names(domain), [], "{domain}");
         }
+    }
+
+    fn assignments(saved: &[(&str, &str)]) -> Vec<(String, String)> {
+        saved.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    }
+
+    /// The keys that [`match_tokens`] saves with their tokens, and what each domain uses. The files have these tokens
+    /// in the order of [`TOKEN_FIELDS`].
+    fn matched(
+        env: &[(&str, &str)],
+        named: &[&str],
+        files: &[(&str, [&str; 3])],
+    ) -> (Vec<(String, String)>, Vec<[TokenUse; 3]>) {
+        let file = |(domain, tokens): &(&str, [&str; 3])| {
+            let saved: Vec<_> = TOKEN_FIELDS.iter().zip(tokens).map(|((_, key), token)| (*key, *token)).collect();
+            FileTokens::new(domain, &assignments(&saved))
+        };
+        let named = named.iter().map(|key| key.to_string()).collect();
+        let matched = match_tokens(&assignments(env), &named, &files.iter().map(file).collect::<Vec<_>>());
+        (matched.changes().to_vec(), matched.uses().to_vec())
+    }
+
+    fn own(name: &str, added: bool) -> TokenUse {
+        TokenUse::Named { name: name.into(), added }
+    }
+
+    #[test]
+    fn a_token_becomes_the_shared_one_only_when_there_is_none() {
+        const KEY: &str = "CLOUDFLARE_API_TOKEN";
+        for (env, saved, used) in [
+            (&[][..], &[(KEY, "new")][..], TokenUse::SharedSet),
+            (&[(KEY, "")], &[(KEY, "new")], TokenUse::SharedSet),
+            (&[(KEY, "new")], &[], TokenUse::SharedSame),
+            (&[(KEY, "old")], &[("CLOUDFLARE_API_TOKEN__EXAMPLE_ORG", "new")], own("example_org", true)),
+        ] {
+            let (changes, uses) = matched(env, &[], &[("example.org", ["new", "", ""])]);
+            assert_eq!(changes, assignments(saved), "{env:?}");
+            assert_eq!(uses, [[used, TokenUse::NotSet, TokenUse::NotSet]], "{env:?}");
+        }
+    }
+
+    #[test]
+    fn each_kind_of_token_is_matched_apart() {
+        // The same text is another token under another key.
+        let env = [("CF_SENDING_TOKEN", "a"), ("GDDY_PAT", "b"), ("GDDY_PAT__EXAMPLE_ORG", "b")];
+        let (changes, uses) = matched(&env, &[], &[("example.org", ["c", "a", "a"])]);
+        assert_eq!(changes, assignments(&[("CLOUDFLARE_API_TOKEN", "c"), ("GDDY_PAT__EXAMPLE_ORG_2", "a")]));
+        assert_eq!(uses, [[TokenUse::SharedSet, TokenUse::SharedSame, own("example_org_2", true)]]);
+    }
+
+    #[test]
+    fn a_name_made_from_the_domain_never_takes_one_that_is_used() {
+        const SHARED: (&str, &str) = ("CLOUDFLARE_API_TOKEN", "shared");
+        const FIRST: &str = "CLOUDFLARE_API_TOKEN__A_B_COM";
+        const SECOND: &str = "CLOUDFLARE_API_TOKEN__A_B_COM_2";
+        for (env, named, name, added) in [
+            (&[SHARED][..], &[][..], "a_b_com", true),
+            (&[SHARED, (FIRST, "other")], &[], "a_b_com_2", true),
+            (&[SHARED, (FIRST, "")], &[], "a_b_com_2", true),
+            (&[SHARED, (FIRST, "other")], &[SECOND], "a_b_com_3", true),
+            // A record names it, but the token is missing.
+            (&[SHARED], &[FIRST], "a_b_com_2", true),
+            (&[SHARED], &["CF_SENDING_TOKEN__A_B_COM"], "a_b_com", true),
+            // The same token is there from an import before.
+            (&[SHARED, (FIRST, "new")], &[FIRST], "a_b_com", false),
+            (&[SHARED, (FIRST, "other"), (SECOND, "new")], &[], "a_b_com_2", false),
+            (&[SHARED, ("CLOUDFLARE_API_TOKEN__CLIENT", "new")], &[], "a_b_com", true),
+        ] {
+            let (changes, uses) = matched(env, named, &[("A-b.com", ["new", "", ""])]);
+            assert_eq!(uses[0][0], own(name, added), "{env:?} {named:?}");
+            let key = named_key(SHARED.0, name);
+            let saved = [(key.as_str(), "new")];
+            assert_eq!(changes, assignments(&saved[..usize::from(added)]), "{env:?} {named:?}");
+        }
+        // Several domains of one import give the same name.
+        let files =
+            [("a-b.com", ["one", "", ""]), ("a.b.com", ["two", "", ""]), ("xn--bcher-kva.com", ["one", "", ""])];
+        let (changes, uses) = matched(&[SHARED], &[], &files);
+        let xn = "CLOUDFLARE_API_TOKEN__XN__BCHER_KVA_COM";
+        assert_eq!(changes, assignments(&[(FIRST, "one"), (SECOND, "two"), (xn, "one")]));
+        assert!(changes.iter().all(|(key, _)| crate::config::key_valid(key)));
+        let names: Vec<_> = uses.iter().map(|uses| uses[0].name().unwrap()).collect();
+        assert_eq!(names, ["a_b_com", "a_b_com_2", "xn__bcher_kva_com"]);
+        let (changes, uses) = matched(&[SHARED], &[], &[files[0], ("a.b.com", ["one", "", ""])]);
+        assert_eq!(changes, assignments(&[(FIRST, "one")]));
+        assert_eq!([&uses[0][0], &uses[1][0]], [&own("a_b_com", true); 2]);
+    }
+
+    #[test]
+    fn a_file_without_a_token_uses_the_shared_one_that_a_later_file_sets() {
+        let files = [("a.example", ["", "", ""]), ("b.example", ["new", "", ""]), ("c.example", ["other", "", "pat"])];
+        let (changes, uses) = matched(&[("GDDY_PAT", "pat")], &[], &files);
+        let saved = [("CLOUDFLARE_API_TOKEN", "new"), ("CLOUDFLARE_API_TOKEN__C_EXAMPLE", "other")];
+        assert_eq!(changes, assignments(&saved));
+        assert_eq!(uses[0], [TokenUse::SharedInherited, TokenUse::NotSet, TokenUse::SharedInherited]);
+        assert_eq!(uses[1], [TokenUse::SharedSet, TokenUse::NotSet, TokenUse::SharedInherited]);
+        assert_eq!(uses[2], [own("c_example", true), TokenUse::NotSet, TokenUse::SharedSame]);
+    }
+
+    #[test]
+    fn a_record_from_a_file_keeps_an_empty_value_only_where_a_missing_one_gets_a_default() {
+        let empty: Vec<_> = crate::config::KEYS.iter().map(|key| (*key, "")).collect();
+        let shared = [TokenUse::SharedSame, TokenUse::SharedInherited, TokenUse::NotSet];
+        let record = Record::from_file(&assignments(&empty), &shared);
+        let kept = Record { addresses: Some(Vec::new()), godaddy_env: Some(String::new()), ..Record::default() };
+        assert_eq!(record, kept);
+
+        let mut file: Vec<_> = full_record().settings().collect();
+        file.extend([("DOMAIN", "example.com".into()), ("DRY_RUN", "1".into()), ("GDDY_PAT", MARKER.into())]);
+        let file: Vec<_> = file.into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+        assert_eq!(
+            Record::from_file(&file, &[own("client", true), own("client_2", false), own("3", true)]),
+            full_record()
+        );
+    }
+
+    #[test]
+    fn the_keys_of_all_records_include_those_of_a_refused_one() {
+        let store = parse(
+            r#"{"version": 1, "domains": {"a.example": {"token": "one", "zone_id": 7}, "b.example": "one",
+                "c.example": {"token": "one", "godaddy_token": "two", "sending_token": "Pasted-Secret"}}}"#,
+        );
+        let keys = ["CLOUDFLARE_API_TOKEN__ONE", "GDDY_PAT__TWO"].map(String::from);
+        assert_eq!(store.all_token_keys(), HashSet::from(keys));
     }
 
     #[test]
