@@ -326,11 +326,12 @@ impl Cf {
   1. Open https://dash.cloudflare.com/profile/api-tokens and edit the token in use:
      {token}.
      An active token is not proof of account/zone access. Under Account Resources,
-     include only the account that owns {domain} (not All accounts). Under Zone
-     Resources, add a row for {domain} (Specific zone) and keep the others or, to
-     let cmail add it, include All zones from that account. Zone lookup needs
-     Zone > Zone > Read; zone creation needs Zone > Zone > Edit. Destination
-     registration needs Account > Email Routing Addresses > Edit.
+     include the account that owns {domain} (not All accounts) and keep the others
+     that this token needs. Under Zone Resources, add a row for {domain}
+     (Specific zone) and keep the others or, to let cmail add it, include All
+     zones from that account. Zone lookup needs Zone > Zone > Read; zone creation
+     needs Zone > Zone > Edit. Destination registration needs
+     Account > Email Routing Addresses > Edit.
   2. Open https://dash.cloudflare.com/ and select the intended account/domain.
      {add}
      This skips account listing; it does NOT grant zone read/create permissions.
@@ -1138,6 +1139,12 @@ mod tests {
             cf.account_recovery(&Context::new(&prompts), "example.com");
             let said = one_line(&prompts.transcript().join("\n"));
             assert!(said.contains(&format!("edit the token in use: {token}. An active token")), "{said}");
+            assert!(
+                said.contains(
+                    "include the account that owns example.com (not All accounts) and keep the others that this token needs."
+                ),
+                "{said}"
+            );
             assert!(said.contains("add a row for example.com (Specific zone) and keep the others"), "{said}");
             assert!(
                 said.contains(&format!("If you create a replacement token, {replace} (do not share it)")),
