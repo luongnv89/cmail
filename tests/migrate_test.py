@@ -334,6 +334,59 @@ class Migrate(unittest.TestCase):
                 self.assertIn(text, copies)
         self.assertEqual(len(self.backups()), 2)
 
+    def test_the_way_back_keeps_a_file_that_the_old_cmail_saved_since(self):
+        self.old_layout()
+        old = self.tree()
+        out, _ = self.migrate('--yes')
+        backup, = self.backups()
+        # As `domains import` of cmail 0.8.0 does, which still works if .env has no named token.
+        newer = config('example.net', 'token-newer')
+        self.write(example_net=newer)
+        self.go_back(out)
+        self.assertEqual(self.tree(), {**old, 'domains/example.net.env': (newer, '0o600')})
+        self.assertEqual((backup / 'domains/example.net.env').read_text(), self.NET)
+
+    def test_an_earlier_way_back_changes_nothing_after_the_next_migration(self):
+        self.old_layout()
+        old = self.tree()
+        printed, kept = [], []
+        for number in ('1', '2'):
+            printed.append(self.migrate('--yes')[0])
+            self.run_cmail('domains', 'add', f'new{number}.example.edu')
+            token = self.home / 'token'
+            token.write_text(f'token-new-{number}')
+            with token.open() as stdin:
+                self.run_cmail('config', 'set', 'CLOUDFLARE_API_TOKEN', '--stdin', '--domain', 'example.org', '--name', 'own', stdin=stdin)
+            kept += [f'new{number}.example.edu', f'token-new-{number}']
+            if number == '1':
+                self.go_back(printed[0])
+
+        def files():
+            return self.tree(), [self.tree(backup) for backup in self.backups()]
+
+        before = files()
+        self.go_back(printed[0], stops=True)
+        self.assertEqual(files(), before)
+        # Nor if only one of the new files is still in that backup.
+        (self.backups()[0] / 'domains.json').rename(self.home / 'domains.json')
+        before = files()
+        self.go_back(printed[0], stops=True)
+        self.assertEqual(files(), before)
+        (self.home / 'domains.json').rename(self.backups()[0] / 'domains.json')
+        self.go_back(printed[1])
+        self.assertEqual(self.tree(), old)
+        copies = ''.join(body for backup in self.backups() for body, _ in self.tree(backup).values())
+        for text in kept:
+            self.assertIn(text, copies)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_the_way_back_fails_if_a_file_cannot_be_copied(self):
+        self.old_layout()
+        out, _ = self.migrate('--yes')
+        # The first of two, so the one after it does not hide the failure.
+        (self.backups()[0] / 'domains/example.net.env').chmod(0)
+        self.go_back(out, stops=True)
+
     def stderr_terminal(self, *args, code=0):
         """What a command prints on stderr when that is a terminal."""
         master, slave = pty.openpty()

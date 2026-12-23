@@ -87,17 +87,17 @@ pub fn migrate(ctx: &Context<'_>, ui: &Ui, default: &Path, dry_run: bool, yes: b
 }
 
 /// The command that brings the files in `backup` back. The new files go there first, because they can have tokens and
-/// domains by then that nothing else has. domains.json is the first: without it, a second run stops there and
-/// overwrites nothing.
+/// domains by then that nothing else has. For the same reason nothing is overwritten, whenever the command runs: it
+/// stops before any change if `backup` has new files already, and a file that is in domains/ by then stays, because
+/// cmail 0.8.0 saved it after the migration. Its older copy is still in `backup`.
 fn way_back(default: &Path, backup: &Path) -> String {
     let path = |path: &Path| quoted(&path.display().to_string());
     let (store, own) = (default.with_file_name("domains.json"), default.with_file_name("domains"));
+    let (new_store, new_env) = (path(&backup.join("domains.json")), path(&backup.join("env-with-domains-json")));
     let mut command = format!(
-        "mv {} {} && mv {} {}",
+        "test ! -e {new_store} && test ! -e {new_env} && mv {} {new_store} && mv {} {new_env}",
         path(&store),
-        path(&backup.join("domains.json")),
-        path(default),
-        path(&backup.join("env-with-domains-json"))
+        path(default)
     );
     // One by one, because cp -R refuses to copy to a domains/ that is a link.
     if backup.join(".env").exists() {
@@ -105,7 +105,12 @@ fn way_back(default: &Path, backup: &Path) -> String {
     }
     let copies = backup.join("domains");
     if std::fs::read_dir(&copies).is_ok_and(|mut files| files.next().is_some()) {
-        command += &format!(" && mkdir -p {} && cp {}/*.env {}", path(&own), path(&copies), path(&own));
+        let (own, copies) = (path(&own), path(&copies));
+        let target = format!("{own}/\"${{file##*/}}\"");
+        // In a subshell, so that exit does not close the terminal.
+        command += &format!(
+            " && mkdir -p {own} && (for file in {copies}/*.env; do test -e {target} || cp \"$file\" {target} || exit 1; done)"
+        );
     }
     command
 }
