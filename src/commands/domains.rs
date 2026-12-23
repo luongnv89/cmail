@@ -13,6 +13,7 @@ use crate::wording::Commands;
 use cmail::domains::{self, Entry, RemovedRecord, State};
 use cmail::forward::quoted;
 use cmail::program::Program;
+use cmail::store::TOKEN_FIELDS;
 use serde_json::json;
 use std::path::Path;
 
@@ -236,28 +237,32 @@ fn add(ui: &Ui, default: &Path, domain: &str) -> Result<()> {
 
 fn import(ui: &Ui, default: &Path, files: &[std::path::PathBuf]) -> Result<()> {
     let imported = domains::import(default, files)?;
-    for file in imported.iter().filter(|file| file.mode & 0o077 != 0) {
-        let source = file.source.display().to_string();
-        ui.warn(&format!(
-            "{source} has mode {:o}, so other users may be able to read the tokens in it — delete it, or run: chmod 600 {}",
-            file.mode,
-            quoted(&source)
-        ));
+    for warning in imported.warnings("to see one first, add --dry-run to a command") {
+        ui.warn(&warning);
     }
     if ui.options.json {
         let rows: Vec<_> = imported
+            .files
             .iter()
             .map(|file| {
-                json!({"domain": file.domain, "path": file.path.display().to_string(),
-                       "source": file.source.display().to_string()})
+                let mut row = json!({"domain": file.domain, "path": file.path.display().to_string(),
+                                     "source": file.source.display().to_string()});
+                let uses = file.record.iter().flat_map(|record| record.tokens.iter().zip(TOKEN_FIELDS));
+                for (used, (field, _)) in uses {
+                    row[field] = json!(used.name());
+                }
+                row
             })
             .collect();
-        ui.print(&envelope("domains import", json!({ "imported": rows })));
+        let mut data = json!({ "imported": rows });
+        if imported.is_split() {
+            data["new_default"] = json!(imported.new_default);
+            data["new_shared_tokens"] = json!(imported.new_shared_tokens());
+        }
+        ui.print(&envelope("domains import", data));
     } else {
-        let rows: Vec<String> =
-            imported.iter().map(|file| format!("Imported {}: {}", file.domain, file.path.display())).collect();
-        ui.print(&rows.join("\n"));
-        ui.note("These are copies; the original files are unchanged.");
+        ui.print(&imported.lines().join("\n"));
+        ui.note(imported.note());
     }
     Ok(())
 }

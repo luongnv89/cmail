@@ -5,8 +5,9 @@
 
 use crate::config::{self, Config, Place};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
-use crate::store::{Record, Store};
+use crate::error::{about, config_error, die, usage, Error, Problem, Result, Step};
+use crate::forward::quoted;
+use crate::store::{match_tokens, FileTokens, Record, Store, TokenUse, TOKEN_FIELDS};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -182,25 +183,28 @@ pub fn is_fresh(default: &Path) -> bool {
 /// cannot be read may be for this domain, so it is an error.
 fn configured(default: &Path, domain: &str) -> Result<Option<Place>> {
     if let Some(store) = config::store_beside(default)? {
-        if store.has(domain) {
-            return Ok(Some(Place::Split { env: default.to_path_buf(), domain: Some(domain.to_string()) }));
-        }
-    } else if config::exists_or_link(default) {
+        return Ok(configured_in(default, &store, domain));
+    }
+    if config::exists_or_link(default) {
         let saved = config::read_file(default).map_err(|error| about(error, default.display()))?;
         if config::value_of(&saved, "DOMAIN").eq_ignore_ascii_case(domain) {
             return Ok(Some(Place::File(default.to_path_buf())));
         }
     }
-    Ok(config::domain_path(default, domain).filter(|path| config::exists_or_link(path)).map(Place::File))
+    Ok(own_place(default, domain))
 }
 
-/// A configuration error that says which of several files it is about.
-fn about(error: Error, what: impl std::fmt::Display) -> Error {
-    match error {
-        Error::Config(problem) => Error::Config(problem.about(what)),
-        Error::Fail(problem) => Error::Fail(problem.about(what)),
-        other => other,
+/// [`configured`] in the split layout, with `store` as `domains.json`.
+fn configured_in(default: &Path, store: &Store, domain: &str) -> Option<Place> {
+    if store.has(domain) {
+        return Some(Place::Split { env: default.to_path_buf(), domain: Some(domain.to_string()) });
     }
+    own_place(default, domain)
+}
+
+/// The domain's own file, if it exists.
+fn own_place(default: &Path, domain: &str) -> Option<Place> {
+    config::domain_path(default, domain).filter(|path| config::exists_or_link(path)).map(Place::File)
 }
 
 /// The lowercase domain and the path of its own file.
@@ -248,34 +252,169 @@ pub fn add(default: &Path, domain: &str) -> Result<Added> {
     Ok(Added { domain, path, created: true, record: false, new_default: None })
 }
 
-/// One file that [`import`] copied.
+/// What [`import`] did.
+#[derive(Clone, Debug)]
+pub struct Import {
+    /// In the order they were given.
+    pub files: Vec<Imported>,
+    /// The domain that is the default one because of this: `domains.json` named none before.
+    pub new_default: Option<String>,
+}
+
+/// One file that [`import`] read.
 #[derive(Clone, Debug)]
 pub struct Imported {
     pub source: PathBuf,
     pub domain: String,
+    /// The domain's own file, or `domains.json`.
     pub path: PathBuf,
     /// The permissions of the source, which is not changed.
     pub mode: u32,
+    /// How it became a record, in the split layout; `None` for a copy, which has everything in the source.
+    pub record: Option<ImportedRecord>,
 }
 
-/// Copy existing configuration files, each to the own file of its `DOMAIN`. Every file is checked
-/// first, and either all are copied or none. A source may have any mode; the copy is private.
-pub fn import(default: &Path, sources: &[PathBuf]) -> Result<Vec<Imported>> {
+#[derive(Clone, Debug)]
+pub struct ImportedRecord {
+    /// In the order of [`TOKEN_FIELDS`].
+    pub tokens: [TokenUse; 3],
+    /// The source has `DRY_RUN=1`, which a record cannot have.
+    pub dry_run: bool,
+    /// The keys of the named tokens in the source, which are not in `.env` because of this.
+    pub named_tokens: Vec<String>,
+}
+
+impl Import {
+    /// Whether the files became records in `domains.json`.
+    pub fn is_split(&self) -> bool {
+        self.files.iter().any(|file| file.record.is_some())
+    }
+
+    /// The keys of the shared tokens that were not set before.
+    pub fn new_shared_tokens(&self) -> Vec<&'static str> {
+        let records = self.files.iter().filter_map(|file| file.record.as_ref());
+        let uses = records.flat_map(|record| record.tokens.iter().zip(TOKEN_FIELDS));
+        uses.filter(|(used, _)| **used == TokenUse::SharedSet).map(|(_, (_, shared))| shared).collect()
+    }
+
+    /// What was imported, line by line: where each domain is and which tokens it uses, never their values.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for file in &self.files {
+            lines.push(format!("Imported {}: {}", file.domain, file.path.display()));
+            let uses = file.record.iter().flat_map(|record| record.tokens.iter().zip(TOKEN_FIELDS));
+            lines.extend(uses.map(|(used, (_, shared))| format!("  {}", used.sentence(shared))));
+        }
+        lines.extend(self.new_default.iter().map(|new| format!("The default domain is {new}.")));
+        lines
+    }
+
+    /// What is left where it was.
+    pub fn note(&self) -> &'static str {
+        if self.is_split() {
+            "The original files are unchanged; they still hold their tokens."
+        } else {
+            "These are copies; the original files are unchanged."
+        }
+    }
+
+    /// What the user should know about the sources. `preview` says how to get what `DRY_RUN=1` did.
+    pub fn warnings(&self, preview: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for file in &self.files {
+            let source = file.source.display().to_string();
+            if file.mode & 0o077 != 0 {
+                warnings.push(format!(
+                    "{source} has mode {:o}, so other users may be able to read the tokens in it — delete it, or run: chmod 600 {}",
+                    file.mode,
+                    quoted(&source)
+                ));
+            }
+            let Some(record) = &file.record else { continue };
+            if record.dry_run {
+                warnings.push(format!(
+                    "{source} has DRY_RUN=1, which is not imported, so {} is not limited to a preview — {preview}",
+                    file.domain
+                ));
+            }
+            if !record.named_tokens.is_empty() {
+                warnings.push(format!(
+                    "not imported from {source}: {} — if a domain needs a named token, add it to .env yourself",
+                    record.named_tokens.join(", ")
+                ));
+            }
+        }
+        warnings
+    }
+}
+
+/// A configuration error about one of the files to import.
+fn not_imported(error: Error, source: &Path) -> Error {
+    about(error, format!("nothing was imported — {}", source.display()))
+}
+
+/// Copy existing configuration files, each to the own file of its `DOMAIN`. In the split layout, add a record
+/// for each to `domains.json` instead, and its tokens to `.env` as [`match_tokens`] says. Every file is checked
+/// first, and either all are imported or none. A source may have any mode; what is written is private.
+pub fn import(default: &Path, sources: &[PathBuf]) -> Result<Import> {
     let mut imported: Vec<Imported> = Vec::new();
-    let mut files = Vec::new();
+    let (mut files, mut settings) = (Vec::new(), Vec::new());
     for source in sources {
-        let (file, bytes) = checked(default, source, &imported)
-            .map_err(|error| about(error, format!("nothing was imported — {}", source.display())))?;
+        let (file, bytes, saved) = checked(default, source, &imported).map_err(|error| not_imported(error, source))?;
         files.push((file.path.clone(), bytes));
+        settings.push(saved);
         imported.push(file);
     }
+    if config::store_beside(default)?.is_some() {
+        return import_records(default, imported, &settings);
+    }
     config::create_files(&files)?;
-    Ok(imported)
+    Ok(Import { files: imported, new_default: None })
 }
 
-/// Where a file goes, and its content. It must be one that commands would accept at mode 600, for a
-/// domain that has no file yet.
-fn checked(default: &Path, source: &Path, imported: &[Imported]) -> Result<(Imported, Vec<u8>)> {
+/// [`import`] in the split layout, for files with these settings.
+fn import_records(default: &Path, mut files: Vec<Imported>, settings: &[Vec<(String, String)>]) -> Result<Import> {
+    let tokens: Vec<FileTokens> =
+        files.iter().zip(settings).map(|(file, saved)| FileTokens::new(&file.domain, saved)).collect();
+    let (uses, new_default) = config::change_split(default, "nothing was imported", |env, store| {
+        let matched = match_tokens(env, &store.all_token_keys(), &tokens);
+        let mut new_default = None;
+        for ((file, saved), uses) in files.iter().zip(settings).zip(matched.uses()) {
+            // Another program may have added it.
+            refuse_configured(&file.domain, configured_in(default, store, &file.domain))
+                .map_err(|error| not_imported(error, &file.source))?;
+            let default = store.add(&file.domain, &Record::from_file(saved, uses))?;
+            new_default = new_default.or(default);
+        }
+        let uses = matched.uses().to_vec();
+        Ok((matched, (uses, new_default)))
+    })?;
+    for ((file, saved), tokens) in files.iter_mut().zip(settings).zip(uses) {
+        let named = saved.iter().filter(|(key, token)| config::is_named_token(key) && !token.is_empty());
+        file.path = default.with_file_name("domains.json");
+        file.record = Some(ImportedRecord {
+            tokens,
+            dry_run: config::value_of(saved, "DRY_RUN") == "1",
+            named_tokens: named.map(|(key, _)| key.clone()).collect(),
+        });
+    }
+    Ok(Import { files, new_default })
+}
+
+/// An error if the domain has a `place` already.
+fn refuse_configured(domain: &str, place: Option<Place>) -> Result<()> {
+    match place {
+        Some(place) => die(format!("{domain} is already configured in {}", place.settings_path().display())),
+        None => Ok(()),
+    }
+}
+
+/// A file to import, with its content and the assignments in it.
+type Checked = (Imported, Vec<u8>, Vec<(String, String)>);
+
+/// Where a file goes without `domains.json`, and what is in it. It must be one that commands would accept at mode
+/// 600, for a domain that is not configured yet.
+fn checked(default: &Path, source: &Path, imported: &[Imported]) -> Result<Checked> {
     let (bytes, mode) = config::read_owned(source)?;
     let saved = config::parse(&bytes)?;
     for (key, value) in &saved {
@@ -288,13 +427,11 @@ fn checked(default: &Path, source: &Path, imported: &[Imported]) -> Result<(Impo
         return config_error("DOMAIN is required");
     }
     let (domain, path) = named(default, domain)?;
-    if let Some(existing) = configured(default, &domain)? {
-        return die(format!("{domain} is already configured in {}", existing.settings_path().display()));
-    }
+    refuse_configured(&domain, configured(default, &domain)?)?;
     if let Some(other) = imported.iter().find(|other| other.domain == domain) {
         return die(format!("{} is for {domain} too", other.source.display()));
     }
-    Ok((Imported { source: source.to_path_buf(), domain, path, mode }, bytes))
+    Ok((Imported { source: source.to_path_buf(), domain, path, mode, record: None }, bytes, saved))
 }
 
 /// What [`remove`] deleted.

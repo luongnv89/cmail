@@ -13,7 +13,6 @@ use cmail::config::{self, Config};
 use cmail::context::Context;
 use cmail::domains;
 use cmail::error::{die, Result};
-use cmail::forward::quoted;
 use eframe::egui;
 use egui::accesskit::{Live, Role};
 use std::path::{Path, PathBuf};
@@ -37,6 +36,8 @@ pub struct Settings {
     pub outcome: Option<std::result::Result<Vec<String>, String>>,
     /// The outcome is of an import, so it is shown under Import; else under the settings.
     pub import: bool,
+    /// `domains.json` is beside the file, so an import adds to both instead of copying files.
+    pub split: bool,
 }
 
 impl Settings {
@@ -56,8 +57,9 @@ impl Settings {
 
 /// Every setting the file at `path` saves, as `cmail config show` shows them.
 pub fn load(path: &Path) -> Result<Settings> {
+    let split = is_split(path);
     if !config::exists_or_link(path) {
-        return Ok(Settings { rows: Vec::new(), outcome: None, import: false });
+        return Ok(Settings { rows: Vec::new(), outcome: None, import: false, split });
     }
     let config = Config::saved(path.to_path_buf())?;
     let rows = config::KEYS
@@ -74,7 +76,12 @@ pub fn load(path: &Path) -> Result<Settings> {
             Setting { key, secret, shown, start }
         })
         .collect();
-    Ok(Settings { rows, outcome: None, import: false })
+    Ok(Settings { rows, outcome: None, import: false, split })
+}
+
+/// Whether [`domains::import`] finds `domains.json` beside `path`; one that cannot be read is reported by it.
+fn is_split(path: &Path) -> bool {
+    !matches!(config::store_beside(path), Ok(None))
 }
 
 /// What the user asked the screen to change.
@@ -103,7 +110,7 @@ fn set(ctx: &Context<'_>, path: &Path, key: &'static str, value: &str) -> Result
     Ok(vec![format!("Updated {key} (value hidden).")])
 }
 
-/// Copy configuration files, each to the file of its DOMAIN in `domains/` beside `path`, once the
+/// Import configuration files as `cmail domains import` does with `path` as the default file, once the
 /// user approves it; then the settings as they are now, with the outcome.
 pub fn import(ctx: &Context<'_>, path: PathBuf, sources: Vec<PathBuf>) -> Result<Settings> {
     let imported = copy(ctx, &path, &sources);
@@ -115,23 +122,21 @@ fn copy(ctx: &Context<'_>, path: &Path, sources: &[PathBuf]) -> Result<Vec<Strin
     for source in sources {
         ctx.info(&source.display().to_string());
     }
-    let folder = path.with_file_name("domains");
-    let question = format!("Copy these files to {}, each to the file of its DOMAIN?", folder.display());
+    let question = if is_split(path) {
+        let store = path.with_file_name("domains.json");
+        format!("Add the settings in these files to {} and their tokens to {}?", store.display(), path.display())
+    } else {
+        let folder = path.with_file_name("domains");
+        format!("Copy these files to {}, each to the file of its DOMAIN?", folder.display())
+    };
     if !ctx.prompts.confirm(&question) {
         return die("cancelled — nothing was imported");
     }
     let imported = domains::import(path, sources)?;
-    let mut lines = Vec::new();
-    for file in imported.iter().filter(|file| file.mode & 0o077 != 0) {
-        let source = file.source.display().to_string();
-        lines.push(format!(
-            "Warning: {source} has mode {:o}, so other users may be able to read the tokens in it — delete it, or run: chmod 600 {}",
-            file.mode,
-            quoted(&source)
-        ));
-    }
-    lines.extend(imported.iter().map(|file| format!("Imported {}: {}", file.domain, file.path.display())));
-    lines.push("These are copies; the original files are unchanged.".into());
+    let warnings = imported.warnings("to see one first, use Preview on the Setup screen");
+    let mut lines: Vec<String> = warnings.iter().map(|warning| format!("Warning: {warning}")).collect();
+    lines.extend(imported.lines());
+    lines.push(imported.note().into());
     Ok(lines)
 }
 
@@ -283,10 +288,14 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
     }
     ui.add_space(12.0);
     crate::subheading(ui, "Import configuration files");
-    let label = ui.label(
+    let label = ui.label(if settings.split {
+        "Add the domains in existing .env-* files: their settings to domains.json beside the configuration file, and \
+         their tokens to the configuration file. A token that differs from the shared one is saved for its domain \
+         only. The files themselves are not changed. Give one full path per line:"
+    } else {
         "Copy existing .env-* files, each to the file of its DOMAIN in the domains folder beside the configuration \
-         file. The files themselves are not changed. Give one full path per line:",
-    );
+         file. The files themselves are not changed. Give one full path per line:"
+    });
     let field = ui.add(egui::TextEdit::multiline(&mut form.import).desired_rows(2)).labelled_by(label.id);
     if let Some(error) = &form.import_error {
         // Read out when it appears, and with the field it is about.
@@ -414,6 +423,7 @@ mod tests {
     use crate::runner::{Answer, Kind, Operation, Workers};
     use crate::tests::{tree_text, TempDir};
     use crate::{settings_view, State};
+    use cmail::forward::quoted;
     use egui_kittest::kittest::{NodeT, Queryable};
     use egui_kittest::Harness;
     use std::os::unix::fs::PermissionsExt;
@@ -908,6 +918,84 @@ mod tests {
         );
         assert_eq!(outcome(&settings), Err(error));
         assert!(!directory.0.join("domains").join("example.net.env").exists(), "all or none");
+    }
+
+    /// The split layout with a shared token `OLD` and one domain; the path of its `.env`.
+    fn split(directory: &TempDir) -> PathBuf {
+        source(directory, "domains.json", r#"{"version": 1, "domains": {"example.com": {}}}"#, 0o600);
+        source(directory, ".env", &format!("CLOUDFLARE_API_TOKEN={OLD}\n"), 0o600)
+    }
+
+    #[test]
+    fn with_domains_json_an_import_says_which_token_each_domain_uses() {
+        let (directory, sources) = (TempDir::new(), TempDir::new());
+        let path = split(&directory);
+        let store = directory.0.join("domains.json");
+        let before = std::fs::read(&store).unwrap();
+        let text = format!(
+            "DOMAIN=example.org\nDEST_EMAIL=owner@example.net\nDRY_RUN=1\nCLOUDFLARE_API_TOKEN={NEW}\n\
+             CF_SENDING_TOKEN={OLD}\nGDDY_PAT__CLIENT={NEW}\n"
+        );
+        let org = source(&sources, ".env-example.org", &text, 0o640);
+        let question = Kind::Confirm(format!(
+            "Add the settings in these files to {} and their tokens to {}?",
+            store.display(),
+            path.display()
+        ));
+
+        let (asked, settings) = run(&path, Action::Import(vec![org.clone()]), Some(Answer::No));
+        let shown = org.display().to_string();
+        assert_eq!(asked, Some((vec![shown.clone()], question.clone())));
+        assert_eq!(outcome(&settings), Err("cancelled — nothing was imported".into()));
+        assert_eq!(std::fs::read(&store).unwrap(), before, "No must import nothing");
+
+        let (asked, settings) = run(&path, Action::Import(vec![org.clone()]), Some(Answer::Yes));
+        assert_eq!(asked, Some((vec![shown.clone()], question)));
+        let lines = [
+            format!(
+                "Warning: {shown} has mode 640, so other users may be able to read the tokens in it — \
+                 delete it, or run: chmod 600 {}",
+                quoted(&shown)
+            ),
+            format!(
+                "Warning: {shown} has DRY_RUN=1, which is not imported, so example.org is not limited to a preview — \
+                 to see one first, use Preview on the Setup screen"
+            ),
+            format!(
+                "Warning: not imported from {shown}: GDDY_PAT__CLIENT — if a domain needs a named token, \
+                 add it to .env yourself"
+            ),
+            format!("Imported example.org: {}", store.display()),
+            "  CLOUDFLARE_API_TOKEN: CLOUDFLARE_API_TOKEN__EXAMPLE_ORG, added to .env".into(),
+            "  CF_SENDING_TOKEN: now the shared token, for every domain without one of its own".into(),
+            "  GDDY_PAT: not set".into(),
+            "The default domain is example.com.".into(),
+            "The original files are unchanged; they still hold their tokens.".into(),
+        ];
+        assert_eq!(outcome(&settings), Ok(lines.to_vec()));
+        assert!(!directory.0.join("domains").exists(), "nothing is copied");
+        assert_eq!(std::fs::read_to_string(&org).unwrap(), text);
+        let used = Config::saved_in_split(path, "example.org").unwrap();
+        assert_eq!((used.get("CLOUDFLARE_API_TOKEN"), used.get("DEST_EMAIL")), (NEW, "owner@example.net"));
+    }
+
+    #[test]
+    fn the_import_field_says_where_the_files_go() {
+        const COPIED: &str = "Copy existing .env-* files, each to the file of its DOMAIN in the domains folder beside \
+            the configuration file. The files themselves are not changed. Give one full path per line:";
+        const ADDED: &str = "Add the domains in existing .env-* files: their settings to domains.json beside the \
+            configuration file, and their tokens to the configuration file. A token that differs from the shared one \
+            is saved for its domain only. The files themselves are not changed. Give one full path per line:";
+        let (single, both, no_env) = (TempDir::new(), TempDir::new(), TempDir::new());
+        let missing = split(&no_env);
+        std::fs::remove_file(&missing).unwrap();
+        for (path, said, other) in
+            [(file(&single), COPIED, ADDED), (split(&both), ADDED, COPIED), (missing, ADDED, COPIED)]
+        {
+            let window = window(load(&path).unwrap());
+            window.get_by_label(said);
+            assert_eq!(window.query_all_by_label(other).count(), 0, "{}", path.display());
+        }
     }
 
     #[test]

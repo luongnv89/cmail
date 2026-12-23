@@ -274,6 +274,15 @@ impl fmt::Display for Problem {
     }
 }
 
+/// A configuration error or failure that says first what it is about, such as one of several files.
+pub(crate) fn about(error: Error, what: impl fmt::Display) -> Error {
+    match error {
+        Error::Config(problem) => Error::Config(problem.about(what)),
+        Error::Fail(problem) => Error::Fail(problem.about(what)),
+        other => other,
+    }
+}
+
 /// Runtime failure (the old `die`).
 pub fn die<T>(problem: impl Into<Problem>) -> Result<T> {
     Err(Error::Fail(problem.into()))

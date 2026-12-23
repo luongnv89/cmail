@@ -55,10 +55,19 @@ the default file is for one domain, and each further domain has a file,
 --domain. Never contacts Cloudflare.";
 
 const DOMAINS_IMPORT_ABOUT: &str = "\
-Copy existing configuration files, such as .env-example.org from a checkout,
-each to the file for its own DOMAIN. All files are checked first, and nothing
-is imported if one cannot be. A file need not have mode 600; its copy does. The
-original files are not changed, and no existing configuration is replaced.";
+Import existing configuration files, such as .env-example.org from a checkout,
+each for its own DOMAIN. All files are checked first, and nothing is imported if
+one cannot be. A file need not have mode 600. The original files are not
+changed, and no existing configuration is replaced.
+
+Without domains.json, each file is copied to the file for its domain, with mode
+600.
+
+With domains.json, the settings go there and the tokens go to .env. A token
+becomes the shared one if there is none yet. One that differs from the shared
+token is saved under a name made from the domain, and only that domain uses it.
+cmail prints which token each domain uses, never its value. DRY_RUN and named
+tokens, such as CF_SENDING_TOKEN__CLIENT, are not imported; cmail says so.";
 
 const DOMAINS_REMOVE_ABOUT: &str = "\
 Remove a domain from domains.json, with its settings. No token is deleted; cmail
@@ -350,10 +359,10 @@ pub enum DomainsCommand {
         #[arg(value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
         name: String,
     },
-    /// Copy existing configuration files, such as .env-example.org
+    /// Import existing configuration files, such as .env-example.org
     #[command(long_about = DOMAINS_IMPORT_ABOUT)]
     Import {
-        /// Files to copy; each names its domain in DOMAIN
+        /// Files to import; each names its domain in DOMAIN
         #[arg(value_name = "FILE", required = true)]
         files: Vec<std::path::PathBuf>,
     },
