@@ -552,7 +552,7 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, given: bool
     let origin = Origin::of(config, given)?;
     cf.set_token_name(origin.token_name(config));
     let token = config.get(TOKEN).to_string();
-    let (token, origin) = match active_token(ctx, config, cf, &token)? {
+    let (token, origin) = match active_token(ctx, config, cf, &token, || paste_token(ctx))? {
         Some(pasted) => (pasted, Origin::Typed),
         None => (token, origin),
     };
@@ -569,9 +569,15 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, given: bool
     Ok(waiting)
 }
 
-/// Check `token`, which `cf` has, and ask for another one until Cloudflare says that it is active. Returns the
-/// pasted one, if any; an empty `token` asks at once.
-fn active_token(ctx: &Context<'_>, config: &Config, cf: &mut Cf, token: &str) -> Result<Option<String>> {
+/// Check `token`, which `cf` has, and get another one from `paste` until Cloudflare says that it is active. Returns
+/// the pasted one, if any; an empty `token` asks at once.
+fn active_token(
+    ctx: &Context<'_>,
+    config: &Config,
+    cf: &mut Cf,
+    token: &str,
+    paste: impl Fn() -> Result<String>,
+) -> Result<Option<String>> {
     let mut pasted: Option<String> = None;
     loop {
         if !pasted.as_deref().unwrap_or(token).is_empty() {
@@ -585,14 +591,15 @@ fn active_token(ctx: &Context<'_>, config: &Config, cf: &mut Cf, token: &str) ->
             }
             ctx.warn(format!("token is '{state}' — create an active replacement token"));
         }
-        let token = paste_token(ctx)?;
+        let token = paste()?;
         cf.set_token(&token);
         cf.set_token_name(Origin::Typed.token_name(config));
         pasted = Some(token);
     }
 }
 
-fn paste_token(ctx: &Context<'_>) -> Result<String> {
+/// Explain how to create a token and ask for it.
+fn ask_token(ctx: &Context<'_>) -> Option<String> {
     ctx.text(
         "Cloudflare has no self-service OAuth for scripts — a scoped API token is
 needed once. Create it now (browser will open):
@@ -614,7 +621,12 @@ needed once. Create it now (browser will open):
 ",
     );
     ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
-    let Some(pasted) = ctx.prompts.ask("paste Cloudflare API token", true) else {
+    ctx.prompts.ask("paste Cloudflare API token", true)
+}
+
+/// The token for step 3, which has no other one.
+fn paste_token(ctx: &Context<'_>) -> Result<String> {
+    let Some(pasted) = ask_token(ctx) else {
         return die(Problem::new("no token input")
             .next(" — ", "run ")
             .step(Step::AnswerSetup)
@@ -783,20 +795,29 @@ fn choose_zone(
             }
             Some(1) => {}
             Some(2) => {
-                if let Some(token) = active_token(ctx, config, cf, "")? {
+                let unsaved = waiting.is_some();
+                let paste = || match ask_token(ctx) {
+                    Some(token) if !token.is_empty() => Ok(token),
+                    _ => unanswered(ctx, "no other token was given", unsaved),
+                };
+                if let Some(token) = active_token(ctx, config, cf, "", paste)? {
                     waiting = keep_token(ctx, config, cf, token, Origin::Typed)?;
                 }
             }
-            _ => {
-                ctx.check()?;
-                let lost = if waiting.is_some() { ", and the new token was not saved" } else { "" };
-                return die(Problem::new(format!("no choice was made, so nothing was created at Cloudflare{lost}"))
-                    .next(" — ", "run ")
-                    .step(Step::AnswerSetup)
-                    .and(format!(" and choose: {ZONE_CHOICES}")));
-            }
+            _ => return unanswered(ctx, "no choice was made", waiting.is_some()),
         }
     }
+}
+
+/// Stop at a question of [`choose_zone`] that got no answer. It never suggests to set the token, which could be the
+/// one that other domains use. `unsaved`: whether a new token is lost.
+fn unanswered<T>(ctx: &Context<'_>, what: &str, unsaved: bool) -> Result<T> {
+    ctx.check()?;
+    let lost = if unsaved { ", and the new token was not saved" } else { "" };
+    die(Problem::new(format!("{what}, so nothing was created at Cloudflare{lost}"))
+        .next(" — ", "run ")
+        .step(Step::AnswerSetup)
+        .and(format!(" and choose: {ZONE_CHOICES}")))
 }
 
 /// The ID of the zone named `domain` if the token can see it. A token that may not read zones cannot.

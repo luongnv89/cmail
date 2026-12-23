@@ -781,6 +781,35 @@ fn a_stop_at_a_question_about_the_token_or_the_zone_changes_nothing() {
 }
 
 #[test]
+fn no_other_token_after_the_choice_to_use_one_changes_nothing() {
+    let paste = "ask secret: paste Cloudflare API token";
+    for (given, lost) in [(None, ""), (Some("new-token"), ", and the new token was not saved")] {
+        for answer in [None, Some(Answer::Typed(""))] {
+            let fixture = looked_up([json!([])]);
+            let before = fixture.files();
+            let answers = [Answer::Pick(2)].into_iter().chain(answer);
+            let (result, said) = told(&fixture, given, Scripted::new(answers));
+            let Err(Stopped::Failed(Error::Fail(problem))) = result else { panic!("{result:?}") };
+            assert_eq!(
+                problem.sentence(&support::Commands),
+                format!("no other token was given, so nothing was created at Cloudflare{lost} — run cmail setup in an interactive terminal and choose: add the domain to Cloudflare, check again after giving the token access to it, or use another token for it")
+            );
+            assert_eq!(questions(&said), [CHOICES, paste]);
+            assert_eq!((fixture.writes(), fixture.files()), (vec![], before));
+        }
+        // The user stops while the question is open, which answers it with nothing in the app too.
+        for answer in [None, Some(Answer::Typed(""))] {
+            let fixture = looked_up([json!([])]);
+            let before = fixture.files();
+            let answers = [Answer::Pick(2)].into_iter().chain(answer);
+            let (result, _) = told(&fixture, given, Scripted::new(answers).stop_after(paste));
+            assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
+            assert_eq!((fixture.writes(), fixture.files()), (vec![], before));
+        }
+    }
+}
+
+#[test]
 fn a_yes_counts_only_for_the_domains_that_the_question_named() {
     let fixture = looked_up([json!([zone("active")])]);
     let path = fixture.env_path().with_file_name("domains.json");
