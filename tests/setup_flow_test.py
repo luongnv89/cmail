@@ -509,10 +509,13 @@ class Workflow(Flow):
         self.expect(self.setup(), 1, 'DEST_EMAIL input unavailable', 'interactive terminal')
         # ADDRESSES defaults to hello, so only DEST_EMAIL and DOMAIN are asked.
         self.expect(self.setup(answer='me@example.net\nhttps://example.com/x\n'), 3, 'DOMAIN must be a domain name')
-        result = self.setup(answer='Example.COM\n', env={'PATH': '/usr/bin:/bin'})
-        text = self.config.read_text()
-        self.assertIn("DEST_EMAIL='me@example.net'", text)
-        self.assertIn("DOMAIN='example.com'", text)
+        # Nothing is saved until the domain is known: it can be another one than the last time.
+        self.assertEqual([p.name for p in self.config.parent.iterdir()], ['.env'])
+        self.assertEqual(self.config.read_text(), 'CLOUDFLARE_API_TOKEN=' + TOKEN + '\n')
+        result = self.setup(answer='me@example.net\nExample.COM\n', env={'PATH': '/usr/bin:/bin'})
+        saved = json.loads(self.config.with_name('domains.json').read_text())
+        self.assertEqual((saved['default'], saved['domains']['example.com']['destination']), ('example.com', 'me@example.net'))
+        self.assertEqual(self.config.read_text(), 'CLOUDFLARE_API_TOKEN=' + TOKEN + '\n')
         # The new inbox is not a Cloudflare destination in the fixture, so setup stops there.
         self.expect(result, 1, 'Setup stopped at: Destination address: me@example.net')
 

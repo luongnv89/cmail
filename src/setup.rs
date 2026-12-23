@@ -7,6 +7,7 @@
 use crate::cloudflare::{account_recovery, nonempty_str, Cf};
 use crate::config::{self, Config, Overrides};
 use crate::context::{Context, Nameservers, Trail, SETUP_STEPS};
+use crate::domains;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::find_tool;
 use crate::godaddy::{self, normalize_nameservers, Io};
@@ -25,6 +26,8 @@ pub struct Setup {
     overrides: Overrides,
     /// How commands to run next name this program.
     cmail: Program,
+    /// Whether a first domain goes to a new `domains.json`.
+    may_start: bool,
 }
 
 /// Why a run stopped before the end.
@@ -52,7 +55,15 @@ pub struct Plan {
 
 impl Setup {
     pub fn load(path: PathBuf, overrides: Overrides) -> Result<Setup> {
-        Ok(Setup { config: Config::load(path.clone(), &overrides)?, path, overrides, cmail: "cmail".into() })
+        let config = Config::load(path.clone(), &overrides)?;
+        Ok(Setup { config, path, overrides, cmail: "cmail".into(), may_start: false })
+    }
+
+    /// Whether the file is at the default location, where a first domain goes to a new `domains.json`. Otherwise,
+    /// and unless the caller says so, setup saves to one file.
+    pub fn at_default(mut self, at_default: bool) -> Setup {
+        self.may_start = at_default;
+        self
     }
 
     /// How commands to run next name this program: `cmail` unless the caller passes another name, such as
@@ -71,14 +82,14 @@ impl Setup {
         self.config.get("DRY_RUN") == "1"
     }
 
-    /// Say so when an exported `DOMAIN` chose another domain than the one the file is for. A domain given for
-    /// this run needs no warning: the file becomes that one's.
+    /// Say so when an exported `DOMAIN` chose another domain than the one the file is for, whose settings stay as
+    /// they are. A domain given for this run needs no warning: the file becomes that one's.
     fn warn_other_domain(&self, ctx: &Context<'_>) {
         let given = self.overrides.domain.as_ref().is_some_and(|domain| !domain.is_empty());
         if let Some(saved) = self.config.other_domain().filter(|_| !given) {
             let (domain, path) = (self.config.get("DOMAIN"), self.config.path.display());
             ctx.warn(format!(
-                "setup is for {domain}, because DOMAIN is exported; {path} is for {saved}, and keeps its domain and zone ID — to set up {saved}, unset DOMAIN"
+                "setup is for {domain}, because DOMAIN is exported; {path} is for {saved}, and its inbox, addresses, registrar and zone ID stay as they are: those for {domain} are used in this run only and not saved — to set up {saved}, unset DOMAIN"
             ));
         }
     }
@@ -105,37 +116,39 @@ impl Setup {
         }
         ctx.check()?;
         ctx.step_of(2, SETUP_STEPS, "Configuration");
-        config::ensure_file(ctx, &self.config.path)?;
+        let env = &self.config.path;
+        let fresh = self.may_start && domains::is_fresh(env);
+        // Nothing is saved for a domain that is still to be asked for, not even an empty file.
+        if config::exists_or_link(env) || !(fresh || self.config.get("DOMAIN").is_empty()) {
+            config::ensure_file(ctx, env)?;
+        }
         let mut config = Config::load(self.path, &self.overrides).map_err(Stopped::Unreadable)?;
-        config.ensure_domain()?;
-        if let Some(domain) = &self.overrides.domain {
-            config.set("DOMAIN", &domain.to_ascii_lowercase())?;
-            // The zone ID in domains.json is for this domain. One in a single file may be for another.
-            if config.settings_path() == config.path {
-                config.set("CF_ZONE_ID", "")?;
+        config.hold(fresh)?;
+        let given = &self.overrides;
+        // The GoDaddy environment and token the domain was chosen with are saved so this file agrees
+        // with the file it was chosen from on every later run too.
+        let godaddy_env = given.godaddy_env.as_ref().filter(|env| !env.is_empty());
+        for (key, value) in [
+            ("REGISTRAR", given.registrar.as_ref()),
+            ("DEST_EMAIL", given.destination.as_ref()),
+            ("ADDRESSES", given.addresses.as_ref()),
+            ("GDDY_ENV", godaddy_env),
+            ("GDDY_PAT", given.godaddy_pat.as_ref()),
+        ] {
+            if let Some(value) = value {
+                config.answer(ctx, key, value)?;
             }
         }
-        if let Some(registrar) = &self.overrides.registrar {
-            config.set("REGISTRAR", registrar)?;
-        }
-        if let Some(destination) = &self.overrides.destination {
-            config.set("DEST_EMAIL", destination)?;
-        }
-        if let Some(addresses) = &self.overrides.addresses {
-            config.set("ADDRESSES", addresses)?;
-        }
-        // The GoDaddy environment and token the domain was chosen with, saved so this file agrees
-        // with the file it was chosen from on every later run too.
-        if let Some(env) = self.overrides.godaddy_env.as_deref().filter(|v| !v.is_empty()) {
-            config.set("GDDY_ENV", env)?;
-        }
-        if let Some(pat) = &self.overrides.godaddy_pat {
-            config.set("GDDY_PAT", pat)?;
+        if config.get("DOMAIN").is_empty() {
+            config.check_saveable()?; // before the user answers anything
+        } else {
+            config.settle(ctx, given.domain.as_ref().is_some_and(|domain| !domain.is_empty()))?;
         }
         // Collect what we're building early, so all prompts happen up front.
         require(ctx, &mut config, "DEST_EMAIL", "email address to receive forwarded mail (any provider)", false)?;
         require(ctx, &mut config, "ADDRESSES", "addresses to create, comma-separated (e.g. hello,contact,me)", false)?;
-        // Later steps save what they create (CF_ZONE_ID); find out now that they cannot, not after.
+        // The domain that may be bought next is saved, and so is what later steps create (CF_ZONE_ID); find out
+        // now that they cannot be, not after.
         config.check_saveable()?;
         if godaddy {
             // Opt-in registrar automation; the only path that can offer a domain purchase.
@@ -471,8 +484,7 @@ fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secr
             config_error(format!("{key} has an invalid value"))
         };
     }
-    let value = if key == "DOMAIN" { value.to_ascii_lowercase() } else { value };
-    config.set(key, &value)
+    config.answer(ctx, key, &value)
 }
 
 /// `given`: the token was typed for this run, so it is not in the file yet.

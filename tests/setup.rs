@@ -12,8 +12,9 @@ use cmail::error::Error;
 use cmail::setup::{Setup, Stopped};
 use probe::Probe;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use support::{Answer, Fixture, Layout, Scripted, LAYOUTS};
+use support::{write_private, Answer, Fixture, Layout, Scripted, LAYOUTS};
 
 const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ACCOUNT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -310,6 +311,144 @@ fn a_configuration_that_cannot_be_saved_stops_before_cloudflare_is_changed() {
     assert_eq!(requests(&fixture.writes()), Vec::<&str>::new(), "no POST /zones before the stop");
     assert_eq!(fixture.requests(), 0);
     assert_eq!(fixture.config(), before);
+}
+
+const TOKEN: &str = "CLOUDFLARE_API_TOKEN=synthetic-token\n";
+const NO_DOMAINS: &str = r#"{"version": 1}"#;
+/// What setup starts from, by name of its files: a single file without a domain, a `domains.json` without one,
+/// and a fresh start without and with `.env`.
+const WITHOUT_A_DOMAIN: [&[(&str, &str)]; 4] =
+    [&[(".env", "ADDRESSES=hello\n")], &[(".env", TOKEN), ("domains.json", NO_DOMAINS)], &[], &[(".env", TOKEN)]];
+
+/// A run at the default location, which the fixture's `.env` stands for.
+fn first_setup(fixture: &Fixture, ctx: &Context<'_>) -> Result<Config, Stopped> {
+    Setup::load(fixture.env_path(), Overrides::default()).unwrap().at_default(true).run_in(ctx)
+}
+
+#[test]
+fn nothing_is_asked_when_the_answers_cannot_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    for files in WITHOUT_A_DOMAIN {
+        let fixture = Fixture::of_files(files);
+        let directory = fixture.env_path().parent().unwrap().to_path_buf();
+        let _writable = Writable(directory.clone());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let before = fixture.files();
+        let prompts = Scripted::new([]);
+        let message = failure(first_setup(&fixture, &Context::new(&prompts)));
+        assert!(
+            message.starts_with("could not save the configuration") || message.starts_with("could not create config"),
+            "{message}"
+        );
+        assert!(prompts.transcript().iter().all(|line| !line.starts_with("ask")), "{files:?}");
+        assert_eq!((fixture.requests(), fixture.files()), (0, before));
+    }
+}
+
+/// macOS refuses to replace a file with this flag, although its directory can be written to.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_that_cannot_be_replaced_stops_setup_before_cloudflare_is_changed() {
+    let flag = |path: &std::path::Path, flag: &str| {
+        assert!(std::process::Command::new("/usr/bin/chflags").arg(flag).arg(path).status().unwrap().success());
+    };
+    let stopped = |fixture: Fixture, path: PathBuf, run: &dyn Fn(&Fixture, &Context<'_>) -> Result<Config, Stopped>| {
+        let before = fixture.files();
+        flag(&path, "uchg");
+        let prompts = Scripted::new([]);
+        let result = run(&fixture, &Context::new(&prompts));
+        flag(&path, "nouchg");
+        let (message, name) = (failure(result), path.display());
+        assert!(
+            message.starts_with("could not save ") || message.starts_with("could not secure "),
+            "{name}: {message}"
+        );
+        assert!(prompts.transcript().iter().all(|line| !line.starts_with("ask")), "{name}");
+        assert_eq!((fixture.requests(), fixture.files()), (0, before), "{name}");
+    };
+    for (layout, name) in [(Layout::File, "config.env"), (Layout::Split, ".env"), (Layout::Split, "domains.json")] {
+        let fixture = account(layout, CONFIG);
+        let path = fixture.config_path().with_file_name(name);
+        stopped(fixture, path, &setup);
+    }
+    for name in [".env", "domains.json"] {
+        let fixture = Fixture::of_files(&[(".env", TOKEN), ("domains.json", NO_DOMAINS)]);
+        let path = fixture.env_path().with_file_name(name);
+        stopped(fixture, path, &first_setup);
+    }
+}
+
+#[test]
+fn a_domain_saved_by_another_program_during_the_questions_is_kept() {
+    let theirs = "DOMAIN=other.example\nDEST_EMAIL=other@example.net\nCF_ZONE_ID=cccccccccccccccccccccccccccccccc\n";
+    let only = |name: &str, body: &str| BTreeMap::from([(name.to_string(), body.to_string())]);
+    let run = |files: &[(&str, &str)], name: &str, body: &'static str| {
+        let fixture = Fixture::of_files(files);
+        let path = fixture.env_path().with_file_name(name);
+        let prompts = Scripted::new(["owner@example.net", "example.com"].map(Answer::Typed))
+            .before("ask: domain you already own", move || write_private(&path, body.as_bytes()));
+        let error = first_setup(&fixture, &Context::new(&prompts)).expect_err("Cloudflare has no routes here");
+        (fixture, prompts.transcript(), error)
+    };
+    // A single file is for the other domain now.
+    let (fixture, said, _) = run(&[(".env", "ADDRESSES=info\n")], ".env", theirs);
+    assert_eq!(fixture.files(), only(".env", theirs));
+    let path = fixture.env_path();
+    let told = format!(
+        "warn: {} is for other.example, and keeps its settings; those given for example.com are not saved",
+        path.display()
+    );
+    assert!(said.contains(&told), "{said:?}");
+    drop(fixture);
+
+    // The start is not fresh any more: a new domains.json would hide the other domain.
+    let (fixture, _, error) = run(&[], ".env", theirs);
+    let Stopped::Failed(Error::Config(problem)) = error else { panic!("expected a stop, got {error:?}") };
+    assert!(problem.message.starts_with("another program saved settings in "), "{}", problem.message);
+    assert_eq!((fixture.files(), fixture.requests()), (only(".env", theirs), 0));
+    drop(fixture);
+
+    // domains.json has room for both.
+    let other = r#"{"version": 1, "domains": {"other.example": {"destination": "other@example.net"}}}"#;
+    let (fixture, ..) = run(&[("domains.json", NO_DOMAINS)], "domains.json", other);
+    let saved: Value = serde_json::from_str(&fixture.files()["domains.json"]).unwrap();
+    let domains = json!({"other.example": {"destination": "other@example.net"},
+                         "example.com": {"destination": "owner@example.net"}});
+    assert_eq!(saved, json!({"version": 1, "default": "other.example", "domains": domains}));
+}
+
+#[test]
+fn a_first_domain_with_a_godaddy_token_puts_it_in_env() {
+    let fixture = Fixture::of_files(&[]);
+    let given =
+        Overrides { godaddy_env: Some("ote".into()), godaddy_pat: Some("synthetic-pat".into()), ..given("hello") };
+    let setup = Setup::load(fixture.env_path(), given).unwrap().at_default(true);
+    assert!(setup.run_in(&Context::new(&Scripted::new([]))).is_err(), "Cloudflare has no routes here");
+    let files = fixture.files();
+    assert!(files[".env"].contains("GDDY_PAT='synthetic-pat'\n"), "{files:?}");
+    assert!(!files["domains.json"].contains("synthetic"), "{files:?}");
+    assert!(files["domains.json"].contains(r#""godaddy_env": "ote""#), "{files:?}");
+}
+
+#[test]
+fn a_first_domain_can_be_saved_through_a_symlink_to_the_directory() {
+    let fixture = Fixture::of_files(&[]);
+    let link = tempfile::tempdir().unwrap();
+    let directory = link.path().join("cmail");
+    std::os::unix::fs::symlink(fixture.env_path().parent().unwrap(), &directory).unwrap();
+    let setup = Setup::load(directory.join(".env"), given("hello")).unwrap().at_default(true);
+    assert!(setup.run_in(&Context::new(&Scripted::new([]))).is_err(), "Cloudflare has no routes here");
+    assert_eq!(fixture.files().keys().collect::<Vec<_>>(), [".env", "domains.json"]);
+}
+
+#[test]
+fn a_program_that_is_not_at_the_default_location_creates_one_file() {
+    let fixture = Fixture::of_files(&[]);
+    let setup = Setup::load(fixture.env_path(), given("hello")).unwrap();
+    assert!(setup.run_in(&Context::new(&Scripted::new([]))).is_err(), "Cloudflare has no routes here");
+    let files = fixture.files();
+    assert_eq!(files.keys().collect::<Vec<_>>(), [".env"]);
+    assert!(files[".env"].contains("DOMAIN='example.com'\n"), "{files:?}");
 }
 
 #[test]

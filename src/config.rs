@@ -326,6 +326,17 @@ pub struct Config {
     values: HashMap<String, Option<String>>,
     /// The domain whose settings these are, in the split layout only.
     chosen: Option<Chosen>,
+    /// The answers that setup has not saved yet, while it does not know the domain.
+    held: Option<Held>,
+}
+
+/// Answers given to setup that are only in memory, because it does not know yet which domain they are for.
+#[derive(Clone, Debug)]
+struct Held {
+    /// Their keys, in the order they were given.
+    keys: Vec<String>,
+    /// Whether they go to a new `domains.json`, with their domain as the first one.
+    fresh: bool,
 }
 
 /// The domain that is used in the split layout.
@@ -769,7 +780,7 @@ impl Config {
         for (key, value) in saved {
             values.entry(key).or_default().get_or_insert(value);
         }
-        let mut config = Config { path, values, chosen };
+        let mut config = Config { path, values, chosen, held: None };
         for (key, default) in [("GDDY_ENV", "prod"), ("ADDRESSES", "hello"), ("DRY_RUN", "0")] {
             if !config.is_set(key) {
                 config.put(key, default);
@@ -907,15 +918,124 @@ impl Config {
     pub fn set_zone_id(&mut self, zone: &str) -> Result<()> {
         const KEY: &str = "CF_ZONE_ID";
         let locked = self.lock_to_save(KEY)?;
-        let (domain, saved) = (self.get("DOMAIN").to_string(), locked.get("DOMAIN"));
-        if locked.split.is_some() || saved.eq_ignore_ascii_case(&domain) {
-            return self.save(locked, &[(KEY, zone)]);
-        }
-        if saved.is_empty() {
+        if locked.split.is_none() && locked.get("DOMAIN").is_empty() {
+            let domain = self.get("DOMAIN").to_string();
             return self.save(locked, &[("DOMAIN", &domain), (KEY, zone)]);
         }
-        self.put(KEY, zone);
+        self.save_own(locked, &[(KEY, zone)], KEY)
+    }
+
+    /// Save settings of the domain that this is for. A single file for another domain is not changed: only this
+    /// run uses them then.
+    fn save_own(&mut self, locked: Locked, changes: &[(&str, &str)], named: &str) -> Result<()> {
+        if locked.is_for_another(self.get("DOMAIN")) {
+            changes.iter().for_each(|(key, value)| self.put(key, value));
+            return Ok(());
+        }
+        self.save_named(locked, changes, named)
+    }
+
+    /// Keep the answers given from now on in memory until the domain is known, which [`Config::settle`] or a
+    /// `DOMAIN` among them says. With `fresh` it becomes the first domain of a new `domains.json`. An error when
+    /// `domains.json` has domains and this is for none: the user must say which one, or that it is another.
+    pub fn hold(&mut self, fresh: bool) -> Result<()> {
+        let unknown = self.chosen.as_ref().is_some_and(|chosen| chosen.name.is_empty());
+        if unknown && store_beside(&self.path)?.is_some_and(|store| store.domains().next().is_some()) {
+            return no_domain();
+        }
+        self.held = Some(Held { keys: Vec::new(), fresh });
         Ok(())
+    }
+
+    /// Use an answer given to setup, and save it once the domain is known. A `DOMAIN` is that domain.
+    pub fn answer(&mut self, ctx: &Context<'_>, key: &str, value: &str) -> Result<()> {
+        if !setting_valid(key, value) {
+            return config_error("invalid configuration update");
+        }
+        if key == "DOMAIN" {
+            self.put(key, &value.to_ascii_lowercase());
+            self.put("CF_ZONE_ID", ""); // one that is saved may be another domain's
+            self.save_held(ctx, true, false)?;
+            if let Some(saved) = self.other_domain() {
+                let (path, domain) = (self.path.display(), self.get("DOMAIN"));
+                ctx.warn(format!(
+                    "{path} is for {saved}, and keeps its settings; those given for {domain} are not saved"
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(held) = &mut self.held {
+            if !held.keys.iter().any(|there| there == key) {
+                held.keys.push(key.to_string());
+            }
+            self.put(key, value);
+            return Ok(());
+        }
+        let locked = self.lock_to_save(key)?;
+        self.save_own(locked, &[(key, value)], key)
+    }
+
+    /// Save the answers held so far for the domain that this is for. `given`: the domain was given for this run,
+    /// so a single file becomes that domain's, whichever it was for.
+    pub fn settle(&mut self, ctx: &Context<'_>, given: bool) -> Result<()> {
+        self.save_held(ctx, given, given)
+    }
+
+    /// Save the held answers in one write. `named`: a single file without a domain is for this one from now on;
+    /// `replace`: so is one for another domain.
+    fn save_held(&mut self, ctx: &Context<'_>, named: bool, replace: bool) -> Result<()> {
+        let Held { keys, fresh } = self.held.take().unwrap_or(Held { keys: Vec::new(), fresh: false });
+        let domain = self.get("DOMAIN").to_string();
+        let held: Vec<(String, String)> = keys.into_iter().map(|key| (key.clone(), self.get(&key).into())).collect();
+        let held: Vec<(&str, &str)> = held.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        if fresh {
+            return self.save_first(ctx, &domain, &held);
+        }
+        if held.is_empty() && !named && self.chosen.is_none() {
+            return Ok(());
+        }
+        ensure_file(ctx, &self.path)?;
+        if let Some(chosen) = self.chosen.as_mut().filter(|chosen| chosen.name.is_empty()) {
+            chosen.name.clone_from(&domain);
+        }
+        let first = if named { "DOMAIN" } else { held.first().map_or("DOMAIN", |(key, _)| key) };
+        let locked = self.lock_to_save(first)?;
+        let mut changes = Vec::new();
+        if locked.split.is_some() {
+            changes.push(("DOMAIN", domain.as_str())); // which adds the domain if it is not there
+        } else if replace || (named && locked.get("DOMAIN").is_empty()) {
+            changes.extend([("CF_ZONE_ID", ""), ("DOMAIN", domain.as_str())]); // the zone may be another domain's
+        }
+        changes.extend(held);
+        match changes.is_empty() {
+            true => Ok(()),
+            false if replace => self.save_named(locked, &changes, first),
+            false => self.save_own(locked, &changes, first),
+        }
+    }
+
+    /// Create `domains.json`, and `.env` if it is not there, with `domain` as the first domain and these settings.
+    fn save_first(&mut self, ctx: &Context<'_>, domain: &str, held: &[(&str, &str)]) -> Result<()> {
+        let mut record = Record::default();
+        let mut tokens = Vec::new();
+        for (key, value) in held.iter().copied().filter(|(_, value)| !value.is_empty()) {
+            if !record.set(key, value) {
+                tokens.push((key, value));
+            }
+        }
+        let Some(created) = crate::domains::start(&self.path, domain, &record)? else {
+            let directory = self.path.parent().unwrap_or(Path::new("/")).display();
+            let problem = Problem::new(format!("another program saved settings in {directory}; nothing was saved"));
+            return config_error(problem.next(" — ", "re-run ").step(Step::Setup).and(format!(" for {domain}")));
+        };
+        let created: Vec<String> = created.iter().map(|path| path.display().to_string()).collect();
+        ctx.info(&format!("created {}", created.join(" and ")));
+        self.chosen = Some(Chosen { name: domain.to_string(), record: Some(Record::default()) });
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let locked = self.lock()?;
+        self.save(locked, &tokens)
     }
 
     /// The domain that the single file is for, when this is for another one.
@@ -926,24 +1046,18 @@ impl Config {
         differs.then(|| saved.to_string())
     }
 
-    /// In the split layout, add the domain that this is for to `domains.json` if it is not there; an error
-    /// if this is for none. Setup needs it before the first answer that it saves.
-    pub fn ensure_domain(&mut self) -> Result<()> {
-        match &self.chosen {
-            None => Ok(()),
-            Some(chosen) if chosen.name.is_empty() => no_domain(),
-            Some(chosen) => self.set("DOMAIN", &chosen.name.clone()),
-        }
-    }
-
-    /// Check that the settings can be saved, without changing them: create and remove a file beside
+    /// Check that the settings and tokens can be saved, without changing them: create and remove a file beside
     /// theirs, as a save does. Setup calls this before it changes anything outside cmail, which it must record.
-    /// It takes no lock, so another program may still change the file before the next save.
+    /// It takes no lock, so another program may still change the files before the next save.
     pub fn check_saveable(&self) -> Result<()> {
-        if self.chosen.as_ref().is_some_and(|chosen| chosen.name.is_empty()) {
+        if self.held.is_none() && self.chosen.as_ref().is_some_and(|chosen| chosen.name.is_empty()) {
             return no_domain();
         }
-        if try_write(&self.path).is_err() {
+        let checked = try_replace(&self.path).and_then(|()| try_replace(&self.settings_path()));
+        if checked.is_err() && !exists_or_link(&self.path) && self.chosen.is_none() {
+            return not_created(&self.path);
+        }
+        if checked.is_err() {
             return die(Problem::new("could not save the configuration")
                 .next(" — ", "check file/directory permissions and disk space, then re-run ")
                 .step(Step::Setup)
@@ -1218,7 +1332,11 @@ impl LockedSplit {
             }
         }
         let mut store = self.store.clone();
-        store.put(domain, &record)?;
+        if self.chosen.record.is_some() {
+            store.put(domain, &record)?;
+        } else {
+            store.add(domain, &record)?; // the domain that commands use without --domain stays the same
+        }
         store.body().map(Some)
     }
 }
@@ -1248,6 +1366,12 @@ impl Locked {
     /// none.
     pub fn get(&self, key: &str) -> &str {
         value_of(&self.saved, key)
+    }
+
+    /// Whether this is a single file for another domain than `domain`.
+    fn is_for_another(&self, domain: &str) -> bool {
+        let saved = self.get("DOMAIN");
+        self.split.is_none() && !saved.is_empty() && !saved.eq_ignore_ascii_case(domain)
     }
 
     /// Change these in the single file, or in `.env`.
@@ -1417,6 +1541,21 @@ fn try_write(path: &Path) -> std::io::Result<()> {
     fs::remove_file(&tmp)
 }
 
+/// Check that a save can create the file at `path`, whose directory may be missing too, or replace it. Nothing is
+/// changed.
+fn try_replace(path: &Path) -> std::io::Result<()> {
+    // The system refuses to replace a file that is marked as not to be changed. It also refuses to open that one,
+    // with an error of its own: a file that its mode protects can be replaced.
+    let opened = fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path);
+    if let Err(error) = opened {
+        if error.raw_os_error() == Some(libc::EPERM) {
+            return Err(error);
+        }
+    }
+    let directory = path.ancestors().skip(1).find(|directory| exists_or_link(directory));
+    try_write(&directory.unwrap_or(Path::new("/")).join(STORE_NAME))
+}
+
 /// Atomically replace settings, for the holder of the lock: the other lines are copied.
 fn write_settings(path: &Path, changes: &[(&str, &str)]) -> std::io::Result<()> {
     let (current, _) = read_regular(path, u64::MAX).ok_or(std::io::ErrorKind::InvalidInput)?;
@@ -1472,11 +1611,17 @@ pub fn create_files(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
 
 /// [`create_files`] if `allowed` still says so once no other cmail program can write there; else false.
 pub(crate) fn create_files_if(files: &[(PathBuf, Vec<u8>)], allowed: impl FnOnce() -> bool) -> Result<bool> {
-    let Some((first, _)) = files.first() else { return Ok(true) };
-    let parent = first.parent().unwrap_or(Path::new("/"));
+    let parent = files.first().and_then(|(first, _)| first.parent()).unwrap_or(Path::new("/"));
     if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
         return config_error("configuration parent must not be a symlink");
     }
+    create_files_for_setup(files, allowed)
+}
+
+/// [`create_files_if`] in a directory that may be a symlink, as setup always accepted.
+pub(crate) fn create_files_for_setup(files: &[(PathBuf, Vec<u8>)], allowed: impl FnOnce() -> bool) -> Result<bool> {
+    let Some((first, _)) = files.first() else { return Ok(true) };
+    let parent = first.parent().unwrap_or(Path::new("/"));
     if create_private_dir(parent).is_err() {
         return die(Problem::new("could not create configuration directory").next("; ", "check permissions"));
     }
@@ -1522,6 +1667,14 @@ pub fn init(path: &Path, domain: Option<&str>) -> Result<bool> {
     Ok(true)
 }
 
+fn not_created<T>(path: &Path) -> Result<T> {
+    die(Problem::new(format!("could not create config at {}", path.display()))
+        .next(" — ", "check the parent directory is writable, or create it with ")
+        .step(Step::CreateSettings)
+        .and(", then re-run ")
+        .step(Step::Setup))
+}
+
 /// Setup-only creation and permission repair (the old `env_init`).
 pub fn ensure_file(ctx: &Context<'_>, path: &Path) -> Result<()> {
     if !exists_or_link(path) {
@@ -1529,13 +1682,7 @@ pub fn ensure_file(ctx: &Context<'_>, path: &Path) -> Result<()> {
         match created {
             Ok(Ok(())) => ctx.info(&format!("created {}", path.display())),
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {} // another program was faster
-            _ => {
-                return die(Problem::new(format!("could not create config at {}", path.display()))
-                    .next(" — ", "check the parent directory is writable, or create it with ")
-                    .step(Step::CreateSettings)
-                    .and(", then re-run ")
-                    .step(Step::Setup))
-            }
+            _ => return not_created(path),
         }
     }
     let meta = fs::symlink_metadata(path);
@@ -1744,7 +1891,7 @@ mod tests {
             dir.path(),
             "# keep\nDOMAIN=example.com\nCF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nADDRESSES=hello",
         );
-        let mut config = Config { path: path.clone(), values: HashMap::new(), chosen: None };
+        let mut config = Config { path: path.clone(), values: HashMap::new(), chosen: None, held: None };
         for key in KEYS {
             config.values.insert(key.to_string(), None);
         }
@@ -1818,7 +1965,7 @@ mod tests {
     fn a_save_check_leaves_the_directory_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let path = private(dir.path(), "DOMAIN=example.com\n");
-        let config = Config { path: path.clone(), values: HashMap::new(), chosen: None };
+        let config = Config { path: path.clone(), values: HashMap::new(), chosen: None, held: None };
         config.check_saveable().unwrap();
         let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(names, ["config"]);
@@ -1939,7 +2086,7 @@ mod tests {
 
     #[test]
     fn redaction() {
-        let mut config = Config { path: PathBuf::new(), values: HashMap::new(), chosen: None };
+        let mut config = Config { path: PathBuf::new(), values: HashMap::new(), chosen: None, held: None };
         for key in KEYS {
             config.values.insert(key.to_string(), None);
         }
@@ -2676,14 +2823,17 @@ mod tests {
     #[test]
     fn setup_adds_the_domain_that_it_is_for() {
         let (_dir, env) = two_domains();
-        let problem = config_problem(saved_as(&env, "").ensure_domain());
+        let prompts = crate::support::Scripted::new([]);
+        let ctx = Context::new(&prompts);
+        let problem = config_problem(saved_as(&env, "").hold(false));
         assert_eq!(problem.input, Some(Input::Domain));
         assert_eq!(config_problem(saved_as(&env, "").check_saveable()).input, Some(Input::Domain));
         let mut config = saved_as(&env, "Example.NET");
         config.check_saveable().unwrap();
-        config.ensure_domain().unwrap();
-        config.set("DEST_EMAIL", "net@example.net").unwrap();
-        config.ensure_domain().unwrap(); // which changes nothing now
+        config.hold(false).unwrap();
+        config.settle(&ctx, false).unwrap();
+        config.answer(&ctx, "DEST_EMAIL", "net@example.net").unwrap();
+        config.settle(&ctx, false).unwrap(); // which changes nothing now
         assert_eq!(saved_as(&env, "example.net").get("DEST_EMAIL"), "net@example.net");
         for domain in ["example.com", "example.org"] {
             assert!(!saved_as(&env, domain).get("CF_ZONE_ID").is_empty(), "{domain}");

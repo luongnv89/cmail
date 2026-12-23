@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug)]
@@ -29,6 +29,8 @@ pub struct Scripted {
     transcript: RefCell<Vec<String>>,
     /// The user stops the command once it has said this entry.
     stop_after: Option<String>,
+    /// What happens just before an answer to the question that starts like this.
+    before: Option<(String, Box<dyn Fn()>)>,
 }
 
 impl Scripted {
@@ -37,7 +39,13 @@ impl Scripted {
             answers: RefCell::new(answers.into_iter().collect()),
             transcript: RefCell::default(),
             stop_after: None,
+            before: None,
         }
+    }
+
+    /// Do this while a question that starts with `entry` is open, such as `ask: domain`.
+    pub fn before(self, entry: &str, action: impl Fn() + 'static) -> Scripted {
+        Scripted { before: Some((entry.into(), Box::new(action))), ..self }
     }
 
     /// The user asks to stop as soon as the command has said `entry`, such as `step: Configuration`.
@@ -56,6 +64,9 @@ impl Scripted {
     }
 
     fn next(&self, entry: String) -> Option<Answer> {
+        if let Some((_, action)) = self.before.as_ref().filter(|(question, _)| entry.starts_with(question)) {
+            action();
+        }
         self.say(entry);
         self.answers.borrow_mut().pop_front()
     }
@@ -214,6 +225,18 @@ impl Fixture {
         fixture
     }
 
+    /// A directory with only these files, by name.
+    pub fn of_files(files: &[(&str, &str)]) -> Fixture {
+        let fixture = Fixture::empty();
+        files.iter().for_each(|(name, body)| fixture.write(name, body.as_bytes()));
+        fixture
+    }
+
+    /// The path of the file that is `.env` in the split layout.
+    pub fn env_path(&self) -> PathBuf {
+        self.directory.path().join(".env")
+    }
+
     /// The same settings in either layout. In the split layout `config` must have a DOMAIN, and DRY_RUN is
     /// exported, because no file has it there.
     pub fn with(layout: Layout, config: &str) -> Fixture {
@@ -267,10 +290,7 @@ impl Fixture {
     }
 
     fn write(&self, name: &str, body: &[u8]) {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.directory.path().join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_private(&self.directory.path().join(name), body);
     }
 
     /// The path of the single file.
@@ -356,6 +376,13 @@ impl Fixture {
     pub fn writes(&self) -> Vec<(String, Value)> {
         self.requests.lock().unwrap().iter().filter(|(request, _)| !request.starts_with("GET ")).cloned().collect()
     }
+}
+
+/// Write a file that cmail accepts, as another program would.
+pub fn write_private(path: &Path, body: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn answer(stream: TcpStream, routes: &Mutex<Routes>, requests: &Mutex<Vec<(String, Value)>>) {
