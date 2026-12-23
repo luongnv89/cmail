@@ -111,7 +111,7 @@ fn absolute(path: PathBuf) -> PathBuf {
 }
 
 /// Where the settings of a domain are. [`Place::at`] says which place a path means.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
     /// One file with every setting and token.
     File(PathBuf),
@@ -683,6 +683,12 @@ impl Config {
         Config::merge(path, unset(), &Overrides::default())
     }
 
+    /// [`Config::saved`] for a domain in the split layout, with its tokens in `env`. Not by the path of its own
+    /// file, which can still be there.
+    pub fn saved_in_split(env: PathBuf, domain: &str) -> Result<Config> {
+        Config::merge(env, unset(), &Overrides { domain: Some(domain.to_string()), ..Overrides::default() })
+    }
+
     fn merge(path: PathBuf, mut values: HashMap<String, Option<String>>, overrides: &Overrides) -> Result<Config> {
         let place = Place::at(&path)?;
         let path = place.path().to_path_buf();
@@ -1154,6 +1160,18 @@ fn lock_file(path: &Path, unchanged: &str, waiting: impl FnOnce()) -> Result<Opt
             .next(" — ", "close it or try again later")
             .then(format!("; {unchanged}")))
     })
+}
+
+/// Change `domains.json` beside `env`, from what is in it once no other cmail program can write to it. When
+/// `change` fails nothing is saved; `unchanged` says so if the lock is not free. Never ask a question in it.
+pub(crate) fn change_store<T>(env: &Path, unchanged: &str, change: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    let _lock = lock_file(env, unchanged, || {})?;
+    let Some(mut store) = store_beside(env)? else {
+        return config_error(format!("{} is gone; {unchanged}", env.with_file_name(STORE_NAME).display()));
+    };
+    let result = change(&mut store)?;
+    store.write(&env.with_file_name(STORE_NAME))?;
+    Ok(result)
 }
 
 /// Lock the files in the directory of `path` against other cmail programs and threads until the result

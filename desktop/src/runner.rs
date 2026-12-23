@@ -19,8 +19,10 @@
 
 use crate::addresses::{CHANGE, SAVE, SWITCH};
 use crate::sending::ENABLE;
+use cmail::config::is_secret;
 use cmail::context::Context;
-use cmail::error::{die, Error, Input, Part, Result, Step, Words};
+use cmail::domains::Entry;
+use cmail::error::{die, Error, Input, Part, Problem, Result, Step, Words};
 use cmail::forward::Action;
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 use eframe::egui;
@@ -376,6 +378,8 @@ impl Words for AppWords {
             },
             Step::ForwardEach => "the Addresses screen".into(),
             Step::VerifyInbox => format!("{CHANGE} on the Addresses screen"),
+            Step::Migrate => "cmail config migrate in a terminal".into(),
+            Step::DefaultDomain => "set \"default\" in domains.json to one of its domains".into(),
             Step::Give(input) => format!("enter {}", self.input(*input)),
         }
     }
@@ -427,19 +431,45 @@ fn press(text: &str) -> String {
 /// How the app words a problem in the configuration file at `path`, which the Settings screen does not edit.
 pub struct FileWords<'a> {
     path: &'a Path,
+    /// The file with the tokens: the same one, or the `.env` beside `domains.json`.
+    tokens: &'a Path,
 }
 
 impl<'a> FileWords<'a> {
+    #[cfg(test)]
     pub fn new(path: &'a Path) -> FileWords<'a> {
-        FileWords { path }
+        FileWords { path, tokens: path }
     }
+
+    /// The words for a domain that `cmail domains list` shows.
+    pub fn for_entry(entry: &'a Entry) -> FileWords<'a> {
+        FileWords { path: &entry.path, tokens: entry.place.path() }
+    }
+}
+
+/// A problem of a listed domain, in the words of the file that can fix it: Settings edits only the default
+/// file, and none of the settings in `domains.json`.
+pub fn sentence_for(entry: &Entry, problem: &Problem) -> String {
+    if entry.default && !entry.is_record() {
+        problem.sentence(&AppWords)
+    } else {
+        problem.sentence(&FileWords::for_entry(entry))
+    }
+}
+
+/// [`describe`] for a listed domain, in the words of [`sentence_for`].
+pub fn describe_for(entry: &Entry, error: &Error) -> String {
+    error.problem().map_or_else(|| describe(error), |problem| sentence_for(entry, problem))
 }
 
 impl Words for FileWords<'_> {
     fn step(&self, step: &Step) -> String {
         match step {
             Step::Settings => format!("the configuration file {}", self.path.display()),
-            Step::Set(key) => format!("{key} in the configuration file {}", self.path.display()),
+            Step::Set(key) => {
+                let file = if is_secret(key) { self.tokens } else { self.path };
+                format!("{key} in the configuration file {}", file.display())
+            }
             _ => AppWords.step(step),
         }
     }
@@ -449,7 +479,7 @@ impl Words for FileWords<'_> {
             // The Settings screen edits only the default file, so another file's missing domain
             // and token stay pointed at that file.
             Input::DomainAndToken => {
-                format!("DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file {}", self.path.display())
+                format!("DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file {}", self.tokens.display())
             }
             _ => AppWords.input(input),
         }

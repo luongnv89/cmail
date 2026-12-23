@@ -384,7 +384,8 @@ impl Shared {
 /// without a domain or a token. The tokens are compared here and kept nowhere.
 fn saved_tokens(config: &Path, target: &Path) -> Vec<Shared> {
     let mut found: Vec<(String, Shared)> = Vec::new();
-    for entry in domains::list(config).unwrap_or_default() {
+    // A domain in domains.json uses a token in the app's own file, which is not another domain's to offer.
+    for entry in domains::list(config).unwrap_or_default().into_iter().filter(|entry| !entry.is_record()) {
         if entry.path == target || entry.domain.is_empty() || matches!(entry.state, State::Invalid | State::Unused) {
             continue;
         }

@@ -545,7 +545,7 @@ class Domains(unittest.TestCase):
     def test_domains_help(self):
         out, _ = self.cmail('domains')
         self.assertEqual(out, self.cmail('domains', '-h')[0])
-        for name in ('list', 'add', 'import', 'remove'):
+        for name in ('list', 'add', 'import', 'remove', 'default'):
             self.assertIn('\n  ' + name, out)
             self.assertIn('Usage: cmail domains ' + name, self.cmail('domains', name, '--help')[0])
 
@@ -848,17 +848,264 @@ class Domains(unittest.TestCase):
         self.assertIn('hello@example.org', self.cmail('list', '--domain', 'example.org')[0])
         self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-org')})
         states = lambda: {row['domain']: row['state'] for row in self.domains('list')['domains'] if row['domain']}
-        self.assertEqual(states(), {'example.org': 'ready'})
+        self.assertEqual(states(), {'example.com': 'incomplete', 'example.org': 'ready'})
         # A domain that domains.json has is used from there, with the token in .env.
         self.store('example.com', 'example.org')
         self.assertIn('hello@example.org', self.cmail('list', '--domain', 'example.org')[0])
         self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-com')})
-        self.assertEqual(states(), {'example.org': 'unused'})
+        self.assertEqual(states(), {'example.com': 'incomplete', 'example.org': 'unused'})
         self.own.unlink()
         self.assertEqual(self.domains('add', 'Example.org'), {'domain': 'example.org', 'path': str(store), 'created': False})
         self.private(self.home / 'copy', config('example.org', 'token-org'))
         self.assertIn(f'example.org is already configured in {store}', self.domains('import', 'copy', code=1))
         self.assertFalse(self.own.exists())
+
+    READY = {'destination': OWNER, 'addresses': ['hello']}
+
+    def records(self, default=None, tokens='CLOUDFLARE_API_TOKEN=token-shared\n', **records):
+        """The split layout with these records, for example_org as example.org; a way to read domains.json."""
+        self.private(self.default, tokens)
+        path = self.default.with_name('domains.json')
+        domains = {name.replace('_', '.'): record for name, record in records.items()}
+        self.private(path, json.dumps({'version': 1, 'note': 'kept', **({'default': default} if default else {}), 'domains': domains}))
+        return path, lambda: json.loads(path.read_text())
+
+    def test_domains_list_shows_each_record_with_its_tokens(self):
+        ready = self.READY
+        tokens = 'CLOUDFLARE_API_TOKEN=token-shared\nCLOUDFLARE_API_TOKEN__CLIENT=token-client\n'
+        path, _ = self.records('example.org', tokens, z_example=ready, example_org={**ready, 'token': 'client'}, new_example={},
+                               bad_example={**ready, 'zone_id': 'Pasted-Secret', 'sending_token': 'Pasted-Secret'},
+                               lost_example={**ready, 'godaddy_token': 'lost'})
+        self.private(self.own.with_name('file.example.env'), config('file.example', 'token-file'))
+        self.private(self.own, config('example.org', 'token-unused'))
+        own = self.own.parent
+        none = {'token': None, 'sending_token': None, 'godaddy_token': None}
+        row = lambda domain, state, message='', path=path, default=False, **named: {
+            'domain': domain, 'state': state, 'default': default, 'path': str(path), 'message': message, **none, **named}
+        rows = self.domains('list', env={'CLOUDFLARE_API_TOKEN': 'token-env', 'DOMAIN': 'z.example'})['domains']
+        self.assertEqual(rows, [
+            row('z.example', 'ready'), row('example.org', 'ready', default=True, token='client'),
+            row('new.example', 'incomplete', 'DEST_EMAIL is required'),
+            row('bad.example', 'invalid', 'domains.json: zone_id of bad.example has an invalid value'),
+            row('lost.example', 'invalid', 'GDDY_PAT__LOST is not set in .env, and domains.json names it for lost.example; '
+                'add the token there, or correct its name in domains.json', godaddy_token='lost'),
+            row('example.org', 'unused', 'domains.json has this domain and is used instead', own / 'example.org.env'),
+            row('file.example', 'ready', path=own / 'file.example.env')])
+        out, err = self.cmail('domains', 'list')
+        self.assertEqual(err, '')
+        lines = out.splitlines()
+        self.assertEqual(lines[0], f'z.example\tready\town\t{path}\t\tshared tokens')
+        self.assertEqual(lines[1], f'example.org\tready\tdefault\t{path}\t\ttoken=client')
+        self.assertEqual(lines[-1], f"file.example\tready\town\t{own / 'file.example.env'}\t\town tokens")
+        self.assertNotRegex(out, 'Pasted-Secret|token-')
+        # The only domain is the default one too. One that the file names wrongly is reported, and hides nothing.
+        self.records(example_org=ready)
+        (self.own).unlink()
+        self.assertEqual([r['default'] for r in self.domains('list')['domains']], [True, False])
+        self.records('gone.example', example_org=ready)
+        out, err = self.cmail('domains', 'list')
+        self.assertIn('example.org\tready\town\t', out)
+        self.assertIn('"default" is not one of its domains; to correct it, run cmail domains default DOMAIN', ' '.join(err.split()))
+        # Without the shared token no domain that uses it is ready.
+        self.default.unlink()
+        self.assertEqual(self.domains('list')['domains'][0]['message'], 'CLOUDFLARE_API_TOKEN is required')
+        self.assertFalse(self.calls.exists())
+
+    def test_domains_add_creates_a_record_that_uses_the_shared_token(self):
+        path, read = self.records()
+        env = self.default.read_bytes()
+        out, _ = self.cmail('domains', 'add', 'Example.org')
+        self.assertEqual(out, f'Added example.org to {path}. It uses the shared tokens in {self.default}.\n'
+                              'The default domain is example.org.\nNext: cmail setup --domain example.org\n')
+        self.assertEqual(read(), {'version': 1, 'note': 'kept', 'default': 'example.org', 'domains': {'example.org': {}}})
+        self.assertEqual(self.domains('add', 'example.com'), {'domain': 'example.com', 'path': str(path), 'created': True})
+        self.assertEqual((read()['default'], list(read()['domains'])), ('example.org', ['example.org', 'example.com']))
+        before = path.read_bytes()
+        self.assertEqual(self.cmail('domains', 'add', 'example.org')[0], f'example.org is already in {path}\n')
+        self.assertEqual((path.read_bytes(), self.default.read_bytes()), (before, env))
+        self.assertMode(path, 0o600)
+        self.assertFalse(self.own.parent.exists())
+        self.assertFalse(self.calls.exists())
+        self.assertIn('hello@example.com', self.cmail('list', '--domain', 'example.com')[0])
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-shared')})
+
+    def test_domains_add_keeps_the_domain_that_commands_use(self):
+        # With two domains and no default, commands would stop to ask which one.
+        _, read = self.records(example_org=self.READY)
+        self.assertIn('The default domain is example.org.\n', self.cmail('domains', 'add', 'example.com')[0])
+        self.assertEqual(read()['default'], 'example.org')
+        self.assertIn('hello@example.org', self.cmail('list')[0])
+        # There is none to keep when the file has several, or a default that is wrong.
+        for default in (None, 'gone.example'):
+            with self.subTest(default=default):
+                _, read = self.records(default, example_org=self.READY, example_com=self.READY)
+                self.assertNotIn('The default domain', self.cmail('domains', 'add', 'example.net')[0])
+                self.assertEqual(read().get('default'), default)
+
+    def test_domains_add_does_not_hide_a_file_in_domains(self):
+        path, _ = self.records(example_com=self.READY)
+        self.private(self.own, config('example.org', 'token-org'))
+        before = path.read_bytes()
+        self.assertEqual(self.domains('add', 'example.org'), {'domain': 'example.org', 'path': str(self.own), 'created': False})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_domains_add_at_the_same_time_loses_none(self):
+        path, read = self.records()
+        names = [f'{letter}.example' for letter in 'abcdef']
+        with self.lock(path):
+            started = [self.start('domains', 'add', name) for name in names]
+            time.sleep(0.5)
+            self.assertEqual([process.poll() for process in started], [None] * len(started))
+        for process in started:
+            self.finish(process)
+        self.assertEqual(sorted(read()['domains']), names)
+        self.assertIn(read()['default'], names)
+
+    def test_the_next_command_after_domains_add_is_for_the_record(self):
+        for env, cmail in (({}, 'cmail'), ({'CMAIL_CONFIG': 'work.env'}, f"cmail --config '{self.default}'")):
+            with self.subTest(env=env):
+                _, read = self.records(example_com=self.READY)
+                out, _ = self.cmail('domains', 'add', 'example.org', env=env)
+                command = f'{cmail} setup --domain example.org'
+                self.assertTrue(out.endswith(f'Next: {command}\n'), out)
+                self.paste(command + f' --destination {OWNER} --addresses hello', out + f' --destination {OWNER} --addresses hello', env=env)
+                self.assertEqual(read()['domains']['example.org']['zone_id'], 'c' * 32)
+
+    def test_domains_remove_deletes_only_the_record(self):
+        named = {**self.READY, 'token': 'client', 'sending_token': 'both', 'godaddy_token': 'lost', 'later': 'field'}
+        tokens = ('CLOUDFLARE_API_TOKEN=token-shared\nCLOUDFLARE_API_TOKEN__CLIENT=token-client\n'
+                  'CF_SENDING_TOKEN__BOTH=token-both\nGDDY_PAT__CLIENT=token-other\n')
+        records = {'a_example': {'later': [1]}, 'example_org': named, 'b_example': {'sending_token': 'both', 'zone_id': 7}, 'c_example': {}}
+        path, read = self.records('a.example', tokens, **records)
+        before, env = path.read_bytes(), self.default.read_bytes()
+        self.assertIn('add --yes', self.domains('remove', 'example.org', code=2))
+        for text in ('n\n', '\n'):
+            err = self.typed('domains', 'remove', 'example.org', text=text, code=1)[1]
+            self.assertIn(f'Remove example.org and its settings from {path}? No token is deleted.', ' '.join(err.split()))
+            self.assertIn('nothing was removed', err)
+        self.assertEqual(path.read_bytes(), before)
+        # Another domain still names CF_SENDING_TOKEN__BOTH, in a record that cmail refuses, and GDDY_PAT__LOST is not there.
+        self.assertEqual(self.domains('remove', 'Example.org', '--yes'),
+                         {'domain': 'example.org', 'path': str(path), 'removed': True, 'new_default': None,
+                          'unused_tokens': ['CLOUDFLARE_API_TOKEN__CLIENT']})
+        self.assertEqual(read(), {'version': 1, 'note': 'kept', 'default': 'a.example',
+                                  'domains': {'a.example': {'later': [1]}, 'b.example': records['b_example'], 'c.example': {}}})
+        self.assertEqual(list(read()['domains']), ['a.example', 'b.example', 'c.example'])
+        self.assertIn('example.org is not in domains.json', self.domains('remove', 'example.org', '--yes', code=2))
+        # A record that cmail refuses can be removed too.
+        out, _ = self.typed('domains', 'remove', 'b.example', text='y\n')
+        self.assertEqual(out, f'Removed b.example from {path}. Nothing was changed at Cloudflare.\n'
+                              f'No domain uses CF_SENDING_TOKEN__BOTH any more; it is still in {self.default}.\n')
+        self.assertEqual(self.default.read_bytes(), env)
+        self.assertMode(path, 0o600)
+        self.assertFalse(self.calls.exists())
+
+    def test_domains_remove_asks_for_a_new_default_domain(self):
+        three = {'example_org': self.READY, 'example_com': self.READY, 'example_net': {}}
+        path, read = self.records('example.org', **three)
+        before = path.read_bytes()
+        first = 'example.org is the default domain; nothing was removed — to choose another one first, run cmail domains default DOMAIN'
+        for args, text in ((('--yes',), '2\ny\n'), ((), '\n'), ((), '3\n'), ((), '\x04')):
+            with self.subTest(args=args, text=text):
+                self.assertIn(first, ' '.join(self.typed('domains', 'remove', 'example.org', *args, text=text, code=1)[1].split()))
+        self.assertIn(first, ' '.join(self.cmail('domains', 'remove', 'example.org', '--yes', code=1)[1].split()))
+        err = self.typed('domains', 'remove', 'example.org', text='2\nn\n', code=1)[1]
+        self.assertIn('example.net becomes the default domain', ' '.join(err.split()))
+        self.assertEqual(path.read_bytes(), before)
+        out, err = self.typed('domains', 'remove', 'example.org', text='2\ny\n')
+        self.assertIn('  1) example.com\n  2) example.net\n', err)
+        self.assertIn('The default domain is now example.net.\n', out)
+        self.assertEqual((read()['default'], list(read()['domains'])), ('example.net', ['example.com', 'example.net']))
+        # Only the default one asks, and not when it is the last domain.
+        self.cmail('domains', 'remove', 'example.com', '--yes')
+        self.assertEqual(self.domains('remove', 'example.net', '--yes')['new_default'], None)
+        self.assertEqual(read(), {'version': 1, 'note': 'kept', 'domains': {}})
+        self.assertFalse(self.calls.exists())
+
+    def test_a_change_while_domains_remove_asks_is_kept(self):
+        path, read = self.records('example.com', example_org=self.READY, example_com=self.READY)
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        process = subprocess.Popen([str(BIN), 'domains', 'remove', 'example.org'], stdin=slave, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=self.env, cwd=self.home)
+        self.addCleanup(process.kill)
+        os.close(slave)
+        shown = b''
+        while b'[y/N]' not in shown:
+            shown += os.read(process.stderr.fileno(), 1024)
+        # The question was not about the default domain, which it is now. The lock is free meanwhile.
+        self.cmail('domains', 'default', 'example.org')
+        before = path.read_bytes()
+        os.write(master, b'y\n')
+        _, err = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 1, err)
+        self.assertIn(b'example.org is the default domain', err)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(read()['default'], 'example.org')
+
+    def test_domains_remove_says_that_a_file_in_domains_is_used_again(self):
+        path, read = self.records('example.com', example_org=self.READY, example_com=self.READY)
+        self.private(self.own, config('example.org', 'token-org'))
+        used = f'Commands for example.org then use the settings and tokens in {self.own}.'
+        self.assertIn(used, ' '.join(self.typed('domains', 'remove', 'example.org', code=1)[1].split()))
+        out, err = self.cmail('domains', 'remove', 'example.org', '--yes')
+        self.assertIn(f'{self.own} is still there, so example.org now uses the settings and tokens in it', err)
+        self.assertEqual(list(read()['domains']), ['example.com'])
+        self.cmail('list', '--domain', 'example.org')
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-org')})
+        # The next one is about that file, as without domains.json.
+        out, _ = self.cmail(*shlex.split(err.split('run: cmail ')[1]), '--yes')
+        self.assertEqual(out, f'Deleted {self.own}. Nothing was changed at Cloudflare.\n')
+        self.assertFalse(self.own.exists())
+
+    def test_domains_default_shows_and_changes_the_default_domain(self):
+        path, read = self.records(example_org=self.READY, example_com=self.READY)
+        several = 'several domains and no default (example.org, example.com); to do without it, run cmail domains default DOMAIN'
+        for args in (('domains', 'default'), ('list',)):
+            self.assertIn(several, ' '.join(self.cmail(*args, code=3)[1].split()))
+        env = self.default.read_bytes()
+        self.assertEqual(self.domains('default', 'Example.com'), {'domain': 'example.com', 'changed': True})
+        self.assertEqual(self.domains('default'), {'domain': 'example.com', 'changed': False})
+        self.assertIn('hello@example.com', self.cmail('list')[0])
+        self.assertEqual(self.cmail('domains', 'default', 'example.org')[0], 'The default domain is now example.org.\n')
+        self.assertEqual(self.cmail('domains', 'default')[0], 'example.org\n')
+        before = path.read_bytes()
+        self.assertEqual(self.cmail('domains', 'default', 'example.org')[0], 'The default domain is example.org already.\n')
+        self.private(self.own.with_name('file.example.env'), config('file.example', 'token-file'))
+        for domain, code, message in (('example.net', 3, 'example.net is not in domains.json; add it first'),
+                                      ('file.example', 3, 'only a domain in domains.json can be the default'),
+                                      ('../x', 2, 'DOMAIN must be a domain name')):
+            self.assertIn(message, ' '.join(self.domains('default', domain, code=code).split()))
+        self.assertEqual((path.read_bytes(), self.default.read_bytes()), (before, env))
+        self.assertEqual((read()['note'], list(read()['domains'])), ('kept', ['example.org', 'example.com']))
+        # It corrects a default that names no domain in the file.
+        self.records('gone.example', example_org=self.READY)
+        self.assertIn('is not one of its domains', self.domains('default', code=3))
+        self.assertEqual(self.domains('default', 'example.org'), {'domain': 'example.org', 'changed': True})
+        self.records()
+        self.assertIn('domains.json has no domain; add one: cmail domains add DOMAIN', self.domains('default', code=3))
+        # A domains.json elsewhere is not the one that this command changes.
+        elsewhere = self.home / 'elsewhere/.env'
+        self.two_domains(elsewhere)
+        err = ' '.join(self.cmail('list', '--config', elsewhere, code=3)[1].split())
+        self.assertIn('to do without it, set "default" in the file to one of its domains', err)
+        self.assertNotIn('domains default', err)
+
+    def test_domains_default_without_domains_json_names_the_migration(self):
+        self.private(self.own, config('example.org', 'token-org'))
+        before = self.files()
+        for args in ((), ('example.org',)):
+            err = ' '.join(self.domains('default', *args, code=3).split())
+            self.assertIn('to choose another one, first run cmail config migrate', err)
+        self.assertEqual(self.files(), before)
+        self.assertFalse(self.default.with_name('domains.json').exists())
+        # Not even a fresh start creates domains.json here.
+        self.default.unlink()
+        self.own.unlink()
+        self.own.parent.rmdir()
+        self.assertEqual(self.domains('add', 'example.org')['path'], str(self.own))
+        self.assertFalse(self.default.with_name('domains.json').exists())
+        self.assertFalse(self.calls.exists())
 
     def test_the_path_of_a_domains_file_works_once_the_file_is_gone(self):
         directory = self.home / 'elsewhere'

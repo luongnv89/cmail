@@ -5,17 +5,17 @@
 //! The domains are the configuration file and the domain files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
 
-use crate::runner::{describe, describe_with, with_hints, AppWords, FileWords};
+use crate::runner::{describe_for, sentence_for, with_hints};
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
 use cmail::domains::{self, Entry, State as FileState};
-use cmail::error::{die, Error, Problem, Result, Step};
+use cmail::error::{die, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inbox {
@@ -74,23 +74,6 @@ struct Zone {
     catch_all: Value,
 }
 
-/// A problem in the words of the file that can fix it: Settings edits only the default file.
-fn sentence_for(entry: &Entry, problem: &Problem) -> String {
-    if entry.default {
-        problem.sentence(&AppWords)
-    } else {
-        problem.sentence(&FileWords::new(&entry.path))
-    }
-}
-
-fn describe_for(entry: &Entry, error: &Error) -> String {
-    if entry.default {
-        describe(error)
-    } else {
-        describe_with(error, &FileWords::new(&entry.path))
-    }
-}
-
 /// Every configured domain's inboxes, by account. A domain that cannot be loaded is named with the
 /// reason and the hints its read reported, such as the token permission to add, and the others
 /// still show.
@@ -116,7 +99,7 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
             FileState::Ready | FileState::Incomplete => {}
         }
         let mark = ctx.warnings_mark();
-        match zone(ctx, &entry.path, &mut destinations) {
+        match zone(ctx, &entry, &mut destinations) {
             Ok(zone) => zones.push(zone),
             Err(error) => skipped.push((name, with_hints(ctx, mark, describe_for(&entry, &error)))),
         }
@@ -125,8 +108,8 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
 }
 
 /// One domain's account and rules. Its account's inboxes go into `destinations`, read once per account.
-fn zone(ctx: &Context<'_>, path: &Path, destinations: &mut HashMap<String, Vec<Value>>) -> Result<Zone> {
-    let config = Config::saved(path.to_path_buf())?;
+fn zone(ctx: &Context<'_>, entry: &Entry, destinations: &mut HashMap<String, Vec<Value>>) -> Result<Zone> {
+    let config = entry.config()?;
     crate::list::required(&config)?;
     let domain = config.get("DOMAIN").to_string();
     let cf = Cf::new(&config)?;
@@ -274,6 +257,7 @@ fn table(ui: &mut egui::Ui, account: &Account) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::describe;
     use crate::runner::tests::{cloudflare, serving, Reply};
     use crate::tests::{environment, Silent, TempDir};
     use serde_json::json;

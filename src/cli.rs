@@ -48,9 +48,11 @@ bounces. --dmarc none makes you add a p=none record by hand first; cmail waits
 for it in public DNS and never onboards while it is missing.";
 
 const DOMAINS_ABOUT: &str = "\
-Manage the configuration files on this computer: the default one and one for
-each further domain, ~/.config/cmail/domains/<domain>.env. The other commands
-use a domain's own file with --domain. Never contacts Cloudflare.";
+Manage the domains configured on this computer: in domains.json beside the
+default configuration file, if it is there, with the tokens in that .env. Else
+the default file is for one domain, and each further domain has a file,
+~/.config/cmail/domains/<domain>.env. The other commands use a domain with
+--domain. Never contacts Cloudflare.";
 
 const DOMAINS_IMPORT_ABOUT: &str = "\
 Copy existing configuration files, such as .env-example.org from a checkout,
@@ -59,10 +61,17 @@ is imported if one cannot be. A file need not have mode 600; its copy does. The
 original files are not changed, and no existing configuration is replaced.";
 
 const DOMAINS_REMOVE_ABOUT: &str = "\
-Delete a domain's own configuration file, with the tokens saved in it. Only
-that file is deleted: nothing changes at Cloudflare, so the domain keeps
-forwarding mail. The default configuration file is never deleted. Asks first;
-without a terminal, add --yes.";
+Remove a domain from domains.json, with its settings. No token is deleted; cmail
+names those that no domain uses any more. For the default domain it asks which
+one is the default from then on. A domain with its own configuration file loses
+that file, with the tokens saved in it. The default configuration file is never
+deleted. Nothing changes at Cloudflare, so the domain keeps forwarding mail.
+Asks first; without a terminal, add --yes.";
+
+const DOMAINS_DEFAULT_ABOUT: &str = "\
+Print the domain that commands use without --domain, or make DOMAIN that one.
+Only with domains.json: without it, the default domain is the one in the default
+configuration file.";
 
 const APP_ABOUT: &str = "\
 Open the desktop app, cmail-app, installed next to cmail or on PATH. It needs a
@@ -209,7 +218,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ConfigCommand>,
     },
-    /// Manage one configuration file per domain
+    /// Manage the configured domains
     #[command(long_about = DOMAINS_ABOUT)]
     Domains {
         #[command(subcommand)]
@@ -333,9 +342,9 @@ pub enum ConfigCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum DomainsCommand {
-    /// List the configuration files and whether each is ready
+    /// List the domains, whether each is ready, and the default one
     List,
-    /// Create a private configuration file for a domain; preserve an existing one
+    /// Add a domain, with the shared tokens or a private file of its own; preserve an existing one
     Add {
         /// Domain name, such as example.org
         #[arg(value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
@@ -348,15 +357,22 @@ pub enum DomainsCommand {
         #[arg(value_name = "FILE", required = true)]
         files: Vec<std::path::PathBuf>,
     },
-    /// Delete a domain's configuration file; changes nothing at Cloudflare
+    /// Remove a domain's configuration; changes nothing at Cloudflare
     #[command(long_about = DOMAINS_REMOVE_ABOUT)]
     Remove {
-        /// Domain whose file is deleted
+        /// Domain to remove
         #[arg(value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
         name: String,
-        /// Delete without asking
+        /// Remove without asking
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Show or change the domain used without --domain
+    #[command(long_about = DOMAINS_DEFAULT_ABOUT)]
+    Default {
+        /// Configured domain to use from now on
+        #[arg(value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
+        name: Option<String>,
     },
 }
 

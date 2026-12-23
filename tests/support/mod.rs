@@ -85,6 +85,8 @@ impl Words for Commands {
             Step::Forward(rerun) => rerun.command("cmail"),
             Step::ForwardEach => "cmail forward".into(),
             Step::VerifyInbox => "cmail forward or cmail setup".into(),
+            Step::Migrate => "cmail config migrate".into(),
+            Step::DefaultDomain => "run cmail domains default DOMAIN".into(),
             Step::Give(Input::Domain) => "pass --domain for another domain".into(),
             Step::Give(Input::Message) => "pass MESSAGE or pipe text to --stdin".into(),
             Step::Give(Input::Recipient) => "pass --to EMAIL".into(),

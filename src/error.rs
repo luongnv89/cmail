@@ -103,6 +103,10 @@ pub enum Step {
     ForwardEach,
     /// Registering an inbox so that Cloudflare can verify it.
     VerifyInbox,
+    /// Changing the configuration files to the split layout.
+    Migrate,
+    /// Choosing the default domain in domains.json. A verb phrase, like [`Step::Give`].
+    DefaultDomain,
     /// Giving an input another value. Unlike the others it is a verb phrase: `pass --to EMAIL`.
     Give(Input),
 }
