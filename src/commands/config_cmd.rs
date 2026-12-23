@@ -80,24 +80,32 @@ pub fn migrate(ctx: &Context<'_>, ui: &Ui, default: &Path, dry_run: bool, yes: b
     ui.print(&format!(
         "The old files are in {backup}. They hold your tokens: delete them once you no longer need them."
     ));
-    if let Some(files) = &done.restore {
-        let path = |path: &Path| quoted(&path.display().to_string());
-        // Moved, not deleted: domains.json can have domains and settings by then that no copy has.
-        let kept =
-            |file: &Path| done.backup.join(if file == default { "env-with-domains-json" } else { "domains.json" });
-        let moves: Vec<String> = files.iter().map(|file| format!("mv {} {}", path(file), path(&kept(file)))).collect();
-        let mut command = moves.join(" && ");
-        // One by one, because cp -R refuses to copy to a domains/ that is a link.
-        if done.backup.join(".env").exists() {
-            command += &format!(" && cp {} {env}", path(&done.backup.join(".env")), env = path(default));
-        }
-        let own = done.backup.join("domains");
-        if std::fs::read_dir(&own).is_ok_and(|mut files| files.next().is_some()) {
-            command += &format!(" && cp {}/*.env {}", path(&own), path(&default.with_file_name("domains")));
-        }
-        ui.print(&format!("To go back to cmail 0.8.0, run: {command}"));
+    if done.is_whole {
+        ui.print(&format!("To go back to cmail 0.8.0, run: {}", way_back(default, &done.backup)));
     }
     Ok(())
+}
+
+/// The command that brings the files in `backup` back. The new files go there first, because they can have tokens and
+/// domains by then that nothing else has.
+fn way_back(default: &Path, backup: &Path) -> String {
+    let path = |path: &Path| quoted(&path.display().to_string());
+    let (store, own) = (default.with_file_name("domains.json"), backup.join("domains"));
+    let mut command = format!(
+        "mv {} {} && mv {} {}",
+        path(default),
+        path(&backup.join("env-with-domains-json")),
+        path(&store),
+        path(&backup.join("domains.json"))
+    );
+    // One by one, because cp -R refuses to copy to a domains/ that is a link.
+    if backup.join(".env").exists() {
+        command += &format!(" && cp {} {}", path(&backup.join(".env")), path(default));
+    }
+    if std::fs::read_dir(&own).is_ok_and(|mut files| files.next().is_some()) {
+        command += &format!(" && cp {}/*.env {}", path(&own), path(&default.with_file_name("domains")));
+    }
+    command
 }
 
 /// The path of `domains.json`; `None` for a single file.

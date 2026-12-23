@@ -80,9 +80,9 @@ pub struct Done {
     pub domains: Vec<String>,
     /// The directory with the copies, which hold tokens.
     pub backup: PathBuf,
-    /// The files that must go before the backup is copied back, to have the old layout again. `None` when the backup
-    /// has only what was removed now, or not every token.
-    pub restore: Option<Vec<PathBuf>>,
+    /// Whether the backup has all of the old layout, so that it can be copied back. Else it has only what was removed
+    /// now.
+    pub is_whole: bool,
 }
 
 /// Whether `default` and `domains/` beside it are in the old layout, with something to migrate.
@@ -569,16 +569,12 @@ impl Plan {
             after()?;
         }
         let store = Store::read(&path)?;
-        let restore = (is_whole(&backup) && self.is_every_token_in(&backup)).then(|| {
-            let had_env = config::exists_or_link(&backup.join(".env"));
-            [path].into_iter().chain((!had_env).then(|| self.env.clone())).collect()
-        });
         Ok(Done {
             moved: self.switch.as_ref().map(|switch| switch.domains.len()),
             default_domain: store.default_domain().unwrap_or_default(),
             domains: store.domains().map(String::from).collect(),
+            is_whole: is_whole(&backup),
             backup,
-            restore,
         })
     }
 
@@ -654,8 +650,7 @@ impl Plan {
         backups.into_iter().rev().find(|backup| !self.is_empty() && fits(backup))
     }
 
-    /// Whether each token in `.env` is in a file in `backup`, whatever its key is there, so that none is lost when the
-    /// backup is copied back.
+    /// Whether each token in `.env` is in a file in `backup`, whatever its key is there. One that is not was set since.
     fn is_every_token_in(&self, backup: &Path) -> bool {
         let env = backup.join(".env");
         let own = domains::own_names(&env).unwrap_or_default();
@@ -671,7 +666,8 @@ impl Plan {
     /// Whether `backup` has every file in `domains/` as it is now, and what is in `.env`.
     fn is_in(&self, backup: &Path) -> bool {
         let same = |own: &Old| config::read_private(&self.copy_path(backup, own)).is_ok_and(|bytes| bytes == own.bytes);
-        if !self.own.iter().all(same) {
+        // One that was copied back has the files that it replaced, which the next way back would overwrite.
+        if !self.own.iter().all(same) || config::exists_or_link(&backup.join("domains.json")) {
             return false;
         }
         let none = Old { path: self.env.clone(), domain: String::new(), bytes: Vec::new(), saved: Vec::new() };
@@ -882,8 +878,7 @@ mod tests {
                 );
                 if !next.is_empty() {
                     let done = next.apply(None, &mut || Ok(())).ok().unwrap();
-                    let env_was_there = original.contains_key(Path::new(".env"));
-                    assert_eq!(done.restore.unwrap().len(), if env_was_there { 1 } else { 2 });
+                    assert!(done.is_whole);
                     assert_eq!(backups(&env), [done.backup], "{stops}");
                 }
                 assert_eq!(tree(directory.path()), after, "{stops}");
@@ -923,8 +918,7 @@ mod tests {
             .lines("", "")
             .contains(&"  domains/later.net.env, because later.net is not in domains.json and uses it".into()));
         let done = plan.apply(None, &mut || Ok(())).ok().unwrap();
-        // The new tokens are only in .env, so it does not say how to replace that.
-        assert_eq!((done.moved, done.restore), (None, None));
+        assert_eq!((done.moved, done.is_whole), (None, true));
         assert!(used(&env, "b.org").contains(&"DEST_EMAIL=new@example.net".to_string()));
         let saved = config::read_file(&env).unwrap();
         assert_eq!(["GDDY_PAT", "CF_SENDING_TOKEN"].map(|key| config::value_of(&saved, key)), ["new", "changed"]);
@@ -947,7 +941,7 @@ mod tests {
         write(&env, &file("a.com", ["one", "", ""]));
         write(&config::domain_path(&env, "a.com").unwrap(), "not a configuration");
         let done = migrate(&env);
-        assert_eq!((done.moved, done.restore), (None, None));
+        assert_eq!((done.moved, done.is_whole), (None, false));
         assert_eq!(fs::read_to_string(done.backup.join("domains/a.com.env")).unwrap(), "not a configuration");
         assert_eq!(tree(directory.path()).into_keys().collect::<Vec<_>>(), [".env", "domains.json"].map(PathBuf::from));
         assert_eq!(used(&env, "a.com")[5], "CLOUDFLARE_API_TOKEN=one");
@@ -957,21 +951,21 @@ mod tests {
     fn a_backup_of_leftovers_is_never_offered_to_restore_the_old_layout() {
         let (_directory, env) = old_layout(&mixed());
         let first = migrate(&env);
-        assert!(first.restore.is_some());
+        assert!(first.is_whole);
         // An old cmail saves a setting in .env, again after it was cleaned.
         let leave = || write(&env, &format!("{}DEST_EMAIL=new@example.net\n", fs::read_to_string(&env).unwrap()));
         leave();
         let second = migrate(&env);
         leave();
         let third = migrate(&env);
-        assert_eq!((second.restore, third.restore), (None, None));
+        assert_eq!((second.is_whole, third.is_whole), (false, false));
         assert_eq!(second.backup, third.backup);
         assert_ne!(first.backup, second.backup);
         // A run that stops once it has made such a backup.
         write(&config::domain_path(&env, "b.org").unwrap(), "DEST_EMAIL=old@example.net\n");
         assert!(plan(&env).unwrap().apply(None, &mut || die("stopped")).is_err());
         assert_eq!(backups(&env).len(), 3);
-        assert_eq!(migrate(&env).restore, None);
+        assert!(!migrate(&env).is_whole);
         assert_eq!(backups(&env).len(), 3);
         // Nor is it one for the old layout.
         fs::remove_file(env.with_file_name("domains.json")).unwrap();

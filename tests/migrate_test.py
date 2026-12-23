@@ -283,6 +283,9 @@ class Migrate(unittest.TestCase):
                                 env={**self.env, 'PATH': f"{self.home}:{self.env['PATH']}"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def go_back(self, out):
+        self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1])
+
     def test_the_printed_command_brings_the_old_files_back(self):
         for files in ({'env': self.MAIN, 'example_org': self.ORG, 'example_net': self.NET}, {'example_org': self.ORG}):
             with self.subTest(files=list(files)):
@@ -295,22 +298,36 @@ class Migrate(unittest.TestCase):
                 self.assertIn(f'The old files are in {backup}. They hold your tokens', out)
                 self.assertEqual({oct(p.stat().st_mode & 0o777) for p in (backup, backup / 'domains')}, {'0o700'})
                 self.assertEqual(self.tree(backup), old)
-                self.run_cmail('domains', 'add', 'example.edu')
-                new = self.tree()
-                self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1])
+                self.go_back(out)
                 self.assertEqual(self.tree(), old)
-                # The new files are not lost: no copy has the domain that was added.
-                moved = self.tree(backup)
-                self.assertEqual(moved['domains.json'], new['domains.json'])
-                if 'env' not in files:
-                    self.assertEqual(moved['env-with-domains-json'], new['.env'])
         # domains/ can be a link to another directory.
         (self.directory / 'domains').rename(self.home / 'elsewhere')
         (self.directory / 'domains').symlink_to(self.home / 'elsewhere')
         out, _ = self.migrate('--yes')
         self.assertFalse(self.own('example.org').exists())
-        self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1])
+        self.go_back(out)
         self.assertEqual((self.own('example.org').read_text(), self.store.exists()), (self.ORG, False))
+
+    def test_the_way_back_loses_nothing_that_was_changed_since(self):
+        self.old_layout()
+        old = self.tree()
+        kept = []
+        for number in ('1', '2'):
+            out, _ = self.migrate('--yes')
+            self.run_cmail('domains', 'add', f'new{number}.example.edu')
+            for args in ((), ('--domain', 'example.org', '--name', 'own')):
+                token = self.home / 'token'
+                token.write_text(f'token-new-{number}{len(args)}')
+                with token.open() as stdin:
+                    self.run_cmail('config', 'set', 'CLOUDFLARE_API_TOKEN', '--stdin', *args, stdin=stdin)
+            kept += [f'new{number}.example.edu', f'token-new-{number}0', f'token-new-{number}4']
+            self.go_back(out)
+            self.assertEqual(self.tree(), old)
+            # The next migration does not use the same backup, so the second way back keeps these too.
+            copies = ''.join(body for backup in self.backups() for body, _ in self.tree(backup).values())
+            for text in kept:
+                self.assertIn(text, copies)
+        self.assertEqual(len(self.backups()), 2)
 
     def stderr_terminal(self, *args, code=0):
         """What a command prints on stderr when that is a terminal."""
