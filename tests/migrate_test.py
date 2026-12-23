@@ -276,6 +276,65 @@ class Migrate(unittest.TestCase):
         self.shell(command)
         self.assertIn('example.edu', self.store.read_text())
 
+    def old_paths(self, domain):
+        """Each way in which a script can name the file that a domain had: the options and the environment."""
+        old = str(self.own(domain))
+        return (('--config', old), {}), ((), {'CMAIL_CONFIG': old}), ((), {'ENV_FILE': old})
+
+    def test_config_set_through_an_old_path_changes_only_that_domain(self):
+        self.old_layout()
+        self.migrate('--yes')
+        tokens = self.main.read_bytes()
+        expected = json.loads(self.store.read_text())
+        for number, (options, env) in enumerate(self.old_paths('example.org')):
+            with self.subTest(options=options, env=env):
+                self.run_cmail('config', 'set', 'NOTIFY_FROM', f'cron{number}', *options, env=env)
+                expected['domains']['example.org']['notify_from'] = f'cron{number}'
+                self.assertEqual(json.loads(self.store.read_text()), expected)
+        self.assertEqual(self.main.read_bytes(), tokens)
+        self.assertEqual(set(self.tree()), {'.env', 'domains.json'})  # the old file is not created again
+
+    def test_the_old_path_of_a_removed_domain_fails_and_names_it(self):
+        self.old_layout()
+        self.migrate('--yes')
+        self.run_cmail('domains', 'remove', 'example.org', '--yes')
+        before = self.tree()
+        command = f"cmail --config '{self.main}' --domain example.org setup"
+        message = f'{self.own("example.org")} does not exist, and example.org is not in domains.json — to add it, run {command}'
+        for options, env in self.old_paths('example.org'):
+            for args in (('notify', 'done'), ('list',), ('status',), (), ('forward', 'hello', '--destination', 'me@example.net'),
+                         ('send-as',), ('sending', 'enable', '--dry-run'), ('config', 'show'), ('config', 'set', 'NOTIFY_FROM', 'x'),
+                         ('list', '--domain', 'example.org')):
+                with self.subTest(args=args, options=options, env=env):
+                    out, err = self.run_cmail(*args, *options, env=env, code=3)
+                    self.assertEqual(out, '')
+                    self.assertIn(message, ' '.join(err.split()))
+            # These show it among their checks, and never suggest to create the old file again.
+            for args in (('doctor', '--offline'), ('config', 'check')):
+                with self.subTest(args=args, options=options, env=env):
+                    out, err = self.run_cmail(*args, *options, '--format', 'json', env=env, code=3)
+                    self.assertEqual(json.loads(out)['data']['checks'][0]['state'], 'fail')
+                    self.assertNotIn('config init', out + err)
+                    self.assertIn(message, ' '.join(err.split()))
+            # An exported domain does not replace the file that these need.
+            for args in (('config', 'set', 'NOTIFY_FROM', 'x'), ('doctor', '--offline'), ('list',)):
+                with self.subTest(args=args, options=options, env=env, exported='DOMAIN'):
+                    _, err = self.run_cmail(*args, *options, env={**env, 'DOMAIN': 'example.org'}, code=3)
+                    self.assertIn(message, ' '.join(err.split()))
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(self.auth.exists())  # and Cloudflare is never asked
+        # These need only a domain and a token, so without a file they work with both given, as in 0.8.0.
+        for given, env in ((('--domain', 'example.org'), {}), ((), {'DOMAIN': 'example.org'})):
+            with self.subTest(given=given, env=env):
+                self.run_cmail('list', '--config', self.own('example.org'), *given, env={**env, 'CLOUDFLARE_API_TOKEN': 'token-env'}, code=1)
+                self.assertTrue(self.auth.exists())  # the fixture knows no zone, but it was asked
+                self.auth.unlink()
+        # The other old paths still work, and the printed command is for domains.json, also where a variable names the old path.
+        self.assertIn('me@example.net', self.run_cmail('config', 'show', '--config', self.own('example.net'))[0])
+        self.env['CMAIL_CONFIG'] = str(self.own('example.org'))
+        self.assertIn(f'example.org is not in {self.store} yet; setup adds it', self.shell(
+            f'{command} --dry-run --destination me@example.org --addresses hello', stops=True))
+
     def shell(self, command, stops=False, program='/bin/sh'):
         """Paste a printed command in a shell, where it works unless it `stops`, and return what it says on stderr."""
         (self.home / 'cmail').unlink(missing_ok=True)

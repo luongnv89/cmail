@@ -196,18 +196,47 @@ fn domain_file(command: Option<&Command>, domain: &str) -> PathBuf {
     home
 }
 
-/// Refuse a command that needs the settings of a domain that has no file.
-fn require_file(ui: &Ui, command: &Command, source: &Source, chosen: bool) -> Result<()> {
-    let needed = matches!(
+/// Whether the command does nothing without the settings of a domain.
+fn needs_settings(command: &Command) -> bool {
+    matches!(
         command,
         Command::SendAs
             | Command::Sending { .. }
             | Command::Notify(_)
             | Command::Config { command: Some(ConfigCommand::Show | ConfigCommand::Check | ConfigCommand::Set { .. }) }
-    );
+    )
+}
+
+/// Refuse the path of the file that a domain had, once the domain is not in domains.json either. A script can
+/// name it long after the domain was removed, so the error says which domain that was. `option` is the file
+/// given with --config.
+fn refuse_removed(ui: &Ui, command: Option<&Command>, source: &Source, option: Option<&str>) -> Result<()> {
+    let Some((env, domain)) = config::removed_domain(&source.path) else { return Ok(()) };
+    let given = source.domain.is_some();
+    let exported = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    // A run that finds everything it needs in the environment and the options needs no file.
+    let refused = match command {
+        None | Some(Command::List | Command::Status | Command::Forward(_)) => {
+            !exported("CLOUDFLARE_API_TOKEN") || !(given || exported("DOMAIN"))
+        }
+        Some(Command::Doctor { .. } | Command::Config { command: Some(ConfigCommand::Set { .. }) }) => true,
+        Some(command) => needs_settings(command) && (given || !exported("DOMAIN")),
+    };
+    if !refused {
+        return Ok(());
+    }
+    let problem =
+        Problem::new(format!("{} does not exist, and {domain} is not in domains.json", source.path.display()));
+    let add = format!("--domain {domain} setup");
+    let program = shared_name(option, &Place::Split { env, domain: Some(domain) });
+    config_error(problem.next(" — ", format!("to add it, run {}", ui.whole(&format!("{program} {add}")))))
+}
+
+/// Refuse a command that needs the settings of a domain that has no file.
+fn require_file(ui: &Ui, command: &Command, source: &Source, chosen: bool) -> Result<()> {
     match (&source.domain, source.place()) {
         (Some(domain), Ok(Place::File(path)))
-            if needed && config::is_own_file(&path) && !config::exists_or_link(&path) =>
+            if needs_settings(command) && config::is_own_file(&path) && !config::exists_or_link(&path) =>
         {
             let domain = domain.to_ascii_lowercase();
             let problem = Problem::new(format!("{domain} has no configuration file"));
@@ -380,11 +409,15 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Sourc
 
 fn run(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source, domain: Result<()>) -> Result<()> {
     let command = invocation.cli.command.as_ref();
-    let chosen = config::is_chosen(invocation.cli.global.config.as_deref());
-    command.map_or(Ok(()), |command| require_file(ui, command, &path, chosen))?;
+    let option = invocation.cli.global.config.as_deref();
+    let chosen = config::is_chosen(option);
+    let mut domain = domain.and_then(|()| refuse_removed(ui, command, &path, option));
+    if let (Ok(()), Some(command)) = (&domain, command) {
+        require_file(ui, command, &path, chosen)?;
+    }
     warn_exported(ui, command, &path);
     warn_ignored(ui, command, &path);
-    let mut domain = domain.and_then(|()| require_record(command, &path));
+    domain = domain.and_then(|()| require_record(command, &path));
     // These two show the reason among their checks.
     if !matches!(command, Some(Command::Doctor { .. } | Command::Config { command: Some(ConfigCommand::Check) })) {
         std::mem::replace(&mut domain, Ok(()))?;

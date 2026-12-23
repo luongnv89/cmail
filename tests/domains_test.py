@@ -1364,7 +1364,7 @@ class Domains(unittest.TestCase):
         self.private(env, 'CLOUDFLARE_API_TOKEN=token-shared\n')
         self.store('example.net', path=store)
         self.assertEqual(self.cmail('config', 'path', '--config', old)[0], f'{old}\n')
-        self.assertIn('are required', self.cmail('list', '--config', old, code=3)[1])
+        self.assertIn('example.org is not in domains.json', ' '.join(self.cmail('list', '--config', old, code=3)[1].split()))
 
     def test_settings_left_in_a_split_env_are_ignored_and_named_once(self):
         self.private(self.default, 'DOMAIN=example.com\nDEST_EMAIL=not-an-email\nNOTIFY_FROM=\nDRY_RUN=1\nCLOUDFLARE_API_TOKEN=token-com\n')

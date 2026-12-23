@@ -21,7 +21,10 @@ pub fn doctor(
     let registrar = std::env::var("REGISTRAR").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| "manual".into());
     let place = source.place();
     let exists = place.as_ref().map_or(true, |place| config::exists_or_link(place.path()));
-    let config = exists.then(|| domain.and_then(|()| Config::read(source.path.clone(), &source.overrides())));
+    // The file of a domain that was removed is missing too, but creating it again is not what to do next.
+    let removed = domain.is_err() && matches!(place, Ok(Place::File(_)));
+    let config =
+        (exists || removed).then(|| domain.and_then(|()| Config::read(source.path.clone(), &source.overrides())));
     let report = checks(ctx, config, &registrar, offline)?;
     let mut rows: Vec<Check> = Vec::new();
     for row in &report.rows {
