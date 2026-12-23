@@ -10,13 +10,14 @@
 //! a program can refuse in between (the command line does, without a terminal).
 
 use crate::cloudflare::{
-    codes_text, nonempty_str, sending_hint, setup_first, warn_transport, ApiError, Cf, Failure, ListError,
+    codes_text, nonempty_str, sending_hint, setup_first, stop, warn_transport, ApiError, Cf, Failure, ListError,
 };
-use crate::config::{Config, Source};
+use crate::config::{Config, Source, TokenChoice};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::output::{check, Check};
 use crate::program::Program;
+use crate::setup::{save_new_token, warn_if_exported};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,13 @@ enum Outcome {
     Reject,
     /// No record and the user must add `p=none` by hand first.
     AddNone,
+}
+
+/// A request that Cloudflare refused while DOMAIN is not onboarded; nothing was printed about it yet.
+struct Refused {
+    method: &'static str,
+    path: String,
+    error: ApiError,
 }
 
 /// `cmail sending enable` with its configuration loaded; nothing has been sent or saved yet.
@@ -108,51 +116,16 @@ impl Enable {
             return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
         if config.get("CF_SENDING_TOKEN").is_empty() {
-            ensure_token(ctx, &mut config, &domain, &zone, &cmail).map_err(|error| add_domain_first(error, &config))?;
+            ensure_token(ctx, &mut config, &domain, &zone, &cmail, TokenChoice::Ask)
+                .map_err(|error| add_domain_first(error, &config))?;
         }
-        let mut cf = Cf::sending(&config)?;
-        cf.set_cmail(&cmail);
-        ctx.step(&format!("Cloudflare Email Sending: {domain}"));
-        let entries = list_before_write(ctx, &cf, &zone)?;
-        if find(&entries, &domain).map_err(unchanged)?.is_some_and(|(_, enabled)| enabled) {
-            ctx.result(format!("sending already enabled for {domain}"));
-            return Ok(());
+        let (mut dmarc, mut approved) = (self.dmarc, None);
+        loop {
+            let mut cf = Cf::sending(&config)?; // again after a refusal, as the token may be another one
+            cf.set_cmail(&cmail);
+            let Some(refused) = enable(ctx, &cf, &zone, &domain, &mut dmarc, &mut approved)? else { return Ok(()) };
+            after_refusal(ctx, &mut config, &cf, &zone, refused)?;
         }
-        // The spike's order: the records Cloudflare adds first, then the DMARC decision.
-        ctx.text(&records_preview(&domain));
-        let state = lookup_dmarc(ctx, &domain)?;
-        let mut outcome = match (&state, self.dmarc) {
-            (DmarcState::Present { .. }, _) => Outcome::Keep,
-            (DmarcState::Missing, Dmarc::Reject) => Outcome::Reject,
-            (DmarcState::Missing, Dmarc::Monitor) => Outcome::AddNone,
-            (DmarcState::Missing, Dmarc::Auto) => {
-                ctx.warn(format!("_dmarc.{domain} has no DMARC record"));
-                if ctx
-                    .prompts
-                    .confirm(&format!("Do you send as @{domain} from Gmail ({cmail} send-as) or any other service?"))
-                {
-                    Outcome::AddNone
-                } else {
-                    Outcome::Reject
-                }
-            }
-        };
-        ctx.text(&dmarc_preview(&domain, &state, outcome));
-        if outcome == Outcome::AddNone {
-            ctx.text(&none_instructions(&domain));
-            wait_for_dmarc(ctx, &domain)?;
-            outcome = Outcome::Keep;
-            ctx.done(&format!("_dmarc.{domain} found — Cloudflare keeps an existing DMARC record unchanged"));
-        }
-        let question = if outcome == Outcome::Reject {
-            format!("Onboard {domain} to Cloudflare Email Sending (Cloudflare adds v=DMARC1; p=reject;)?")
-        } else {
-            format!("Onboard {domain} to Cloudflare Email Sending?")
-        };
-        if !ctx.prompts.confirm(&question) {
-            return die(format!("cancelled — nothing was changed; {domain} is not onboarded for sending"));
-        }
-        onboard(ctx, &cf, &zone, &domain)
     }
 
     /// Read-only plan: no token flow, writes, prompts, browser or waits. Missing settings
@@ -198,7 +171,10 @@ impl Enable {
         } else {
             let mut cf = Cf::sending(config)?;
             cf.set_cmail(cmail);
-            let entries = list_before_write(ctx, &cf, zone)?;
+            let entries = match list_before_write(ctx, &cf, zone)? {
+                Ok(entries) => entries,
+                Err(Refused { method, path, error }) => return cf.fail(ctx, method, &path, error),
+            };
             let state = find(&entries, domain).map_err(unchanged)?.map(|(_, enabled)| enabled);
             enabled = Some(state == Some(true));
             if state == Some(true) {
@@ -289,9 +265,114 @@ pub(crate) fn add_domain_first(error: Error, config: &Config) -> Error {
     }
 }
 
+/// Onboard DOMAIN with the token of `cf`, or hand back what Cloudflare refused. `dmarc` and `approved` keep the
+/// user's answers, so that another try asks only about what is new.
+fn enable(
+    ctx: &Context<'_>,
+    cf: &Cf,
+    zone: &str,
+    domain: &str,
+    dmarc: &mut Dmarc,
+    approved: &mut Option<String>,
+) -> Result<Option<Refused>> {
+    ctx.step(&format!("Cloudflare Email Sending: {domain}"));
+    let entries = match list_before_write(ctx, cf, zone)? {
+        Ok(entries) => entries,
+        Err(refused) => return Ok(Some(refused)),
+    };
+    if find(&entries, domain).map_err(unchanged)?.is_some_and(|(_, enabled)| enabled) {
+        ctx.result(format!("sending already enabled for {domain}"));
+        return Ok(None);
+    }
+    // The spike's order: the records Cloudflare adds first, then the DMARC decision.
+    ctx.text(&records_preview(domain));
+    let state = lookup_dmarc(ctx, domain)?;
+    let mut outcome = match (&state, *dmarc) {
+        (DmarcState::Present { .. }, _) => Outcome::Keep,
+        (DmarcState::Missing, Dmarc::Reject) => Outcome::Reject,
+        (DmarcState::Missing, Dmarc::Monitor) => Outcome::AddNone,
+        (DmarcState::Missing, Dmarc::Auto) => {
+            ctx.warn(format!("_dmarc.{domain} has no DMARC record"));
+            let cmail = cf.cmail();
+            if ctx
+                .prompts
+                .confirm(&format!("Do you send as @{domain} from Gmail ({cmail} send-as) or any other service?"))
+            {
+                *dmarc = Dmarc::Monitor;
+                Outcome::AddNone
+            } else {
+                *dmarc = Dmarc::Reject;
+                Outcome::Reject
+            }
+        }
+    };
+    ctx.text(&dmarc_preview(domain, &state, outcome));
+    if outcome == Outcome::AddNone {
+        ctx.text(&none_instructions(domain));
+        wait_for_dmarc(ctx, domain)?;
+        outcome = Outcome::Keep;
+        ctx.done(&format!("_dmarc.{domain} found — Cloudflare keeps an existing DMARC record unchanged"));
+    }
+    let question = if outcome == Outcome::Reject {
+        format!("Onboard {domain} to Cloudflare Email Sending (Cloudflare adds v=DMARC1; p=reject;)?")
+    } else {
+        format!("Onboard {domain} to Cloudflare Email Sending?")
+    };
+    if approved.as_ref() != Some(&question) {
+        if !ctx.prompts.confirm(&question) {
+            return die(format!("cancelled — nothing was changed; {domain} is not onboarded for sending"));
+        }
+        *approved = Some(question);
+    }
+    onboard(ctx, cf, zone, domain)
+}
+
+/// Explain what Cloudflare refused, and return only when it is worth another try: the user gave the token more
+/// access, or another token is saved. Only beside `domains.json` can a domain have a token of its own.
+fn after_refusal(ctx: &Context<'_>, config: &mut Config, cf: &Cf, zone: &str, refused: Refused) -> Result<()> {
+    let Refused { method, path, error } = refused;
+    cf.explain(ctx, method, &path, &error);
+    let key = match config.token_key("CF_SENDING_TOKEN") {
+        Some(key) if error.token_may_fix() && !config.is_unconfigured() => key,
+        _ => return stop(method, &path, error),
+    };
+    let domain = config.get("DOMAIN").to_string();
+    // Also if the saved one is the same: the next command would use the exported one again, not a new one.
+    if std::env::var_os("CF_SENDING_TOKEN").is_some_and(|exported| !exported.is_empty()) {
+        ctx.warn(format!(
+            "this run used the exported CF_SENDING_TOKEN, which goes before {key} in .env: unset it, or replace it with a token that has access to {domain}"
+        ));
+        return stop(method, &path, error);
+    }
+    ctx.warn(format!(
+        "to give {key} access to {domain}, edit the token at https://dash.cloudflare.com/profile/api-tokens; the token itself stays the same"
+    ));
+    let options = [
+        format!("Check again, after giving the token access to {domain}"),
+        format!("Use another token for {domain} only"),
+    ];
+    let question = format!("Cloudflare refused {key} for {domain}. What do you want to do?");
+    let chosen = ctx.prompts.choose(&question, &options);
+    ctx.check()?;
+    match chosen {
+        Some(0) => Ok(()),
+        Some(1) => ensure_token(ctx, config, &domain, zone, cf.cmail(), TokenChoice::Own),
+        _ => unanswered(ctx, "no choice was made", &domain),
+    }
+}
+
+/// Stop at a question of [`after_refusal`] that got no answer. It never suggests to set the token, which could be
+/// the one that other domains use.
+fn unanswered<T>(ctx: &Context<'_>, what: &str, domain: &str) -> Result<T> {
+    ctx.check()?;
+    die(Problem::new(format!("{what}, so nothing was changed at Cloudflare")).next(" — ", "run ").step(Step::AnswerSending).and(
+        format!(" and choose: check again after giving the token access to {domain}, or use another token for {domain} only"),
+    ))
+}
+
 /// POST once, then trust only the read-back: an error counts as success only when
-/// Cloudflare then lists DOMAIN with `enabled: true`.
-fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
+/// Cloudflare then lists DOMAIN with `enabled: true`. Otherwise the refused POST is handed back.
+fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<Option<Refused>> {
     let path = format!("/zones/{zone}/email/sending/subdomains");
     let posted = cf.call(ctx, "POST", &path, Some(&json!({"name": domain})), None)?;
     // From here on the write may have happened: every failure says so, with the POST's own answer.
@@ -299,7 +380,7 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
     let found = find(&entries, domain).map_err(|reason| Error::Fail(unconfirmed(&reason, &posted)))?;
     if let Err(error) = posted {
         if !found.is_some_and(|(_, enabled)| enabled) {
-            return cf.fail(ctx, "POST", &path, error);
+            return Ok(Some(Refused { method: "POST", path, error }));
         }
         ctx.note(format!(
             "Cloudflare answered HTTP {} to the request, but {domain} now reads back as enabled",
@@ -342,7 +423,7 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<()> {
         "DNS can take 5–15 minutes to take effect; then test with {} notify --subject \"cmail test\" \"it works\"",
         cf.cmail()
     ));
-    Ok(())
+    Ok(None)
 }
 
 /// A malformed answer before the POST.
@@ -367,11 +448,14 @@ fn unconfirmed(reason: &str, posted: &std::result::Result<Value, ApiError>) -> P
     }
 }
 
-/// The subdomain list before any write: a failure prints its usual hint and changes nothing.
-fn list_before_write(ctx: &Context<'_>, cf: &Cf, zone: &str) -> Result<Vec<Value>> {
+/// The subdomain list before any write. What Cloudflare refused is handed back; any other failure prints its usual
+/// hint and stops. Nothing was changed.
+fn list_before_write(ctx: &Context<'_>, cf: &Cf, zone: &str) -> Result<std::result::Result<Vec<Value>, Refused>> {
     match cf.sending_subdomains(ctx, zone) {
-        Ok(entries) => Ok(entries),
-        Err(ListError::Failed { path, failure: Failure::Api(error) }) => cf.fail(ctx, "GET", &path, error),
+        Ok(entries) => Ok(Ok(entries)),
+        Err(ListError::Failed { path, failure: Failure::Api(error) }) => {
+            Ok(Err(Refused { method: "GET", path, error }))
+        }
         Err(ListError::Failed { path, failure: Failure::Transport(kind) }) => {
             warn_transport(ctx, "GET");
             die(format!("Cloudflare request failed: GET {path} ({kind})"))
@@ -685,8 +769,16 @@ fn policy(record: &str) -> Option<String> {
 }
 
 /// Guided creation of the sending-only token. A candidate is accepted only after the
-/// subdomain list answers with it; nothing else uses it before then.
-fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str, cmail: &Program) -> Result<()> {
+/// subdomain list answers with it; nothing else uses it before then. Beside `domains.json`, `choice` says what to do
+/// with the token that the domain uses already: `Own` keeps it, after Cloudflare refused it for this domain.
+fn ensure_token(
+    ctx: &Context<'_>,
+    config: &mut Config,
+    domain: &str,
+    zone: &str,
+    cmail: &Program,
+    choice: TokenChoice,
+) -> Result<()> {
     ctx.step("Cloudflare sending token");
     ctx.text(&format!(
         "Email Sending needs its own Cloudflare API token, separate from CLOUDFLARE_API_TOKEN
@@ -706,7 +798,11 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
     ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
     let path = format!("/zones/{zone}/email/sending/subdomains?per_page=50&page=1");
     loop {
-        let Some(pasted) = ctx.prompts.ask("paste Cloudflare sending token", true) else {
+        let pasted = ctx.prompts.ask("paste Cloudflare sending token", true);
+        if choice == TokenChoice::Own && pasted.as_deref().unwrap_or_default().is_empty() {
+            return unanswered(ctx, "no other token was given", domain);
+        }
+        let Some(pasted) = pasted else {
             return die(Problem::new("no token input")
                 .next(" — ", "run ")
                 .step(Step::AnswerSending)
@@ -727,8 +823,19 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, domain: &str, zone: &str
         cf.set_cmail(cmail);
         match cf.call(ctx, "GET", &path, None, None)? {
             Ok(_) => {
-                config.set("CF_SENDING_TOKEN", &pasted)?;
-                ctx.done("sending token verified and saved to your config");
+                if config.token_key("CF_SENDING_TOKEN").is_none() {
+                    config.set("CF_SENDING_TOKEN", &pasted)?;
+                    ctx.done("sending token verified and saved to your config");
+                    return Ok(());
+                }
+                ctx.check()?;
+                let key = save_new_token(ctx, config, "CF_SENDING_TOKEN", &pasted, choice)?;
+                if key == "CF_SENDING_TOKEN" {
+                    ctx.done("sending token verified and saved to your config");
+                } else {
+                    ctx.done(&format!("sending token verified and saved to .env as {key}"));
+                }
+                warn_if_exported(ctx, "CF_SENDING_TOKEN", &pasted, &key);
                 return Ok(());
             }
             Err(error) if error.status == 401 || error.status == 403 => {
