@@ -137,7 +137,8 @@ the `gddy` CLI:
   field; choosing writes no file. While the choice runs, the form says it is off
   until the domain choice ends, and the stop button reads **Cancel choosing the
   domain**, not Cancel setup. `GDDY_ENV` and `GDDY_PAT` come from the app's
-  own file (`GDDY_ENV` defaults to `prod`).
+  own file (`GDDY_ENV` defaults to `prod`). If they change before you press
+  **Start setup**, the app asks you to choose the domain again.
 - **Start setup** then runs the nine steps with GoDaddy as the registrar. Before
   it changes the nameservers, it shows the current ones and Cloudflare's, and
   asks; **No** changes nothing at GoDaddy.

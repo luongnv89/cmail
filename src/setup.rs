@@ -125,8 +125,8 @@ impl Setup {
         let mut config = Config::load(self.path, &self.overrides).map_err(Stopped::Unreadable)?;
         config.hold(fresh)?;
         let given = &self.overrides;
-        // The GoDaddy environment and token the domain was chosen with are saved so this file agrees
-        // with the file it was chosen from on every later run too.
+        // The GoDaddy environment and token the domain was chosen with are saved so a single file agrees
+        // with the file it was chosen from on every later run too. A shared token stays as it is.
         let godaddy_env = given.godaddy_env.as_ref().filter(|env| !env.is_empty());
         for (key, value) in [
             ("REGISTRAR", given.registrar.as_ref()),

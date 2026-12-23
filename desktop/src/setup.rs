@@ -16,7 +16,7 @@
 //! the registrar of its file.
 
 use crate::addresses::program;
-use crate::godaddy::{self, CHOOSE};
+use crate::godaddy::{self, Account, Chosen, CHOOSE};
 use crate::runner::{describe, describe_with, AppWords, Message, Operation, Workers};
 use cmail::config::{self, Config, Overrides};
 use cmail::context::Context;
@@ -122,7 +122,7 @@ enum Outcome {
     /// Nothing was started or changed.
     Failed(String),
     /// The GoDaddy domain chosen, now in the form.
-    Chosen(String),
+    Chosen(Chosen),
     /// Why no GoDaddy domain was chosen.
     NotChosen(String),
 }
@@ -136,6 +136,9 @@ pub struct Wizard {
     token: String,
     /// A new domain is at GoDaddy, not at any registrar.
     godaddy: bool,
+    /// The GoDaddy domain chosen last, until setup ran. Setup uses the account it was chosen with, or asks for
+    /// the choice again when the app's file has another one by then.
+    chosen: Option<Chosen>,
     /// The file of another domain whose saved token this domain uses instead of a typed one, while the
     /// domain's own file holds none. The token is read again from it when Preview or Start is pressed,
     /// and never shown or kept in the form.
@@ -182,6 +185,7 @@ impl Default for Wizard {
             addresses: "hello".into(),
             token: String::new(),
             godaddy: false,
+            chosen: None,
             reuse: None,
             filled: false,
             running: None,
@@ -247,13 +251,15 @@ impl Wizard {
         self.asking = !dialog.is_empty();
         let Some(ended) = ended else { return false };
         let outcome = ended.unwrap_or_else(|error| Outcome::Failed(describe(&error)));
-        if let Outcome::Chosen(domain) = &outcome {
-            self.domain = domain.clone();
+        if let Outcome::Chosen(chosen) = &outcome {
+            self.domain = chosen.domain.clone();
+            self.chosen = Some(chosen.clone());
         }
         let ran = matches!(outcome, Outcome::Finished(_) | Outcome::Stopped { .. });
         if ran {
             self.token.clear(); // saved, or to be typed again
             self.reuse = None; // saved too once Cloudflare accepted it, so it is not chosen again by itself
+            self.chosen = None; // a rerun may need the token that was replaced since
         }
         self.outcome = Some(outcome);
         ran
@@ -336,15 +342,19 @@ impl Wizard {
                 ..Overrides::default()
             };
             if self.godaddy {
-                // The file choose reads, so the run uses the same GoDaddy environment and token the
-                // domain was chosen with, and saves them into this domain's file.
-                let chosen_from = Config::load(
-                    config.to_path_buf(),
-                    &Overrides { registrar: Some("godaddy".into()), ..Overrides::default() },
-                )
-                .map_err(|error| describe(&error))?;
-                overrides.godaddy_env = Some(chosen_from.get("GDDY_ENV").to_string());
-                overrides.godaddy_pat = Some(chosen_from.get("GDDY_PAT").to_string());
+                // From the file choose reads, so the run uses the same GoDaddy environment and token the
+                // domain was chosen with. When they changed since, the domain may not be in that account, and
+                // setup with the old ones would put a replaced token back.
+                let account = Account::read(config).map_err(|error| describe(&error))?;
+                let domain = self.domain.trim();
+                let chosen = self.chosen.as_ref().filter(|chosen| chosen.domain.eq_ignore_ascii_case(domain));
+                if chosen.is_some_and(|chosen| chosen.account != account) {
+                    return Err(format!(
+                        "The GoDaddy token or environment changed after {domain} was chosen. Press {CHOOSE} to choose it again."
+                    ));
+                }
+                overrides.godaddy_env = Some(account.env);
+                overrides.godaddy_pat = Some(account.pat);
             }
             overrides
         };
@@ -462,7 +472,7 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
         (None, Some(Outcome::Finished(_))) => "Setup finished".into(),
         (None, Some(Outcome::Stopped { .. })) => "Setup did not finish".into(),
         (None, Some(Outcome::Failed(_))) => "Nothing was changed".into(),
-        (None, Some(Outcome::Chosen(domain))) => format!("GoDaddy domain chosen: {domain}"),
+        (None, Some(Outcome::Chosen(chosen))) => format!("GoDaddy domain chosen: {}", chosen.domain),
         (None, Some(Outcome::NotChosen(_))) => "No GoDaddy domain chosen".into(),
         (None, None) => "Set up receiving for a domain at any registrar".into(),
     };
@@ -708,9 +718,12 @@ fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
             ui.label("To go on, run setup again on this screen: every step that is already done is skipped.");
         }
         Outcome::Failed(message) => said(ui, &format!("Not started: {message}")),
-        Outcome::Chosen(domain) => said(
+        Outcome::Chosen(chosen) => said(
             ui,
-            &format!("{domain} is in the form. Start setup sets it up, and changes its nameservers at GoDaddy once you agree."),
+            &format!(
+                "{} is in the form. Start setup sets it up, and changes its nameservers at GoDaddy once you agree.",
+                chosen.domain
+            ),
         ),
         Outcome::NotChosen(message) => said(ui, &format!("No GoDaddy domain chosen: {message}")),
     }
@@ -868,7 +881,8 @@ pub mod tests {
         assert_eq!(wizard.finished_domain(), None, "nothing has run");
         wizard.outcome = Some(Outcome::Failed("it failed".into()));
         assert_eq!(wizard.finished_domain(), None, "a failed run set up nothing");
-        wizard.outcome = Some(Outcome::Chosen("example.com".into()));
+        let account = Account { env: "prod".into(), pat: String::new() };
+        wizard.outcome = Some(Outcome::Chosen(Chosen { domain: "example.com".into(), account }));
         assert_eq!(wizard.finished_domain(), None, "a chosen domain is not set up yet");
         wizard.outcome = Some(Outcome::Finished(Summary {
             domain: "example.com".into(),

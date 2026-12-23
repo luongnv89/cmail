@@ -19,14 +19,49 @@ pub const CHOOSE: &str = "Choose GoDaddy domain";
 /// The option for a name the account does not have yet.
 pub const ANOTHER: &str = "Another name, to register";
 
+/// The GoDaddy environment and token that a choice or a setup run uses. It has no `Debug`, so the token
+/// cannot be printed.
+#[derive(Clone, PartialEq)]
+pub struct Account {
+    pub env: String,
+    pub pat: String,
+}
+
+impl Account {
+    fn of(config: &Config) -> Account {
+        Account { env: config.get("GDDY_ENV").into(), pat: config.get("GDDY_PAT").into() }
+    }
+
+    /// The one that the app's file at `config` gives now.
+    pub fn read(config: &Path) -> Result<Account> {
+        load(config).map(|config| Account::of(&config))
+    }
+}
+
+/// A domain chosen or bought at GoDaddy, and the account it was chosen with.
+#[derive(Clone)]
+pub struct Chosen {
+    pub domain: String,
+    pub account: Account,
+}
+
+fn load(config: &Path) -> Result<Config> {
+    let overrides = Overrides { registrar: Some("godaddy".into()), ..Overrides::default() };
+    Config::load(config.to_path_buf(), &overrides)
+}
+
 /// Sign in to GoDaddy, then the domain to set up: one the account has, or a new one, bought once
 /// approved. GDDY_ENV and GDDY_PAT come from the app's file at `config`, which this never changes.
-pub fn choose(ctx: &Context<'_>, config: &Path) -> Result<String> {
-    let overrides = Overrides { registrar: Some("godaddy".into()), ..Overrides::default() };
-    let config = Config::load(config.to_path_buf(), &overrides)?;
-    godaddy::ensure_auth(ctx, &config)?;
+pub fn choose(ctx: &Context<'_>, config: &Path) -> Result<Chosen> {
+    let config = load(config)?;
+    let domain = choose_domain(ctx, &config)?;
+    Ok(Chosen { domain, account: Account::of(&config) })
+}
+
+fn choose_domain(ctx: &Context<'_>, config: &Config) -> Result<String> {
+    godaddy::ensure_auth(ctx, config)?;
     ctx.check()?;
-    let owned = godaddy::owned_domains(ctx, &config)?;
+    let owned = godaddy::owned_domains(ctx, config)?;
     if owned.is_empty() {
         ctx.note("This GoDaddy account has no domains yet.");
     }
@@ -44,7 +79,7 @@ pub fn choose(ctx: &Context<'_>, config: &Path) -> Result<String> {
     if !config::domain_valid(&domain) {
         return die(format!("{typed} is not a domain name; enter one such as example.com, without https:// or a path"));
     }
-    godaddy::register_if_new(ctx, &config, &domain)?;
+    godaddy::register_if_new(ctx, config, &domain)?;
     Ok(domain)
 }
 
@@ -54,7 +89,7 @@ mod tests {
     use crate::runner::tests::done;
     use crate::runner::{Kind, Operation, Workers};
     use crate::setup::tests::{open_with, press, settle_until, shown, type_into, writes, Window};
-    use crate::setup::{CANCEL, CANCEL_CHOOSE, CONTINUE, GODADDY, START};
+    use crate::setup::{CANCEL, CANCEL_CHOOSE, CONTINUE, GODADDY, PREVIEW, START};
     use crate::tests::{tree_text, TempDir};
     use cmail::error::Error;
     use eframe::egui;
@@ -68,6 +103,7 @@ mod tests {
     /// bought. Only shell builtins: PATH has nothing on it. Nothing leaves this machine.
     const GDDY: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.log"
+printf '%s\n' "$GDDY_PAT" >> "$0.pats"
 case "$1 $2" in
   'auth status') echo '{"data":[]}' ;;
   'auth login') echo 'Opening https://sso.godaddy.example/authorize in your browser' >&2 ;;
@@ -91,6 +127,7 @@ esac
     /// instead of signing in again.
     const GDDY_REMEMBERS: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.log"
+printf '%s\n' "$GDDY_PAT" >> "$0.pats"
 case "$1 $2" in
   'auth status')
     json=
@@ -357,6 +394,107 @@ esac
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "GDDY_ENV=ote\n", "the app's file is not changed");
     }
 
+    /// The app's file with this GoDaddy token, in the split layout beside another domain, or as a single file.
+    fn with_token(directory: &TempDir, split: bool, token: &str) -> PathBuf {
+        let path = directory.config(&format!("GDDY_PAT={token}\n"));
+        if !split {
+            return path;
+        }
+        let env = path.with_file_name(".env");
+        std::fs::rename(&path, &env).unwrap();
+        let store = directory.0.join("domains.json");
+        std::fs::write(&store, r#"{"version": 1, "domains": {"other.example": {}}}"#).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+        env
+    }
+
+    /// The Setup screen with example.com chosen at GoDaddy, and the rest of the form filled in.
+    fn chosen(directory: &TempDir, config: &Path) -> (Harness<'static, Window>, PathBuf) {
+        let (mut window, gddy) = opened(directory, config);
+        std::fs::write(&gddy, GDDY_REMEMBERS).unwrap();
+        window.get_by_label(GODADDY).click();
+        window.run();
+        press(&mut window, CHOOSE);
+        reply(&mut window, "example.com");
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        (window, gddy)
+    }
+
+    /// The token that each gddy command so far got, empty for none.
+    fn tokens(gddy: &Path) -> Vec<String> {
+        let log = std::fs::read_to_string(gddy.with_extension("pats")).unwrap_or_default();
+        log.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn setup_keeps_a_shared_token_that_another_program_saves_while_it_asks() {
+        for token in ["", "chosen-pat"] {
+            let directory = TempDir::new();
+            let env = with_token(&directory, true, token);
+            let (mut window, gddy) = chosen(&directory, &env);
+            press(&mut window, START);
+            window.get_by_label(&format!("Set up example.com with {}?", env.display()));
+            std::fs::write(&env, "GDDY_PAT=replaced-pat\n").unwrap();
+            reply(&mut window, "Yes");
+            reply(&mut window, "Yes");
+            window.get_by_label("Receiving is set up");
+            assert_eq!(Config::saved(env).unwrap().get("GDDY_PAT"), "replaced-pat", "{token:?}");
+            let sent = tokens(&gddy);
+            assert!(calls(&gddy).contains(&SET.to_string()));
+            assert_eq!(sent, vec![token; calls(&gddy).len()], "chosen and set up alike");
+        }
+    }
+
+    #[test]
+    fn a_domain_is_chosen_again_when_the_account_changed_since() {
+        const CHANGED: &str = "The GoDaddy token or environment changed after example.com was chosen. Press Choose GoDaddy domain to choose it again.";
+        for split in [false, true] {
+            let directory = TempDir::new();
+            let config = with_token(&directory, split, "chosen-pat");
+            let (mut window, gddy) = chosen(&directory, &config);
+            let before = calls(&gddy).len();
+            std::fs::write(&config, "GDDY_PAT=replaced-pat\n").unwrap();
+            for button in [PREVIEW, START] {
+                press(&mut window, button);
+                window.get_by_label(CHANGED);
+                assert!(window.state().dialog.is_empty(), "nothing is asked");
+            }
+            assert_eq!(calls(&gddy).len(), before, "and nothing is sent");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), "GDDY_PAT=replaced-pat\n", "{split}");
+
+            press(&mut window, CHOOSE);
+            reply(&mut window, "example.com");
+            assert_eq!(window.query_all_by_label(CHANGED).count(), 0);
+            press(&mut window, START);
+            reply(&mut window, "Yes");
+            reply(&mut window, "Yes");
+            window.get_by_label("Receiving is set up");
+            let sent = tokens(&gddy);
+            assert!(sent[before..].iter().all(|sent| sent == "replaced-pat"), "{sent:?}");
+            assert_eq!(Config::saved(config).unwrap().get("GDDY_PAT"), "replaced-pat", "{split}");
+        }
+    }
+
+    #[test]
+    fn a_rerun_after_a_stop_uses_the_token_that_was_replaced_since() {
+        let directory = TempDir::new();
+        let env = with_token(&directory, true, "expired-pat");
+        let (mut window, gddy) = chosen(&directory, &env);
+        press(&mut window, START);
+        reply(&mut window, "Yes");
+        reply(&mut window, "No"); // to the nameserver change
+        window.get_by_label("Setup stopped");
+        let before = calls(&gddy).len();
+        std::fs::write(&env, "CLOUDFLARE_API_TOKEN=synthetic-token\nGDDY_PAT=replaced-pat\n").unwrap();
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, START);
+        reply(&mut window, "Yes");
+        reply(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        assert!(tokens(&gddy)[before..].iter().all(|sent| sent == "replaced-pat"), "{:?}", tokens(&gddy));
+    }
+
     #[test]
     fn buying_a_domain_requires_typing_its_name() {
         let directory = TempDir::new();
@@ -444,7 +582,7 @@ esac
         let config = directory.0.join("config.env");
         let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| {
             released.recv().unwrap();
-            choose(ctx, &config)
+            choose(ctx, &config).map(|chosen| chosen.domain)
         });
         operation.stop_waiting();
         release.send(()).unwrap();
@@ -466,7 +604,9 @@ esac
             "'auth login') echo 'Opening https://sso.godaddy.example/authorize in your browser' >&2; /bin/sleep 30 ;;",
         );
         let config = directory.0.join("config.env");
-        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| choose(ctx, &config));
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| {
+            choose(ctx, &config).map(|chosen| chosen.domain)
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !calls(&gddy).iter().any(|call| call.starts_with("auth login")) {
             assert!(Instant::now() < deadline, "the sign-in never started");
@@ -496,7 +636,9 @@ esac
             "'auth status') /bin/sleep 1; echo '{\"data\":[]}' ;;",
         );
         let config = directory.0.join("config.env");
-        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| choose(ctx, &config));
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| {
+            choose(ctx, &config).map(|chosen| chosen.domain)
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         while calls(&gddy).is_empty() {
             assert!(Instant::now() < deadline, "the status read never started");
