@@ -6,7 +6,7 @@
 use crate::config::{self, Config, Place};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
-use crate::store::Store;
+use crate::store::{Record, Store};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -239,7 +239,7 @@ pub fn add(default: &Path, domain: &str) -> Result<Added> {
     if config::store_beside(default)?.is_some() {
         let (created, new_default) = config::change_store(default, "nothing was saved", |store| {
             // Another program may have added it.
-            Ok(if store.has(&domain) { (false, None) } else { (true, store.add(&domain)?) })
+            Ok(if store.has(&domain) { (false, None) } else { (true, store.add(&domain, &Record::default())?) })
         })?;
         return Ok(Added { domain, path: default.with_file_name("domains.json"), created, record: true, new_default });
     }
