@@ -188,7 +188,8 @@ impl Program {
         self.split.as_ref().is_none_or(|split| split.env == default_path())
     }
 
-    /// Why `config set` cannot save `key` for this run until setup has created the file for it, if so.
+    /// Why setup goes before a `config set` of `key` for this run, if so: the file for it does not exist yet. In the
+    /// split layout `config set` would create `.env`, but only setup also checks the tokens that belong there.
     pub fn missing_file(&self, key: &str) -> Option<String> {
         let missing = |path: &Path| (!exists_or_link(path)).then(|| format!("{} does not exist", path.display()));
         if let Some(split) = &self.split {

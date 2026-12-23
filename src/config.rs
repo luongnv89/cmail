@@ -2529,6 +2529,19 @@ mod tests {
     }
 
     #[test]
+    fn files_that_are_no_longer_allowed_under_the_lock_are_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [".env", "domains.json"].map(|name| (dir.path().join(name), b"new".to_vec()));
+        assert!(!create_files_if(&files, || false).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(create_files_if(&files, || true).unwrap());
+        // One that is there already is kept, and the other is not left behind.
+        fs::remove_file(&files[0].0).unwrap();
+        assert!(create_files_if(&files, || true).is_err());
+        assert_eq!((files[0].0.exists(), files[1].0.exists()), (false, true));
+    }
+
+    #[test]
     fn an_import_without_a_new_token_leaves_env_alone() {
         let (_dir, env) = two_domains();
         let file = fs::metadata(&env).unwrap().ino();
