@@ -97,9 +97,9 @@ named one, or one that is exported.";
 const CONFIG_SET_ABOUT: &str = "\
 Update one documented setting atomically; secret keys require --stdin.
 
-With domains.json, a setting is changed for one domain, but a token is the shared
-one, for every domain without a token of its own. --name changes a named token
-instead, and with --domain that domain uses it from then on:
+With domains.json, a setting is changed for one domain, but a token is the
+shared one, for every domain without a token of its own. --name changes a named
+token instead, and with --domain that domain uses it from then on:
 
   cmail config set CF_SENDING_TOKEN --stdin
   cmail --domain example.org config set CF_SENDING_TOKEN --name client --stdin

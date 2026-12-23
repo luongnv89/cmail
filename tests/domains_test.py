@@ -1503,7 +1503,8 @@ class Domains(unittest.TestCase):
         self.assertIn('example.org uses the shared GDDY_PAT; nothing was saved', self.set_token('GDDY_PAT', '--domain', 'example.org', code=3))
 
     def test_a_token_that_cannot_be_saved_changes_neither_file(self):
-        path, _ = self.split(example={}, bad={'token': 'Pasted-Secret'})
+        path, _ = self.split(example={}, bad={'token': 'Pasted-Secret'}, other={'token': 'own'}, third={'token': 'own'})
+        self.private(self.default, 'CLOUDFLARE_API_TOKEN=token-shared\nCLOUDFLARE_API_TOKEN__OWN=token-own\n')
         single = self.home / 'single.env'
         self.private(single, config('example.org', 'token-org'))
         before = self.files(), path.read_bytes()
@@ -1512,6 +1513,9 @@ class Domains(unittest.TestCase):
                 ((*name, '--domain', 'new.example'), 'token-x', 3, 'new.example is not in domains.json; nothing was saved; to add it, run'),
                 (('--domain', 'new.example'), 'token-x', 3, 'new.example is not in domains.json; nothing was saved'),
                 ((*name, '--domain', 'example.org'), '', 3, 'the token for example.org must not be empty; nothing was saved'),
+                # Without its named token, no command would work for a domain that uses it.
+                (('--domain', 'other.org'), '', 3, 'the token for other.org, third.org must not be empty; nothing was saved'),
+                (('--name', 'own'), '', 3, 'the token for other.org, third.org must not be empty; nothing was saved'),
                 ((*name, '--domain', 'bad.org'), 'token-x', 3, 'token of bad.org has an invalid value'),
                 ((*name, '--config', single), 'token-x', 3, f'{single} is for one domain, so its tokens have no names; nothing was saved — leave out --name'),
                 (('--name', 'Pasted-Secret'), 'token-x', 2, '--name takes lowercase letters, digits and _, such as client')):
@@ -1525,6 +1529,16 @@ class Domains(unittest.TestCase):
         self.assertIn('must have mode 600', self.set_token('CLOUDFLARE_API_TOKEN', *name, '--domain', 'example.org', code=3))
         self.default.chmod(0o600)
         self.assertEqual((self.files(), path.read_bytes()), before)
+
+    def test_config_set_clears_the_shared_token_or_a_named_one_that_no_domain_uses(self):
+        path, _ = self.split(example={}, other={'token': 'client'})
+        key = 'CLOUDFLARE_API_TOKEN'
+        self.private(self.default, f'{key}=old\n{key}__CLIENT=old-client\n{key}__SPARE=old-spare\n')
+        store = path.read_bytes()
+        self.assertEqual(self.set_token(key, value=''), f'Updated {key} (value hidden).\nIt is the shared token; 1 domain uses it: example.org.\n')
+        self.assertEqual(self.set_token(key, '--name', 'spare', value=''), f'Updated {key}__SPARE (value hidden).\nIt is a named token; no domain uses it yet.\n')
+        self.assertEqual(self.default.read_text(), f"{key}__CLIENT=old-client\n{key}=''\n{key}__SPARE=''\n")
+        self.assertEqual(path.read_bytes(), store)
 
     def test_config_show_names_the_token_that_each_kind_uses(self):
         path, _ = self.split(example={'destination': OWNER, 'sending_token': 'client', 'godaddy_token': 'client'}, other={})

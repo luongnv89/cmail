@@ -12,7 +12,7 @@
 
 use crate::context::Context;
 use crate::error::{about, config_error, die, Error, Input, Problem, Result, Step};
-use crate::store::{named_key, Record, Store};
+use crate::store::{named_key, shown, Record, Store};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -1069,7 +1069,8 @@ pub enum TokenSet {
 
 /// Change a token in the split layout as `cmail config set` does: `shared` is its key without a name. With a
 /// `name`, change the token of that name, and with a `domain` too make the domain use it. With only a `domain`,
-/// change the token that it names, but never the shared one. Both files are changed, or neither.
+/// change the token that it names, but never the shared one. An empty `token` clears the shared one, or a named one
+/// that no domain uses. Both files are changed, or neither.
 pub fn set_token(env: &Path, shared: &str, name: Option<&str>, domain: Option<&str>, token: &str) -> Result<TokenSet> {
     check_value(shared, token)?;
     change_split(env, "nothing was saved", |saved, store| {
@@ -1077,9 +1078,6 @@ pub fn set_token(env: &Path, shared: &str, name: Option<&str>, domain: Option<&s
         if let Some(domain) = &domain {
             let Some(mut record) = store.record(domain)? else { return no_record(domain) };
             if let Some(name) = name {
-                if token.is_empty() {
-                    return config_error(format!("the token for {domain} must not be empty; nothing was saved"));
-                }
                 record.use_token(shared, name);
                 store.put(domain, &record)?;
             }
@@ -1097,6 +1095,10 @@ pub fn set_token(env: &Path, shared: &str, name: Option<&str>, domain: Option<&s
             },
         };
         let users = store.users_of(shared, &key);
+        if token.is_empty() && key != shared && !users.is_empty() {
+            let domains = shown(&users);
+            return config_error(format!("the token for {domains} must not be empty; nothing was saved"));
+        }
         Ok((vec![(key.clone(), token.to_string())], TokenSet::Saved { key, users }))
     })
 }
