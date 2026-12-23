@@ -178,7 +178,10 @@ fn render(mode: &Mode, entries: &[Entry], split: bool, home: &str) -> String {
                 fields.push(("why".into(), Role::Text, clean(&message(e), false)));
             }
             Record {
-                head: vec![vec![span(Role::Text, domain)], status(mode, level(e.state), e.state.as_str())],
+                head: vec![
+                    vec![span(Role::Text, clean(domain, false))],
+                    status(mode, level(e.state), e.state.as_str()),
+                ],
                 fields,
             }
         })
@@ -297,6 +300,30 @@ mod tests {
                 "(nodomain)",
                 "1/4ready",
             ] {
+                assert!(all.contains(field), "{width_now} {field}\n{out}");
+            }
+        }
+        // In the split layout, each domain with its tokens. The name of a record can be any text.
+        let split = Place::Split { env: "/home/me/.config/cmail/.env".into(), domain: None };
+        let record = |domain: &str, tokens: &[(&'static str, &str)]| Entry {
+            place: split.clone(),
+            tokens: tokens.iter().map(|(field, name)| (*field, name.to_string())).collect(),
+            ..entry(domain, false, State::Ready, None)
+        };
+        let entries = [
+            record("example.com", &[]),
+            record("example.org", &[("token", "client"), ("godaddy_token", "client")]),
+            record("a\n\u{1b}[31mb", &[]),
+            entry("example.org", false, State::Unused, Some("domains.json has this domain")),
+            entry("example.net", false, State::Ready, None),
+        ];
+        for width_now in [80, 40, 24] {
+            let mode = Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: width_now };
+            let out = render(&mode, &entries, true, "/home/me");
+            assert!(out.lines().all(|line| width(line) <= width_now), "{width_now}\n{out}");
+            assert!(!out.contains('\u{1b}'), "{out:?}");
+            let all: String = out.chars().filter(|c| !c.is_whitespace() && !"│".contains(*c)).collect();
+            for field in ["sharedtokens", "token=clientgodaddy_token=client", "owntokens", "4domains"] {
                 assert!(all.contains(field), "{width_now} {field}\n{out}");
             }
         }

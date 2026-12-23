@@ -115,9 +115,10 @@ pub struct Overview {
 }
 
 impl Overview {
-    /// Show `fresh` rows in place of the rows of the same files, without loading the others again.
+    /// Show `fresh` rows in place of the rows of the same domains, without loading the others again. A file that
+    /// is not used keeps its row: it can have the name of the domain that is used instead.
     pub fn merge(&mut self, fresh: &[Row]) {
-        for row in &mut self.rows {
+        for row in self.rows.iter_mut().filter(|row| row.setup != Setup::Unused) {
             if let Some(new) = fresh.iter().find(|new| new.name() == row.name()) {
                 row.clone_from(new);
             }
@@ -485,7 +486,9 @@ mod tests {
         let store = json!({"version": 1, "default": "example.com", "domains":
             {"example.com": record('a'), "example.org": named, "example.net": {"token": "lost"}}});
         let store = private("domains.json", &store.to_string());
-        let overview = load(&Context::new(&Silent), env.clone()).unwrap();
+        std::fs::create_dir(directory.0.join("domains")).unwrap();
+        private("domains/example.org.env", "DOMAIN=example.org\n");
+        let mut overview = load(&Context::new(&Silent), env.clone()).unwrap();
         let mismatch = format!(
             "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
             store.display()
@@ -495,6 +498,13 @@ mod tests {
             ["example.com (default)", "ready", "active", "enabled (ready)", "nothing"],
             ["example.org", "ready", "could not read", "not read", &mismatch],
             ["example.net", "invalid", "not read", "not read", lost],
+            [
+                "example.org",
+                "unused",
+                "not read",
+                "not read",
+                "nothing (domains.json has this domain and is used instead)",
+            ],
         ];
         assert_eq!(shown(&overview), expected.map(|row| row.map(String::from)));
         let entries = domains::list(&env).unwrap();
@@ -508,6 +518,11 @@ mod tests {
         let read = reread(&Context::new(&Silent), env, |place| *place != entries[1].place).unwrap();
         assert_eq!(read.iter().map(|(_, row)| row.domain.as_str()).collect::<Vec<_>>(), ["example.com"]);
         assert!(requests.lock().unwrap().iter().all(|request| !request.contains(&id('b'))));
+
+        // A fresh row takes the place of the one for the domain, never of the file that is not used.
+        let fresh = Row { zone: Lookup::Found("active".into()), ..overview.rows[1].clone() };
+        overview.merge(&[fresh]);
+        assert_eq!((overview.rows[1].zone_text(), overview.rows[3].setup), ("active".into(), Setup::Unused));
     }
 
     /// A domain whose Cloudflare read is refused shows the token-permission hint the CLI prints
