@@ -9,7 +9,7 @@ use cmail::context::Context;
 use cmail::error::{Error, Result};
 use cmail::sending::{Dmarc, DmarcState, Enable};
 use serde_json::{json, Value};
-use support::{Answer, Commands, Fixture, Layout, Scripted, LAYOUTS};
+use support::{refused, write_private, Answer, Commands, Fixture, Layout, Scripted, LAYOUTS};
 
 const CONFIG: &str =
     "DOMAIN=example.com\nCF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nCLOUDFLARE_API_TOKEN=main-token\n";
@@ -125,6 +125,210 @@ fn the_plan_asks_nothing_and_changes_nothing() {
         assert!(matches!(result, Err(Error::Usage(_))), "{result:?}");
         assert_eq!((fixture.requests(), fixture.writes(), fixture.files()), (read, vec![], before));
     }
+}
+
+const LIST: &str = "GET /zones/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/email/sending/subdomains?per_page=50&page=1";
+/// The key of the sending token that only example.com uses.
+const OWN: &str = "CF_SENDING_TOKEN__EXAMPLE_COM";
+const ONBOARD: &str = "confirm: Onboard example.com to Cloudflare Email Sending (Cloudflare adds v=DMARC1; p=reject;)?";
+const PASTE: &str = "ask secret: paste Cloudflare sending token";
+const CHOICE: &str = "choose: Cloudflare refused CF_SENDING_TOKEN for example.com. What do you want to do? [Check again, after giving the token access to example.com | Use another token for example.com only]";
+const REPLACE: &str = "confirm: replace CF_SENDING_TOKEN with the new token? 2 domains use it: other.example, example.com. The new token needs access to each of them. No keeps that token and saves the new one for example.com only";
+
+fn listed(entries: Value) -> Value {
+    json!({"success": true, "result": entries})
+}
+
+fn enabled() -> Value {
+    listed(json!([{"tag": "t1", "name": "example.com", "enabled": true}]))
+}
+
+/// [`fixture`] with a saved token, for which each list of the subdomains gives the next of `lists`.
+fn with_token(layout: Layout, lists: impl IntoIterator<Item = Value>) -> Fixture {
+    let fixture = fixture(layout, &format!("{CONFIG}CF_SENDING_TOKEN=shared-token\n"));
+    fixture.route_raw(LIST, lists);
+    fixture
+}
+
+/// What a run said, which never has a token, and how it ended.
+fn told(fixture: &Fixture, dmarc: Dmarc, prompts: Scripted) -> (Result<()>, Vec<String>) {
+    let result = enable(fixture, dmarc, &prompts);
+    let said = prompts.transcript();
+    for token in ["main-token", "shared-token", "bad-token", "own-token", "saved-token", "exported-token"] {
+        assert!(said.iter().all(|line| !line.contains(token)), "{said:?}");
+    }
+    (result, said)
+}
+
+fn questions(said: &[String]) -> Vec<&str> {
+    let asked = |line: &&str| ["ask", "choose", "confirm"].iter().any(|kind| line.starts_with(kind));
+    said.iter().map(String::as_str).filter(asked).collect()
+}
+
+fn failure(result: Result<()>) -> String {
+    let Err(Error::Fail(problem)) = result else { panic!("{result:?}") };
+    problem.sentence(&Commands)
+}
+
+#[test]
+fn a_refused_token_is_checked_again_once_it_has_access() {
+    let fixture = with_token(Layout::Split, [refused(403, 10102), refused(401, 10101), enabled()]);
+    let before = fixture.files();
+    let (result, said) = told(&fixture, Dmarc::Auto, Scripted::new([Answer::Pick(0), Answer::Pick(0)]));
+    result.unwrap();
+    assert_eq!(questions(&said), [CHOICE, CHOICE]);
+    let how = "warn: to give CF_SENDING_TOKEN access to example.com, edit the token at https://dash.cloudflare.com/profile/api-tokens; the token itself stays the same";
+    assert!(said.contains(&how.to_string()), "{said:?}");
+    assert_eq!(said.last().unwrap(), "result: sending already enabled for example.com");
+    assert_eq!((fixture.tokens(), fixture.files()), (vec!["shared-token".to_string(); 3], before));
+}
+
+#[test]
+fn another_token_after_a_refusal_is_only_for_this_domain() {
+    let empty = || listed(json!([]));
+    let lists = [refused(403, 10102), refused(403, 10102), empty(), empty(), enabled()];
+    let fixture = with_token(Layout::Split, lists);
+    let pasted = ["main-token", "bad-token", "own-token"].map(Answer::Typed);
+    let answers = [Answer::Pick(1)].into_iter().chain(pasted).chain([Answer::Yes]);
+    let (result, said) = told(&fixture, Dmarc::Reject, Scripted::new(answers));
+    result.unwrap();
+    assert_eq!(questions(&said), [CHOICE, PASTE, PASTE, PASTE, ONBOARD]);
+    assert!(said.contains(&format!("done: sending token verified and saved to .env as {OWN}")), "{said:?}");
+    // The refused one is not sent again: the new one is tried, then lists, posts and reads back.
+    let sent = ["shared-token", "bad-token", "own-token", "own-token", "own-token", "own-token", "own-token"];
+    assert_eq!(fixture.tokens(), sent);
+    assert_eq!((fixture.saved("CF_SENDING_TOKEN"), fixture.saved(OWN)), ("shared-token".into(), "own-token".into()));
+}
+
+#[test]
+fn a_refusal_that_no_other_token_can_fix_offers_no_choice() {
+    let account = [(403, 10105), (403, 10203), (403, 10207), (429, 971), (500, 10002)];
+    let cases = account.map(|(status, code)| (Layout::Split, status, code));
+    // A single file has only one token.
+    for (layout, status, code) in cases.into_iter().chain([(Layout::File, 403, 10102), (Layout::File, 401, 10101)]) {
+        let fixture = with_token(layout, [refused(status, code)]);
+        let before = fixture.files();
+        let (result, said) = told(&fixture, Dmarc::Auto, Scripted::new([]));
+        let error = failure(result);
+        assert!(error.starts_with(&format!("Cloudflare API error: {LIST} (HTTP {status}): ")), "{error}");
+        assert_eq!((questions(&said), fixture.files()), (vec![], before), "{status} {code}");
+    }
+}
+
+#[test]
+fn a_refused_onboarding_offers_the_choice_and_asks_nothing_twice() {
+    let post = format!("POST {SUBDOMAINS}");
+    let empty = || listed(json!([]));
+    // A token that may only read: it lists the subdomains before and after the request.
+    let another = || vec![Answer::Pick(1), Answer::Typed("own-token")];
+    for (then, tried, token) in [(vec![Answer::Pick(0)], 0, "shared-token"), (another(), 1, "own-token")] {
+        let lists = std::iter::repeat_with(empty).take(3 + tried).chain([enabled()]);
+        let fixture = with_token(Layout::Split, lists);
+        fixture.route_raw(&post, [refused(403, 10102), listed(json!({}))]);
+        let answers = [Answer::No, Answer::Yes].into_iter().chain(then);
+        let (result, said) = told(&fixture, Dmarc::Auto, Scripted::new(answers));
+        result.unwrap();
+        assert_eq!(questions(&said)[..3], [SEND_AS, ONBOARD, CHOICE]);
+        assert_eq!(questions(&said).len(), 3 + tried);
+        assert_eq!(fixture.writes().len(), 2);
+        assert_eq!(fixture.tokens()[3..], vec![token; 4 + tried]);
+    }
+
+    // An error counts for nothing once the domain reads back as enabled.
+    let fixture = with_token(Layout::Split, [empty(), enabled()]);
+    fixture.route_raw(&post, [refused(403, 10102)]);
+    let (result, said) = told(&fixture, Dmarc::Reject, Scripted::new([Answer::Yes]));
+    result.unwrap();
+    assert_eq!((questions(&said), fixture.writes().len()), (vec![ONBOARD], 1));
+}
+
+#[test]
+fn no_answer_after_a_refusal_changes_nothing_and_says_how_to_go_on() {
+    let another = "no other token was given";
+    for (answers, what, requests) in [
+        (vec![], "no choice was made", 1),
+        (vec![Answer::Pick(1)], another, 1),
+        (vec![Answer::Pick(1), Answer::Typed("")], another, 1),
+        (vec![Answer::Pick(1), Answer::Typed("bad-token")], another, 2), // which Cloudflare refuses too
+    ] {
+        let fixture = with_token(Layout::Split, [refused(403, 10102)]);
+        let before = fixture.files();
+        let (result, _) = told(&fixture, Dmarc::Auto, Scripted::new(answers));
+        assert_eq!(
+            failure(result),
+            format!("{what}, so nothing was changed at Cloudflare — run cmail sending enable in an interactive terminal and choose: check again after giving the token access to example.com, or use another token for example.com only")
+        );
+        assert_eq!((fixture.requests(), fixture.files()), (requests, before));
+    }
+}
+
+#[test]
+fn a_stop_while_a_question_about_the_token_is_open_saves_nothing() {
+    let another = || vec![Answer::Pick(1), Answer::Typed("own-token")];
+    for (exported, answers, question) in [
+        (None, vec![Answer::Pick(0)], CHOICE),
+        (None, another(), PASTE),
+        (None, vec![Answer::Pick(1)], PASTE),
+        (Some(""), vec![Answer::Typed("own-token"), Answer::Yes], REPLACE),
+    ] {
+        let first = if exported.is_some() { enabled() } else { refused(403, 10102) };
+        let fixture = with_token(Layout::Split, [first, enabled()]);
+        if let Some(value) = exported {
+            std::env::set_var("CF_SENDING_TOKEN", value); // the next fixture removes it
+        }
+        let before = fixture.files();
+        let (result, _) = told(&fixture, Dmarc::Auto, Scripted::new(answers).stop_after(question));
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{question}: {result:?}");
+        assert_eq!((fixture.writes(), fixture.files()), (vec![], before));
+    }
+}
+
+#[test]
+fn a_token_saved_during_the_paste_is_replaced_only_after_a_yes() {
+    for (answer, shared, own) in [(Answer::Yes, "own-token", ""), (Answer::No, "saved-token", "own-token")] {
+        let fixture = fixture(Layout::Split, CONFIG);
+        fixture.route_raw(LIST, [enabled()]);
+        let path = fixture.env_path();
+        let prompts = Scripted::new([Answer::Typed("own-token"), answer]).before(PASTE, move || {
+            write_private(&path, b"CLOUDFLARE_API_TOKEN=main-token\nCF_SENDING_TOKEN=saved-token\n");
+        });
+        let (result, said) = told(&fixture, Dmarc::Auto, prompts);
+        result.unwrap();
+        assert_eq!(questions(&said), [PASTE, REPLACE]);
+        assert_eq!((fixture.saved("CF_SENDING_TOKEN").as_str(), fixture.saved(OWN).as_str()), (shared, own));
+    }
+}
+
+#[test]
+fn a_refused_exported_token_offers_no_choice() {
+    let empty = || listed(json!([]));
+    let warning = "warn: this run used the exported CF_SENDING_TOKEN, which goes before CF_SENDING_TOKEN in .env: unset it, or replace it with a token that has access to example.com".to_string();
+    for (layout, exported, lists, answers) in [
+        (Layout::Split, "exported-token", vec![refused(403, 10102)], vec![]),
+        (Layout::Split, "shared-token", vec![refused(403, 10102)], vec![]), // it would hide a new one too
+        (Layout::Split, "exported-token", vec![empty()], vec![Answer::Yes]),
+        (Layout::File, "exported-token", vec![refused(403, 10102)], vec![]),
+    ] {
+        let fixture = with_token(layout, lists);
+        fixture.route_raw(&format!("POST {SUBDOMAINS}"), [refused(403, 10102)]);
+        std::env::set_var("CF_SENDING_TOKEN", exported); // the next fixture removes it
+        let before = fixture.files();
+        let (result, said) = told(&fixture, Dmarc::Reject, Scripted::new(answers));
+        assert!(failure(result).starts_with("Cloudflare API error: "));
+        assert!(questions(&said).iter().all(|question| *question == ONBOARD), "{said:?}");
+        assert_eq!(said.contains(&warning), layout == Layout::Split, "{said:?}");
+        assert!(fixture.tokens().iter().all(|token| token == exported));
+        assert_eq!(fixture.files(), before);
+    }
+}
+
+#[test]
+fn the_plan_offers_no_choice_after_a_refusal() {
+    let fixture = with_token(Layout::Split, [refused(403, 10102)]);
+    let prompts = Scripted::new([]);
+    let result = Enable::load(fixture.source(), Dmarc::Auto).unwrap().plan(&Context::new(&prompts));
+    assert!(matches!(result, Err(Error::Fail(_))), "{result:?}");
+    assert_eq!(questions(&prompts.transcript()), Vec::<&str>::new());
 }
 
 /// The command line refuses such a domain before this; another program may not.
