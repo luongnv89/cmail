@@ -324,6 +324,7 @@ fn enable(
         }
         *approved = Some(question);
     }
+    ctx.check()?; // another try may ask nothing, so a stop during its reads is seen only here
     onboard(ctx, cf, zone, domain)
 }
 

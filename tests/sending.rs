@@ -243,6 +243,20 @@ fn a_refused_onboarding_offers_the_choice_and_asks_nothing_twice() {
 }
 
 #[test]
+fn a_stop_while_a_refused_onboarding_is_tried_again_sends_nothing_more() {
+    let fixture = with_token(Layout::Split, [listed(json!([]))]);
+    fixture.route_raw(&format!("POST {SUBDOMAINS}"), [refused(403, 10102), listed(json!({}))]);
+    // Only the second try finds the record at its first lookup, and says so just before the request.
+    fixture.route_raw(DMARC, [missing(), monitoring()]);
+    let found = "text:   DMARC: _dmarc.example.com exists (policy p=none) — Cloudflare keeps an existing DMARC record unchanged.\n         v=DMARC1; p=none;\n\n";
+    let prompts = Scripted::new([Answer::Yes, Answer::Pick(0)]).stop_after(found);
+    let (result, said) = told(&fixture, Dmarc::Monitor, prompts);
+    assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+    assert_eq!(questions(&said), ["confirm: Onboard example.com to Cloudflare Email Sending?", CHOICE]);
+    assert_eq!((said.last().unwrap().as_str(), fixture.writes().len()), (found, 1));
+}
+
+#[test]
 fn no_answer_after_a_refusal_changes_nothing_and_says_how_to_go_on() {
     let another = "no other token was given";
     for (answers, what, requests) in [
