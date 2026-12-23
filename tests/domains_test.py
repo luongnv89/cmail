@@ -1739,11 +1739,6 @@ class Domains(unittest.TestCase):
         self.default.unlink()
         err = self.cmail('setup', '--domain', 'example.org', terminal=True, env={'CLOUDFLARE_API_TOKEN': 'token-new'})[1]
         self.assertNotIn('ignored', err)
-        # The next setup uses the shared token, without a question about it.
-        self.tokens()
-        _, err = self.cmail('setup', '--domain', 'example.org', terminal=True)
-        self.assertNotIn('paste Cloudflare API token', err)
-        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-new')})
         self.assertEqual(self.cmail('list', '--domain', 'example.org')[1], '')
         self.assertIn("CLOUDFLARE_API_TOKEN='token-new'\n", self.default.read_text())
         self.assertNotRegex(self.default.read_text(), r'(?m)^(DOMAIN|DEST_EMAIL|ADDRESSES|REGISTRAR|GDDY_ENV)=')
@@ -2300,6 +2295,14 @@ class Domains(unittest.TestCase):
         self.answer(**{'/zones?name=example.org': {'_sequence': lookups}})
         return record
 
+    def test_setup_uses_the_shared_token_without_asking_for_one(self):
+        self.two_domains(self.default, destination=OWNER, addresses=['hello'])
+        before = self.default.read_bytes()
+        _, err = self.typed(*self.SETUP)
+        self.assertNotIn('paste Cloudflare API token', err)
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-shared')})
+        self.assertEqual(self.default.read_bytes(), before)
+
     def test_setup_offers_three_choices_when_the_token_cannot_see_the_domain(self):
         found = self.fixtures['/zones?name=example.org']
         shared, new = (FixtureServer.auth_hash('Bearer token-' + name) for name in ('shared', 'new'))
@@ -2316,6 +2319,7 @@ class Domains(unittest.TestCase):
         # Check again. A token that may not read zones cannot see the domain either.
         _, err = self.typed(*self.SETUP, text='2\n')
         self.assertIn('grant Zone > Zone > Read', err)
+        self.assertIn('Cloudflare refused this request with CLOUDFLARE_API_TOKEN\n', err)
         self.assertEqual((self.tokens(), self.default.read_bytes(), created()), ({shared}, before, 0))
         # Another token, which is only for this domain.
         _, err = self.typed(*self.SETUP, text='3\ntoken-new\nn\n')
@@ -2357,7 +2361,7 @@ class Domains(unittest.TestCase):
                 record = self.two_domains(self.default, destination=OWNER, addresses=['hello'], **example)
                 self.private(self.default, tokens)
                 self.tokens()
-                _, err = self.cmail(*self.SETUP, env=exported, terminal=True)
+                _, err = self.typed(*self.SETUP, env=exported)
                 self.assertIn('This run uses the exported CLOUDFLARE_API_TOKEN. It is not saved', err)
                 self.assertNotIn('saved to .env', err)
                 self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-env')})
@@ -2383,7 +2387,7 @@ class Domains(unittest.TestCase):
                 with self.subTest(path=path, name=name):
                     prepare()
                     self.responses.write_text(json.dumps({**self.fixtures, path: self.FORBIDDEN}))
-                    _, err = self.cmail(*self.SETUP, env=env, code=1, terminal=True)
+                    _, err = self.typed(*self.SETUP, env=env, code=1)
                     self.assertIn(permission, err)
                     self.assertIn(f'Cloudflare refused this request with {name}\n', err)
                     self.assertNotRegex(err, 'token-(shared|client|env|org)')
