@@ -1213,18 +1213,24 @@ pub(crate) fn change_split<T>(
         }
     }
     if replace_file(&env.with_file_name(STORE_NAME), &store_body).is_err() {
-        let undone = match &old {
-            _ if tokens.is_empty() => Ok(()),
-            Some(old) => replace_file(env, old),
-            None => fs::remove_file(env),
-        };
-        let left = tokens.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(", ");
-        return failed(match undone {
-            Ok(()) => format!("could not save domains.json; {unchanged}"),
-            Err(_) => format!("could not save domains.json; {unchanged}, but .env still has the new {left}"),
-        });
+        return failed(undo_tokens(env, old.as_deref(), &tokens, unchanged));
     }
     Ok(result)
+}
+
+/// Put back what was in `env` before `tokens` were saved there, `None` for no file, because `domains.json` could
+/// not be saved. The message for the user, which names the tokens that are still there if that fails too.
+fn undo_tokens(env: &Path, old: Option<&[u8]>, tokens: &[(&str, &str)], unchanged: &str) -> String {
+    let undone = match old {
+        _ if tokens.is_empty() => Ok(()),
+        Some(old) => replace_file(env, old),
+        None => fs::remove_file(env),
+    };
+    let left = tokens.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(", ");
+    match undone {
+        Ok(()) => format!("could not save domains.json; {unchanged}"),
+        Err(_) => format!("could not save domains.json; {unchanged}, but .env still has the new {left}"),
+    }
 }
 
 /// Lock the files in the directory of `path` against other cmail programs and threads until the result
@@ -2403,6 +2409,32 @@ mod tests {
             assert_eq!(saved_as(&env, "example.com").get("CLOUDFLARE_API_TOKEN"), shared);
             assert!(fs::read_to_string(&env).unwrap().starts_with(tokens.map_or("# cmail tokens.", |_| "# mine\n")));
             assert_eq!(fs::metadata(&env).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn tokens_that_cannot_be_put_back_are_named_without_their_values() {
+        const NEW: [(&str, &str); 2] = [("CLOUDFLARE_API_TOKEN__EXAMPLE_NET", "value-1"), ("GDDY_PAT", "value-2")];
+        let undo = |env: &Path, old: Option<&str>, tokens: &[(&str, &str)]| {
+            undo_tokens(env, old.map(str::as_bytes), tokens, "nothing was imported")
+        };
+        for old in [Some(TOKENS), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = dir.path().join(".env");
+            fs::write(&env, with_settings(old.unwrap_or_default().as_bytes(), &NEW)).unwrap();
+            assert_eq!(undo(&env, old, &NEW), "could not save domains.json; nothing was imported");
+            assert_eq!(fs::read_to_string(&env).ok().as_deref(), old);
+            // A directory in place of .env can be neither replaced nor removed as a file.
+            let _ = fs::remove_file(&env);
+            fs::create_dir(&env).unwrap();
+            assert_eq!(
+                undo(&env, old, &NEW),
+                "could not save domains.json; nothing was imported, but .env still has the new \
+                 CLOUDFLARE_API_TOKEN__EXAMPLE_NET, GDDY_PAT"
+            );
+            // Without a new token there is nothing to put back.
+            assert_eq!(undo(&env, old, &[]), "could not save domains.json; nothing was imported");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left");
         }
     }
 

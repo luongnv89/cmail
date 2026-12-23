@@ -290,8 +290,9 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
     crate::subheading(ui, "Import configuration files");
     let label = ui.label(if settings.split {
         "Add the domains in existing .env-* files: their settings to domains.json beside the configuration file, and \
-         their tokens to the configuration file. A token that differs from the shared one is saved for its domain \
-         only. The files themselves are not changed. Give one full path per line:"
+         their tokens to the configuration file. A token becomes the shared one if there is none yet; one that \
+         differs from the shared token is saved for its domain only. The files themselves are not changed. Give one \
+         full path per line:"
     } else {
         "Copy existing .env-* files, each to the file of its DOMAIN in the domains folder beside the configuration \
          file. The files themselves are not changed. Give one full path per line:"
@@ -984,8 +985,9 @@ mod tests {
         const COPIED: &str = "Copy existing .env-* files, each to the file of its DOMAIN in the domains folder beside \
             the configuration file. The files themselves are not changed. Give one full path per line:";
         const ADDED: &str = "Add the domains in existing .env-* files: their settings to domains.json beside the \
-            configuration file, and their tokens to the configuration file. A token that differs from the shared one \
-            is saved for its domain only. The files themselves are not changed. Give one full path per line:";
+            configuration file, and their tokens to the configuration file. A token becomes the shared one if there is \
+            none yet; one that differs from the shared token is saved for its domain only. The files themselves are not \
+            changed. Give one full path per line:";
         let (single, both, no_env) = (TempDir::new(), TempDir::new(), TempDir::new());
         let missing = split(&no_env);
         std::fs::remove_file(&missing).unwrap();
