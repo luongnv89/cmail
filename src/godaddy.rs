@@ -192,7 +192,7 @@ pub fn ensure_auth(ctx: &Context<'_>, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Pick an owned domain, or offer registration of a new one; saves DOMAIN.
+/// Pick an owned domain, or offer registration of a new one; saves DOMAIN and the answers held until now.
 pub fn pick_domain(ctx: &Context<'_>, config: &mut Config) -> Result<()> {
     ctx.step("Choose domain");
     if !config.get("DOMAIN").is_empty() {
@@ -225,7 +225,7 @@ pub fn pick_domain(ctx: &Context<'_>, config: &mut Config) -> Result<()> {
     if !names.contains(&value) {
         register_if_new(ctx, config, &value)?;
     }
-    config.set("DOMAIN", &value)
+    config.answer(ctx, "DOMAIN", &value)
 }
 
 /// The domains of the GoDaddy account, sorted.

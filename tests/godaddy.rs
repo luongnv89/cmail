@@ -10,7 +10,7 @@ use cmail::doctor;
 use cmail::error::{Error, Part};
 use cmail::godaddy::{self, Io};
 use cmail::setup::{Setup, Stopped};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -49,7 +49,10 @@ struct GoDaddy {
 
 impl GoDaddy {
     fn new(config: &str, domain: &str) -> GoDaddy {
-        let fixture = Fixture::new(config);
+        GoDaddy::in_fixture(Fixture::new(config), domain)
+    }
+
+    fn in_fixture(fixture: Fixture, domain: &str) -> GoDaddy {
         let zone = json!({"id": ZONE, "name": domain, "status": "active", "account": {"id": "acc"},
                           "name_servers": ["alice.ns.cloudflare.com", "bob.ns.cloudflare.com"]});
         fixture.route("GET /user/tokens/verify", json!({"status": "active"}));
@@ -139,6 +142,26 @@ fn the_godaddy_steps_buy_a_domain_and_point_it_at_cloudflare() {
             "domain nameservers set --nameserver alice.ns.cloudflare.com --nameserver bob.ns.cloudflare.com new.example --env ote",
         ]
     );
+}
+
+#[test]
+fn a_bought_domain_is_saved_with_the_answers_held_until_then() {
+    let files = [("domains.json", r#"{"version": 1}"#)];
+    for files in [&files[..], &[]] {
+        let godaddy = GoDaddy::in_fixture(Fixture::of_files(files), "new.example");
+        // It stops at the token question, after the purchase.
+        let prompts = Scripted::new([Answer::Typed("new.example"), Answer::Yes, Answer::Typed("new.example")]);
+        let given = Overrides {
+            registrar: Some("godaddy".into()),
+            destination: Some("owner@example.net".into()),
+            ..Overrides::default()
+        };
+        let setup = Setup::load(godaddy.fixture.env_path(), given).unwrap().at_default(true);
+        assert!(setup.run_in(&Context::new(&prompts)).is_err());
+        let saved: Value = serde_json::from_str(&godaddy.fixture.files()["domains.json"]).unwrap();
+        let record = json!({"destination": "owner@example.net", "registrar": "godaddy"});
+        assert_eq!(saved, json!({"version": 1, "default": "new.example", "domains": {"new.example": record}}));
+    }
 }
 
 #[test]

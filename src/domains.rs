@@ -189,19 +189,35 @@ pub fn is_fresh(default: &Path) -> bool {
 /// On a fresh start, create `domains.json` and the `.env` beside it, which is kept if it is there with tokens. A
 /// `domain` becomes the first one. Returns the files that this created; `None` when the start is not fresh.
 pub fn init(default: &Path, domain: Option<&str>) -> Result<Option<Vec<PathBuf>>> {
-    if !is_fresh(default) {
-        return Ok(None);
-    }
     let mut store = Store::new();
     if let Some(domain) = domain {
         store.add(&domain.to_ascii_lowercase(), &Record::default())?;
+    }
+    create(default, &store, |files| config::create_files_if(files, || is_fresh(default)))
+}
+
+/// [`init`] for setup, with the settings of the first domain. The directory may be a symlink.
+pub(crate) fn start(default: &Path, domain: &str, record: &Record) -> Result<Option<Vec<PathBuf>>> {
+    let mut store = Store::new();
+    store.add(&domain.to_ascii_lowercase(), record)?;
+    create(default, &store, |files| config::create_files_for_setup(files, || is_fresh(default)))
+}
+
+/// Create the files of a fresh start with `save`, which checks again that it is one.
+fn create(
+    default: &Path,
+    store: &Store,
+    save: impl FnOnce(&[(PathBuf, Vec<u8>)]) -> Result<bool>,
+) -> Result<Option<Vec<PathBuf>>> {
+    if !is_fresh(default) {
+        return Ok(None);
     }
     // .env is first: without domains.json the start is still fresh.
     let mut files = vec![(default.with_file_name("domains.json"), store.body()?)];
     if !config::exists_or_link(default) {
         files.insert(0, (default.to_path_buf(), config::SECRETS_TEMPLATE.into()));
     }
-    let created = config::create_files_if(&files, || is_fresh(default))?;
+    let created = save(&files)?;
     Ok(created.then(|| files.into_iter().map(|(path, _)| path).collect()))
 }
 

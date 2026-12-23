@@ -686,16 +686,85 @@ class Domains(unittest.TestCase):
         self.assertNotIn('token-com', self.own.read_text())
         self.assertFalse(self.calls.exists())
 
-    def test_the_first_domain_goes_to_the_default_file(self):
-        for text in (None, 'DOMAIN=\n', config('example.org', 'token-org')):
-            with self.subTest(text=text):
-                self.default.unlink(missing_ok=True)
+    def test_the_first_domain_creates_domains_json_on_a_fresh_start(self):
+        store = self.default.with_name('domains.json')
+        record = {'destination': OWNER, 'addresses': ['hello'], 'registrar': 'manual', 'zone_id': 'c' * 32}
+        options = ('--destination', OWNER, '--addresses', 'hello', '--registrar', 'manual')
+        ways = ((('--domain', 'Example.org', *options), '', {}), (options, 'Example.org\n', {}), (options, '', {'DOMAIN': 'example.org'}),
+                (('--domain', 'example.org', *options), '', {'CMAIL_CONFIG': str(self.default)}),
+                (('--domain', 'example.org', *options[2:]), OWNER + '\n', {}), (options[2:], OWNER + '\nexample.org\n', {}))
+        for text in (None, 'DOMAIN=\n', 'CLOUDFLARE_API_TOKEN=token-org\n'):
+            for args, answers, env in ways:
+                with self.subTest(text=text, args=args, env=env):
+                    self.default.unlink(missing_ok=True)
+                    store.unlink(missing_ok=True)
+                    if text is not None:
+                        self.private(self.default, text)
+                    token = '' if text and 'token-org' in text else 'token-org\n'
+                    out, err = self.typed('setup', *args, text=answers + token, env=env)
+                    self.assertIn('hello@example.org -> ' + OWNER, out)
+                    created = f'{self.default} and {store}' if text is None else store
+                    self.assertIn(f'created {created}\n', err)
+                    self.assertEqual(json.loads(store.read_text()), {'version': 1, 'domains': {'example.org': record}, 'default': 'example.org'})
+                    saved = self.default.read_text()
+                    self.assertIn('token-org', saved)
+                    self.assertNotRegex(saved, r'(?m)^(DOMAIN|DEST_EMAIL|ADDRESSES|REGISTRAR|GDDY_ENV|CF_ZONE_ID)=.')
+                    for path in (self.default, store):
+                        self.assertMode(path, 0o600)
+                    self.assertFalse(self.own.parent.exists())
+                    self.assertIn('hello@example.org', self.cmail('list')[0])
+
+    def test_a_first_setup_that_stops_once_the_domain_is_known_goes_on_from_there(self):
+        self.default.unlink()
+        _, err = self.typed('setup', '--domain', 'example.org', '--addresses', 'hello', code=1)
+        self.assertIn('DEST_EMAIL is required', err)
+        self.assertIn('rerun cmail --domain example.org setup', err)
+        self.assertFalse(self.calls.exists())
+        out, _ = self.typed('setup', text=OWNER + '\ntoken-org\n')
+        self.assertIn('hello@example.org -> ' + OWNER, out)
+        saved = json.loads(self.default.with_name('domains.json').read_text())
+        self.assertEqual(saved['domains'], {'example.org': {'addresses': ['hello'], 'destination': OWNER, 'zone_id': 'c' * 32}})
+
+    def test_setup_still_uses_one_file_where_v080_did(self):
+        store = self.default.with_name('domains.json')
+        for text, option in ((config('example.org', 'token-org'), ()), ('ADDRESSES=hello\n', ()), (None, ('--config', self.default)),
+                             ('DOMAIN=\n', ('--config', self.default)), (None, ('--config', self.home / 'work.env'))):
+            with self.subTest(text=text, option=option):
+                path = Path(option[1]) if option else self.default
+                path.unlink(missing_ok=True)
                 if text is not None:
-                    self.private(self.default, text)
-                self.cmail('setup', '--domain', 'example.org', '--destination', OWNER, terminal=True,
-                           env={'CLOUDFLARE_API_TOKEN': 'token-org'})
-                self.assertIn("DOMAIN='example.org'\n", self.default.read_text())
+                    self.private(path, text)
+                self.typed('setup', *option, '--domain', 'example.org', '--destination', OWNER, env={'CLOUDFLARE_API_TOKEN': 'token-org'})
+                saved = path.read_text().replace("'", '')
+                for line in ('DOMAIN=example.org', 'DEST_EMAIL=' + OWNER, 'CLOUDFLARE_API_TOKEN=token-org', 'CF_ZONE_ID=' + 'c' * 32):
+                    self.assertIn(line + '\n', saved)
+                self.assertFalse(store.exists())
                 self.assertFalse(self.own.parent.exists())
+
+    def test_a_stop_before_the_domain_is_known_saves_nothing(self):
+        store = self.default.with_name('domains.json')
+        work = self.home / 'new/work.env'
+        answers = ('--addresses', 'info', '--registrar', 'manual')
+        empty = json.dumps({'version': 1})
+        for text, records, option in ((None, None, ()), ('CLOUDFLARE_API_TOKEN=token-org\n', None, ()), ('ADDRESSES=hello\n', None, ()),
+                                      (None, None, ('--config', work)), ('CLOUDFLARE_API_TOKEN=token-org\n', empty, ()), (None, empty, ())):
+            for typed, code, message in ((OWNER + '\n\x04', 1, 'DOMAIN input unavailable'), (OWNER + '\n\n', 1, 'DOMAIN is required'),
+                                         (OWNER + '\nhttps://example.org\n', 3, 'DOMAIN must be a domain name')):
+                with self.subTest(text=text, records=records, option=option, message=message):
+                    for path, body in ((self.default, text), (store, records)):
+                        path.unlink(missing_ok=True)
+                        if body is not None:
+                            self.private(path, body)
+                    before = {path: path.read_bytes() for path in self.default.parent.iterdir()}
+                    _, err = self.typed('setup', *option, *answers, text=typed, code=code)
+                    self.assertIn(message, err)
+                    self.assertEqual({path: path.read_bytes() for path in self.default.parent.iterdir()}, before)
+                    self.assertFalse(work.parent.exists())
+                    self.assertFalse(self.calls.exists())
+                    # Settings that config set saves in .env would end a fresh start.
+                    if text != 'ADDRESSES=hello\n' and not option:
+                        self.assertNotIn('config set', err)
+                        self.assertIn('setup --destination EMAIL --addresses LIST', err)
 
     def test_setup_that_is_refused_or_a_preview_creates_no_file(self):
         before = self.files()
@@ -1651,10 +1720,11 @@ class Domains(unittest.TestCase):
         self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-client')})
 
     def test_setup_and_forward_save_to_the_domain_in_the_split_layout(self):
-        # Without a domain there is no place for an answer, so setup asks nothing.
-        self.split()
-        err = self.cmail('setup', terminal=True, code=3)[1]
-        self.assertIn('--domain is required', err)
+        # Without any domain there, setup asks for the first one, and saves the answers with it.
+        path, record = self.split()
+        self.typed('setup', '--addresses', 'hello', text=OWNER + '\nExample.org\n')
+        self.assertEqual(json.loads(path.read_text()), {'version': 1, 'default': 'example.org', 'domains': {
+            'example.org': {'destination': OWNER, 'addresses': ['hello'], 'zone_id': 'c' * 32}}})
         path, record = self.split(other={'destination': 'other@example.net', 'zone_id': 'e' * 32})
         other, env = record('other'), self.default.read_bytes()
         out, err = self.cmail('setup', '--domain', 'Example.org', '--destination', OWNER, '--addresses', 'hello', terminal=True)
@@ -2051,8 +2121,51 @@ class Domains(unittest.TestCase):
         self.assertEqual(zones('--config', single, '--domain', 'example.org', env=exported), {org})
         self.assertEqual(zones('--config', single, env={'DOMAIN': 'example.com'}), {com})
 
+    def told(self):
+        return (f'setup is for example.org, because DOMAIN is exported; {self.default} is for example.com, and its inbox, addresses, registrar '
+                'and zone ID stay as they are: those for example.org are used in this run only and not saved — to set up example.com, unset DOMAIN\n')
+
+    def test_setup_of_an_exported_domain_keeps_its_answers_out_of_another_domains_file(self):
+        com = config('example.com', 'token-com') + f"REGISTRAR=manual\nCF_ZONE_ID={'a' * 32}\n"
+        self.answer(**{f"/accounts/{'d' * 32}/email/routing/addresses?per_page=50&page=1": {'success': True, 'result': [
+            {'email': self.NEW, 'verified': '2026-01-01T00:00:00Z'}]}, f"POST /zones/{'c' * 32}/email/routing/rules": {'success': True, 'result': {}}})
+        given = ('--destination', self.NEW, '--addresses', 'sales,info', '--registrar', 'manual')
+        no_inbox = com.replace(OWNER, '')
+        for text, args, typed in ((com, given, ''), (com, given[:4], ''), (no_inbox, given[2:], self.NEW + '\n')):
+            with self.subTest(text=text, args=args):
+                self.private(self.default, text)
+                before = self.files()
+                out, err = self.typed('setup', *args, text=typed + '\x04', env={'DOMAIN': 'example.org'})
+                self.assertIn(self.told(), err)
+                # This run uses them all the same.
+                self.assertIn(f'sales@example.org -> {self.NEW}\n', out)
+                self.assertEqual(self.files(), before)
+        # A run that stops has saved nothing either.
+        self.private(self.default, com)
+        self.answer(**{'/zones?name=example.org': self.LIMITED})
+        _, err = self.typed('setup', *given, env={'DOMAIN': 'example.org'}, code=1)
+        self.assertIn(self.told(), err)
+        self.assertEqual(self.default.read_text(), com)
+
+    def test_a_second_domain_leaves_the_first_and_the_default_alone(self):
+        options = ('--domain', 'example.org', '--destination', self.NEW, '--addresses', 'info', '--registrar', 'manual')
+        new = {'destination': self.NEW, 'addresses': ['info'], 'registrar': 'manual'}
+        self.answer(**{'/zones?name=example.org': self.LIMITED})  # it stops once the answers are saved
+        for default, domains, kept in (('example.com', ('example.com',), 'example.com'), (None, ('example.com',), 'example.com'),
+                                       (None, ('example.com', 'example.net'), None), (None, (), 'example.org')):
+            with self.subTest(default=default, domains=domains):
+                self.private(self.default, 'CLOUDFLARE_API_TOKEN=token-shared\n')
+                store = self.default.with_name('domains.json')
+                records = {domain: {'destination': OWNER, 'addresses': ['hello'], 'note': domain} for domain in domains}
+                self.private(store, json.dumps({'version': 1, **({'default': default} if default else {}), 'domains': records}))
+                before = self.default.read_bytes()
+                self.typed('setup', *options, code=1)
+                saved = json.loads(store.read_text())
+                self.assertEqual((saved['domains'], saved.get('default')), ({**records, 'example.org': new}, kept))
+                self.assertEqual(self.default.read_bytes(), before)
+
     def test_setup_of_an_exported_domain_keeps_its_zone_id_out_of_another_domains_file(self):
-        told = f'setup is for example.org, because DOMAIN is exported; {self.default} is for example.com, and keeps its domain and zone ID'
+        told = self.told()
         for zone in ('', f"CF_ZONE_ID={'a' * 32}\n"):
             for args in ((), ('--quiet',), ('--dry-run',)):
                 with self.subTest(zone=zone, args=args):

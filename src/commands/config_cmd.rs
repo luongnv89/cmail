@@ -122,9 +122,15 @@ fn domains_path(place: &Place) -> Option<String> {
     matches!(place, Place::Split { .. }).then(|| place.settings_path().display().to_string())
 }
 
+/// Whether a run is at the default location, where a fresh start creates both files. `chosen`: --config gave the
+/// file, which then is one file even there.
+pub fn at_default(source: &Source, chosen: bool) -> bool {
+    !chosen && source.path == config::default_path()
+}
+
 /// Create both files on a fresh start in the default location, unless --config names it; else one file.
 fn init(ui: &Ui, source: &Source, chosen: bool) -> Result<()> {
-    if !chosen && source.path == config::default_path() {
+    if at_default(source, chosen) {
         if let Some(created) = domains::init(&source.path, source.domain.as_deref())? {
             let created: Vec<String> = created.iter().map(|path| path.display().to_string()).collect();
             // cmail setup needs a domain here, so the command has one, or a place for it.

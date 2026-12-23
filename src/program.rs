@@ -160,7 +160,10 @@ impl Program {
         if let Some(split) = self.split.as_ref().filter(|split| is_secret(key) && !split.names_token(key)) {
             return split.shared.clone();
         }
+        // Setup can have created domains.json since.
+        let is_split = |file: &SingleFile| store_beside(&file.path).ok().flatten().is_some();
         match &self.file {
+            Some(file) if is_secret(key) && is_split(file) => self.name.clone(),
             Some(file) if file.domain.is_none() || saved_domain(&file.path) != Some(String::new()) => self.name.clone(),
             _ => self.to_string(),
         }
@@ -270,5 +273,9 @@ mod tests {
         ] {
             assert_eq!(split(domain).for_set(key), name, "{key} for {domain}");
         }
+        // A run that began on a fresh start is in the split layout once setup has created domains.json.
+        let first = Program::for_file("cmail".into(), env.clone(), Some("example.com"), None);
+        assert_eq!(first.for_set("CLOUDFLARE_API_TOKEN"), "cmail");
+        assert_eq!(first.for_set("DEST_EMAIL"), "cmail --domain example.com");
     }
 }

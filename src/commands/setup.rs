@@ -1,6 +1,7 @@
 //! `cmail setup` and `cmail send-as` at a terminal; the commands themselves are [`cmail::setup`]
 //! and [`cmail::send_as`]. How results look and what to do after a stop are worded here.
 
+use super::config_cmd::at_default;
 use crate::cli::SetupArgs;
 use crate::config::{self, Config, Overrides, Place, Source};
 use crate::context::{Context, Trail};
@@ -9,6 +10,7 @@ use crate::output::{self, checks_json, checks_text, envelope};
 use crate::style::{boxed, clean, span, table, Role};
 use crate::term;
 use crate::ui::Ui;
+use cmail::domains;
 use cmail::program::Program;
 use cmail::send_as::SendAs;
 use cmail::setup::{self, Plan, Recovery, Setup, Stopped};
@@ -23,7 +25,7 @@ fn recovery(trail: &Trail) -> String {
 
 /// [`recovery`] for a run whose commands name its file or domain. In the split layout no command changes
 /// DOMAIN, none can save a setting in a file that is still to be created, and none should change DOMAIN in a
-/// file that may be for another domain.
+/// file that may be for another domain. On a fresh start a setting would go to `.env`, which then has a domain.
 fn named_recovery(trail: &Trail, cmail: &Program, split: bool) -> String {
     let mut found = setup::recovery(trail);
     if found.step.starts_with("Configuration")
@@ -45,15 +47,16 @@ fn recovery_text(trail: &Trail, Recovery { step, next, dns }: Recovery, cmail: &
 /// The recovery guide of this run, where `layout` says what its commands are for.
 fn stopped(trail: &Trail, ui: &Ui, layout: Layout) -> String {
     let program = &ui.options.program;
-    if program.is_bare() && program.missing_file("DEST_EMAIL").is_none() {
+    let split = matches!(layout, Layout::Split | Layout::Fresh);
+    if !split && program.is_bare() && program.missing_file("DEST_EMAIL").is_none() {
         return recovery(trail);
     }
-    let guide = named_recovery(trail, program, layout == Layout::Split);
+    let guide = named_recovery(trail, program, split);
     match layout {
         Layout::Own => {
             format!("{guide}This domain has its own configuration file. In the commands above, use: {program}\n")
         }
-        Layout::Split | Layout::File => guide,
+        Layout::Split | Layout::Fresh | Layout::File => guide,
     }
 }
 
@@ -61,6 +64,8 @@ fn stopped(trail: &Trail, ui: &Ui, layout: Layout) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum Layout {
     Split,
+    /// Nowhere yet: the first domain creates the split layout.
+    Fresh,
     /// The own file of the domain that was given.
     Own,
     /// The default file or a chosen one.
@@ -71,6 +76,7 @@ impl Layout {
     fn of(source: &Source, chosen: bool) -> Layout {
         match source.place() {
             Ok(Place::Split { .. }) => Layout::Split,
+            _ if at_default(source, chosen) && domains::is_fresh(&source.path) => Layout::Fresh,
             _ if !chosen && source.domain.is_some() && config::is_own_file(&source.path) => Layout::Own,
             _ => Layout::File,
         }
@@ -89,16 +95,21 @@ pub fn setup(
 ) -> Result<()> {
     ctx.step_silently("Configuration file");
     let trail = Arc::clone(ctx.trail());
-    let layout = Layout::of(&source, chosen);
-    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&stopped(&trail, ui, layout)))));
-    let result = run(ctx, ui, source, file_note, args);
+    // The run can create the files, so look when it stops.
+    let layout = {
+        let source = source.clone();
+        move || Layout::of(&source, chosen)
+    };
+    let at_stop = layout.clone();
+    ui.on_interrupt(Some(Box::new(move |ui| ui.always(&stopped(&trail, ui, at_stop())))));
+    let result = run(ctx, ui, source, chosen, file_note, args);
     ui.on_interrupt(None);
     match result {
         Ok(()) => Ok(()),
         Err(error @ Error::Usage(_)) => Err(error),
         Err(error) => {
             let code = ui.report(&error);
-            ctx.text(&stopped(ctx.trail(), ui, layout));
+            ctx.text(&stopped(ctx.trail(), ui, layout()));
             Err(Error::Exit(if matches!(code, 2 | 3 | 130 | 143) { code } else { 1 }))
         }
     }
@@ -124,10 +135,18 @@ fn unreadable(ctx: &Context<'_>, ui: &Ui, error: &Error, advice: &str) -> Result
     Err(Error::Exit(3))
 }
 
-fn run(ctx: &Context<'_>, ui: &Ui, source: Source, file_note: Option<String>, args: &SetupArgs) -> Result<()> {
+fn run(
+    ctx: &Context<'_>,
+    ui: &Ui,
+    source: Source,
+    chosen: bool,
+    file_note: Option<String>,
+    args: &SetupArgs,
+) -> Result<()> {
     let cmail = &ui.options.program;
+    let at_default = at_default(&source, chosen);
     let setup = match Setup::load(source.path, overrides(source.domain, args)) {
-        Ok(setup) => setup.with_cmail(cmail),
+        Ok(setup) => setup.with_cmail(cmail).at_default(at_default),
         Err(error) => {
             let advice = "cmail: could not load config; correct the selected private configuration.\n";
             return unreadable(ctx, ui, &error, advice);
