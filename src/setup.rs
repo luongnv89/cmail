@@ -71,6 +71,18 @@ impl Setup {
         self.config.get("DRY_RUN") == "1"
     }
 
+    /// Say so when an exported `DOMAIN` chose another domain than the one the file is for. A domain given for
+    /// this run needs no warning: the file becomes that one's.
+    fn warn_other_domain(&self, ctx: &Context<'_>) {
+        let given = self.overrides.domain.as_ref().is_some_and(|domain| !domain.is_empty());
+        if let Some(saved) = self.config.other_domain().filter(|_| !given) {
+            let (domain, path) = (self.config.get("DOMAIN"), self.config.path.display());
+            ctx.warn(format!(
+                "setup is for {domain}, because DOMAIN is exported; {path} is for {saved}, and keeps its domain and zone ID — to set up {saved}, unset DOMAIN"
+            ));
+        }
+    }
+
     /// Run the nine steps and return the configuration they saved.
     pub fn run_in(self, ctx: &Context<'_>) -> std::result::Result<Config, Stopped> {
         if self.dry_run() {
@@ -78,6 +90,7 @@ impl Setup {
             usage(problem.next("; ", "set DRY_RUN=0 to run setup"))?;
         }
         let godaddy = self.config.registrar() == "godaddy";
+        self.warn_other_domain(ctx);
         ctx.info("Setting up RECEIVING: your custom addresses will forward to an inbox you already use.");
         let cmail = &self.cmail;
         ctx.note(format!("Sending is optional and not part of this setup ({cmail} send-as, only if you want it)."));
@@ -141,7 +154,7 @@ impl Setup {
         ensure_token(ctx, &mut config, &mut cf, given)?;
         ctx.check()?;
         let (zone, nameservers) = zone_ensure(ctx, &config, &cf)?;
-        config.set("CF_ZONE_ID", &zone)?;
+        config.set_zone_id(&zone)?;
         ctx.check()?;
         if godaddy {
             ctx.reached_nameservers(Nameservers::Update);
@@ -165,6 +178,7 @@ impl Setup {
     pub fn plan(&self, ctx: &Context<'_>) -> Result<Plan> {
         let config = &self.config;
         config.ready()?;
+        self.warn_other_domain(ctx);
         let mut cf = Cf::new(config)?;
         cf.set_cmail(&self.cmail);
         let (domain, dest) = (config.get("DOMAIN").to_string(), config.get("DEST_EMAIL").to_string());

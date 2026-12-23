@@ -837,17 +837,35 @@ impl Config {
         }
         // Errors name the zone ID for a DOMAIN other than the one this has, as when it was saved first.
         let named = if key == "DOMAIN" && self.get("DOMAIN") != value { "CF_ZONE_ID" } else { key };
-        let locked = match self.lock() {
-            // An error about domains.json says what to correct in it.
-            Err(Error::Config(_)) if store_path(&self.path).is_none() => {
-                let problem = Problem::new(format!("could not save {named}"));
-                return config_error(problem.next("; ", "check file permissions"));
-            }
-            locked => locked?,
-        };
+        let locked = self.lock_to_save(named)?;
         let new_domain = key == "DOMAIN" && locked.split.is_none() && locked.get("DOMAIN") != value;
         let zone = new_domain.then_some(("CF_ZONE_ID", ""));
         self.save_named(locked, &zone.into_iter().chain([(key, value)]).collect::<Vec<_>>(), named)
+    }
+
+    /// Save the zone ID of the domain that this is for, which an exported `DOMAIN` may have chosen. A single
+    /// file that names no domain is for this one from now on. One for another domain is not changed: only this
+    /// run uses the zone ID then.
+    pub fn set_zone_id(&mut self, zone: &str) -> Result<()> {
+        const KEY: &str = "CF_ZONE_ID";
+        let locked = self.lock_to_save(KEY)?;
+        let (domain, saved) = (self.get("DOMAIN").to_string(), locked.get("DOMAIN"));
+        if locked.split.is_some() || saved.eq_ignore_ascii_case(&domain) {
+            return self.save(locked, &[(KEY, zone)]);
+        }
+        if saved.is_empty() {
+            return self.save(locked, &[("DOMAIN", &domain), (KEY, zone)]);
+        }
+        self.put(KEY, zone);
+        Ok(())
+    }
+
+    /// The domain that the single file is for, when this is for another one.
+    pub fn other_domain(&self) -> Option<String> {
+        let saved = self.reread().ok().flatten().filter(|_| self.chosen.is_none())?;
+        let (domain, saved) = (self.get("DOMAIN"), value_of(&saved, "DOMAIN"));
+        let differs = !domain.is_empty() && !saved.is_empty() && !saved.eq_ignore_ascii_case(domain);
+        differs.then(|| saved.to_string())
     }
 
     /// In the split layout, add the domain that this is for to `domains.json` if it is not there; an error
@@ -908,6 +926,18 @@ impl Config {
     /// Read the files and keep other programs from writing to them until the result is saved or dropped.
     pub fn lock(&self) -> Result<Locked> {
         self.lock_or_wait(|| {})
+    }
+
+    /// [`Config::lock`] to save `named`, which the error of a single file names.
+    fn lock_to_save(&self, named: &str) -> Result<Locked> {
+        match self.lock() {
+            // An error about domains.json says what to correct in it.
+            Err(Error::Config(_)) if store_path(&self.path).is_none() => {
+                let problem = Problem::new(format!("could not save {named}"));
+                config_error(problem.next("; ", "check file permissions"))
+            }
+            locked => locked,
+        }
     }
 
     /// [`Config::lock`], calling `waiting` once, before it waits, if another program holds the lock.
@@ -1224,8 +1254,16 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 fn create_from_template(path: &Path) -> std::io::Result<()> {
     let _lock = lock_directory(path, LOCK_WAIT)?; // no program may change it before it is complete
-    let template = if store_path(path).is_some() { SECRETS_TEMPLATE } else { TEMPLATE };
-    write_new(path, template.as_bytes())
+    write_new(path, template(path).as_bytes())
+}
+
+/// What a new file at `path` holds: only tokens in the split layout.
+fn template(path: &Path) -> &'static str {
+    if store_path(path).is_some() {
+        SECRETS_TEMPLATE
+    } else {
+        TEMPLATE
+    }
 }
 
 /// A new private file, for the holder of the lock. It never replaces one, and leaves none if it fails.
@@ -1273,15 +1311,16 @@ pub fn delete_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Create a private template, for `domain` if given. False when there is a file already, which is kept.
+/// Create a private template, for `domain` if given; a split `.env` is for every domain, so it names none.
+/// False when there is a file already, which is kept.
 pub fn init(path: &Path, domain: Option<&str>) -> Result<bool> {
     if exists_or_link(path) {
         read_file(path)?;
         return Ok(false);
     }
-    let domain = domain.map(str::to_ascii_lowercase);
+    let domain = domain.filter(|_| store_path(path).is_none()).map(str::to_ascii_lowercase);
     let settings: Vec<(&str, &str)> = domain.iter().map(|domain| ("DOMAIN", domain.as_str())).collect();
-    create_files(&[(path.to_path_buf(), with_settings(TEMPLATE.as_bytes(), &settings))])?;
+    create_files(&[(path.to_path_buf(), with_settings(template(path).as_bytes(), &settings))])?;
     Ok(true)
 }
 
@@ -1811,6 +1850,20 @@ mod tests {
         // The other template has every setting; SAVED_INBOXES and DRY_RUN only as comments.
         let full = parse(TEMPLATE.as_bytes()).unwrap();
         assert!(KEYS.iter().all(|key| full.iter().any(|(k, _)| k == key) || TEMPLATE.contains(&format!("\n#{key}="))));
+    }
+
+    #[test]
+    fn a_new_split_env_holds_only_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path(), &[("domains.json", r#"{"version": 1}"#)]);
+        let env = dir.path().join(".env");
+        assert!(init(&env, Some("example.org")).unwrap());
+        assert_eq!(fs::read_to_string(&env).unwrap(), SECRETS_TEMPLATE);
+        assert!(ignored(&Place::at(&env).unwrap()).is_empty());
+        // Any other file there is a single one, with every setting.
+        let single = dir.path().join("single.env");
+        assert!(init(&single, Some("Example.org")).unwrap());
+        assert!(saved_for(&single, "example.org"));
     }
 
     #[test]

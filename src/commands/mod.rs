@@ -18,10 +18,7 @@ use crate::ui::Ui;
 use cmail::program::{can_be_for_another, Program};
 use std::path::{Path, PathBuf};
 
-/// The configuration file and domain of this run, and how messages name this program, so that a command
-/// they suggest is for the same file and domain. In the split layout they name the domain with --domain. For
-/// single files they name the file with --config, unless the command finds it without, and the domain only
-/// if the file is not for it.
+/// What [`select`] found for a run.
 pub struct Selected {
     pub source: Source,
     pub program: Program,
@@ -29,6 +26,10 @@ pub struct Selected {
     pub domain: Result<()>,
 }
 
+/// The configuration file and domain of this run, and how messages name this program, so that a command
+/// they suggest is for the same file and domain. In the split layout they name the domain with --domain. For
+/// single files they name the file with --config, unless the command finds it without, and the domain only
+/// if the file is not for it.
 pub fn select(cli: &cli::Cli) -> Selected {
     let selected = |source, program| Selected { source, program, domain: Ok(()) };
     let Global { config: chosen, domain, .. } = &cli.global;

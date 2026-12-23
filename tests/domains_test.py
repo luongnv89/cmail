@@ -1379,6 +1379,37 @@ class Domains(unittest.TestCase):
         self.assertEqual(zones('--config', single, '--domain', 'example.org', env=exported), {org})
         self.assertEqual(zones('--config', single, env={'DOMAIN': 'example.com'}), {com})
 
+    def test_setup_of_an_exported_domain_keeps_its_zone_id_out_of_another_domains_file(self):
+        told = f'setup is for example.org, because DOMAIN is exported; {self.default} is for example.com, and keeps its domain and zone ID'
+        for zone in ('', f"CF_ZONE_ID={'a' * 32}\n"):
+            for args in ((), ('--quiet',), ('--dry-run',)):
+                with self.subTest(zone=zone, args=args):
+                    self.private(self.default, config('example.com', 'token-com') + zone)
+                    before = self.files()
+                    out, err = self.cmail('setup', *args, env={'DOMAIN': 'example.org'}, terminal=True)
+                    self.assertIn(told, err)
+                    self.assertIn('hello@example.org', out)  # the later steps have the zone ID that is not saved
+                    self.assertEqual(self.files(), before)
+                    self.assertIn('hello@example.com', self.cmail('list')[0])
+        # The same domain in the file and the variable: nothing to tell, and the zone ID is saved.
+        self.private(self.default, config('Example.com', 'token-com'))
+        _, err = self.cmail('setup', env={'DOMAIN': 'example.COM'}, terminal=True)
+        self.assertNotIn('is exported', err)
+        self.assertEqual(self.default.read_text(), config('Example.com', 'token-com') + f"CF_ZONE_ID='{'a' * 32}'\n")
+
+    def test_setup_of_an_exported_domain_names_it_in_a_file_without_one(self):
+        com, org = (config(domain, 'token-com') for domain in ('example.com', 'example.org'))
+        for text in (com.replace('example.com', ''), com.replace('DOMAIN=example.com\n', ''),
+                     com.replace('example.com', '') + f"CF_ZONE_ID={'a' * 32}\n"):
+            with self.subTest(text=text):
+                self.private(self.default, text)
+                _, err = self.cmail('setup', env={'DOMAIN': 'Example.org'}, terminal=True)
+                self.assertNotIn('is exported', err)
+                saved = self.default.read_text()
+                self.assertEqual(sorted(saved.replace("'", '').splitlines()), sorted((org + f"CF_ZONE_ID={'c' * 32}").splitlines()))
+                self.assertIn('hello@example.org', self.cmail('list')[0])
+                self.assertIn('hello@example.com', self.cmail('list', env={'DOMAIN': 'example.com'})[0])
+
     def test_exported_variables_that_replace_what_is_saved_for_a_domain_are_named(self):
         store = self.choose('example.com', 'example.com', 'example.org')
         replaced = 'DOMAIN is exported, so example.org is used instead of example.com; unset it, or choose with --domain'
