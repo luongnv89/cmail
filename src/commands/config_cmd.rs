@@ -87,23 +87,25 @@ pub fn migrate(ctx: &Context<'_>, ui: &Ui, default: &Path, dry_run: bool, yes: b
 }
 
 /// The command that brings the files in `backup` back. The new files go there first, because they can have tokens and
-/// domains by then that nothing else has.
+/// domains by then that nothing else has. domains.json is the first: without it, a second run stops there and
+/// overwrites nothing.
 fn way_back(default: &Path, backup: &Path) -> String {
     let path = |path: &Path| quoted(&path.display().to_string());
-    let (store, own) = (default.with_file_name("domains.json"), backup.join("domains"));
+    let (store, own) = (default.with_file_name("domains.json"), default.with_file_name("domains"));
     let mut command = format!(
         "mv {} {} && mv {} {}",
-        path(default),
-        path(&backup.join("env-with-domains-json")),
         path(&store),
-        path(&backup.join("domains.json"))
+        path(&backup.join("domains.json")),
+        path(default),
+        path(&backup.join("env-with-domains-json"))
     );
     // One by one, because cp -R refuses to copy to a domains/ that is a link.
     if backup.join(".env").exists() {
         command += &format!(" && cp {} {}", path(&backup.join(".env")), path(default));
     }
-    if std::fs::read_dir(&own).is_ok_and(|mut files| files.next().is_some()) {
-        command += &format!(" && cp {}/*.env {}", path(&own), path(&default.with_file_name("domains")));
+    let copies = backup.join("domains");
+    if std::fs::read_dir(&copies).is_ok_and(|mut files| files.next().is_some()) {
+        command += &format!(" && mkdir -p {} && cp {}/*.env {}", path(&own), path(&copies), path(&own));
     }
     command
 }

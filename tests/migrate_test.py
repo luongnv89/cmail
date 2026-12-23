@@ -275,16 +275,16 @@ class Migrate(unittest.TestCase):
         self.shell(command)
         self.assertIn('example.edu', self.store.read_text())
 
-    def shell(self, command):
-        """Paste a printed command."""
+    def shell(self, command, stops=False):
+        """Paste a printed command, which works unless it `stops`."""
         (self.home / 'cmail').unlink(missing_ok=True)
         (self.home / 'cmail').symlink_to(BIN)
         result = subprocess.run(['/bin/sh', '-c', command], timeout=20, cwd='/', capture_output=True, text=True,
                                 env={**self.env, 'PATH': f"{self.home}:{self.env['PATH']}"})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode != 0, stops, result.stdout + result.stderr)
 
-    def go_back(self, out):
-        self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1])
+    def go_back(self, out, **options):
+        self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1], **options)
 
     def test_the_printed_command_brings_the_old_files_back(self):
         for files in ({'env': self.MAIN, 'example_org': self.ORG, 'example_net': self.NET}, {'example_org': self.ORG}):
@@ -298,6 +298,7 @@ class Migrate(unittest.TestCase):
                 self.assertIn(f'The old files are in {backup}. They hold your tokens', out)
                 self.assertEqual({oct(p.stat().st_mode & 0o777) for p in (backup, backup / 'domains')}, {'0o700'})
                 self.assertEqual(self.tree(backup), old)
+                (self.directory / 'domains').rmdir()  # it is empty now
                 self.go_back(out)
                 self.assertEqual(self.tree(), old)
         # domains/ can be a link to another directory.
@@ -323,6 +324,10 @@ class Migrate(unittest.TestCase):
             kept += [f'new{number}.example.edu', f'token-new-{number}0', f'token-new-{number}4']
             self.go_back(out)
             self.assertEqual(self.tree(), old)
+            # A second time it stops before it changes anything.
+            backups = [self.tree(backup) for backup in self.backups()]
+            self.go_back(out, stops=True)
+            self.assertEqual((self.tree(), [self.tree(backup) for backup in self.backups()]), (old, backups))
             # The next migration does not use the same backup, so the second way back keeps these too.
             copies = ''.join(body for backup in self.backups() for body, _ in self.tree(backup).values())
             for text in kept:
