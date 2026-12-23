@@ -212,13 +212,17 @@ fn needs_settings(command: &Command) -> bool {
 /// given with --config.
 fn refuse_removed(ui: &Ui, command: Option<&Command>, source: &Source, option: Option<&str>) -> Result<()> {
     let Some((env, domain)) = config::removed_domain(&source.path) else { return Ok(()) };
-    // The other settings can be exported too, and then no file is needed.
-    let exported = source.domain.is_none() && std::env::var_os("DOMAIN").is_some_and(|domain| !domain.is_empty());
+    let given = source.domain.is_some();
+    let exported = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    // A run that finds everything it needs in the environment and the options needs no file.
     let refused = match command {
-        None | Some(Command::List | Command::Status | Command::Forward(_) | Command::Doctor { .. }) => true,
-        Some(command) => needs_settings(command), // the others can create the file, or use none
+        None | Some(Command::List | Command::Status | Command::Forward(_)) => {
+            !exported("CLOUDFLARE_API_TOKEN") || !(given || exported("DOMAIN"))
+        }
+        Some(Command::Doctor { .. } | Command::Config { command: Some(ConfigCommand::Set { .. }) }) => true,
+        Some(command) => needs_settings(command) && (given || !exported("DOMAIN")),
     };
-    if exported || !refused {
+    if !refused {
         return Ok(());
     }
     let problem =

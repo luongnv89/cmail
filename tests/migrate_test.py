@@ -316,8 +316,19 @@ class Migrate(unittest.TestCase):
                     self.assertEqual(json.loads(out)['data']['checks'][0]['state'], 'fail')
                     self.assertNotIn('config init', out + err)
                     self.assertIn(message, ' '.join(err.split()))
+            # An exported domain does not replace the file that these need.
+            for args in (('config', 'set', 'NOTIFY_FROM', 'x'), ('doctor', '--offline'), ('list',)):
+                with self.subTest(args=args, options=options, env=env, exported='DOMAIN'):
+                    _, err = self.run_cmail(*args, *options, env={**env, 'DOMAIN': 'example.org'}, code=3)
+                    self.assertIn(message, ' '.join(err.split()))
         self.assertEqual(self.tree(), before)
         self.assertFalse(self.auth.exists())  # and Cloudflare is never asked
+        # These need only a domain and a token, so without a file they work with both given, as in 0.8.0.
+        for given, env in ((('--domain', 'example.org'), {}), ((), {'DOMAIN': 'example.org'})):
+            with self.subTest(given=given, env=env):
+                self.run_cmail('list', '--config', self.own('example.org'), *given, env={**env, 'CLOUDFLARE_API_TOKEN': 'token-env'}, code=1)
+                self.assertTrue(self.auth.exists())  # the fixture knows no zone, but it was asked
+                self.auth.unlink()
         # The other old paths still work, and the printed command is for domains.json, also where a variable names the old path.
         self.assertIn('me@example.net', self.run_cmail('config', 'show', '--config', self.own('example.net'))[0])
         self.env['CMAIL_CONFIG'] = str(self.own('example.org'))
