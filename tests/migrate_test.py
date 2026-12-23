@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -275,16 +276,17 @@ class Migrate(unittest.TestCase):
         self.shell(command)
         self.assertIn('example.edu', self.store.read_text())
 
-    def shell(self, command, stops=False):
-        """Paste a printed command, which works unless it `stops`."""
+    def shell(self, command, stops=False, program='/bin/sh'):
+        """Paste a printed command in a shell, where it works unless it `stops`, and return what it says on stderr."""
         (self.home / 'cmail').unlink(missing_ok=True)
         (self.home / 'cmail').symlink_to(BIN)
-        result = subprocess.run(['/bin/sh', '-c', command], timeout=20, cwd='/', capture_output=True, text=True,
+        result = subprocess.run([program, '-c', command], timeout=20, cwd='/', capture_output=True, text=True,
                                 env={**self.env, 'PATH': f"{self.home}:{self.env['PATH']}"})
         self.assertEqual(result.returncode != 0, stops, result.stdout + result.stderr)
+        return result.stderr
 
     def go_back(self, out, **options):
-        self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1], **options)
+        return self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1], **options)
 
     def test_the_printed_command_brings_the_old_files_back(self):
         for files in ({'env': self.MAIN, 'example_org': self.ORG, 'example_net': self.NET}, {'example_org': self.ORG}):
@@ -342,7 +344,8 @@ class Migrate(unittest.TestCase):
         # As `domains import` of cmail 0.8.0 does, which still works if .env has no named token.
         newer = config('example.net', 'token-newer')
         self.write(example_net=newer)
-        self.go_back(out)
+        self.assertEqual(self.go_back(out),
+                         f'kept domains/example.net.env, which was saved since; the older one is in {backup.name}\n')
         self.assertEqual(self.tree(), {**old, 'domains/example.net.env': (newer, '0o600')})
         self.assertEqual((backup / 'domains/example.net.env').read_text(), self.NET)
 
@@ -365,12 +368,13 @@ class Migrate(unittest.TestCase):
             return self.tree(), [self.tree(backup) for backup in self.backups()]
 
         before = files()
-        self.go_back(printed[0], stops=True)
+        used = f'{self.backups()[0].name} was used to go back already; nothing was changed\n'
+        self.assertEqual(self.go_back(printed[0], stops=True), used)
         self.assertEqual(files(), before)
         # Nor if only one of the new files is still in that backup.
         (self.backups()[0] / 'domains.json').rename(self.home / 'domains.json')
         before = files()
-        self.go_back(printed[0], stops=True)
+        self.assertEqual(self.go_back(printed[0], stops=True), used)
         self.assertEqual(files(), before)
         (self.home / 'domains.json').rename(self.backups()[0] / 'domains.json')
         self.go_back(printed[1])
@@ -378,6 +382,18 @@ class Migrate(unittest.TestCase):
         copies = ''.join(body for backup in self.backups() for body, _ in self.tree(backup).values())
         for text in kept:
             self.assertIn(text, copies)
+
+    def test_the_way_back_works_in_every_shell(self):
+        self.old_layout()
+        old = self.tree()
+        for program in filter(None, map(shutil.which, ('sh', 'dash', 'bash', 'zsh', 'fish'))):
+            with self.subTest(program=program):
+                out, _ = self.migrate('--yes')
+                self.go_back(out, program=program)
+                self.assertEqual(self.tree(), old)
+                self.assertIn('nothing was changed', self.go_back(out, program=program, stops=True))
+        # One command with quoted words means the same in all of them, also where fish is not installed.
+        self.assertRegex(out, r"(?m)^To go back to cmail 0\.8\.0, run: sh -c '[^'\\]*' sh( '[^'\\]*')+$")
 
     @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
     def test_the_way_back_fails_if_a_file_cannot_be_copied(self):

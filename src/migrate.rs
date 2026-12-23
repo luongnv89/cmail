@@ -210,7 +210,8 @@ fn finish(default: &Path, store: &Store) -> Result<Plan> {
     let env = env.map_or(Ok(Vec::new()), |env| config::parse(env))?;
     let changed = plan.sources().into_iter().filter_map(|(_, old)| {
         let used = Config::of_split(env.clone(), store, &old.domain).ok().filter(|_| store.has(&old.domain))?;
-        let names = differences(&Config::of_file(config::parse(&old.bytes).ok()?, &old.domain), &used);
+        let mut names = differences(&Config::of_file(config::parse(&old.bytes).ok()?, &old.domain), &used);
+        names.retain(|key| !config::value_of(&old.saved, key).is_empty()); // else the backup does not have it either
         let is_not_used = "because domains.json has other settings for";
         (!names.is_empty())
             .then(|| format!("{} in {}, {is_not_used} {}", names.join(", "), plan.name(&old.path), old.domain))
@@ -1041,6 +1042,23 @@ mod tests {
         write(&env, &format!("{}DEST_EMAIL=new@example.net\n", fs::read_to_string(&env).unwrap()));
         let shown = plan(&env).unwrap().lines("", "").join("\n");
         assert!(shown.contains("Only in the backup:\n  DEST_EMAIL in .env, which is for no domain\n"), "{shown}");
+    }
+
+    #[test]
+    fn a_leftover_file_with_only_a_token_has_no_settings_in_the_backup() {
+        let (_directory, env) = old_layout(&mixed());
+        migrate(&env);
+        // An old cmail that saves a token writes only these.
+        let cleaned = fs::read_to_string(&env).unwrap();
+        write(&env, &format!("{cleaned}CF_ZONE_ID=\nDOMAIN=b.org\n"));
+        let shown = plan(&env).unwrap().lines("", "").join("\n");
+        assert!(shown.contains("Remove from .env: DOMAIN") && !shown.contains("Only in the backup"), "{shown}");
+        write(&env, &cleaned);
+        let own = config::domain_path(&env, "b.org").unwrap();
+        write(&own, "DOMAIN=b.org\nCF_ZONE_ID=\nCLOUDFLARE_API_TOKEN=new\n");
+        let shown = plan(&env).unwrap().lines("", "").join("\n");
+        let line = "CLOUDFLARE_API_TOKEN in domains/b.org.env, because domains.json has other settings for b.org";
+        assert!(shown.contains(&format!("Only in the backup:\n  {line}\n")), "{shown}");
     }
 
     #[test]

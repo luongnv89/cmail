@@ -86,33 +86,35 @@ pub fn migrate(ctx: &Context<'_>, ui: &Ui, default: &Path, dry_run: bool, yes: b
     Ok(())
 }
 
+/// What [`way_back`] runs, with the directory, the name of the backup in it, and the files to copy from there.
+const WAY_BACK: &str = concat!(
+    r#"set -e; cd "$1"; backup=$2; shift 2; "#,
+    r#"if test -e "$backup/domains.json" || test -e "$backup/env-with-domains-json"; "#,
+    r#"then echo "$backup was used to go back already; nothing was changed" >&2; exit 1; fi; "#,
+    r#"mkdir -p domains; mv domains.json "$backup/domains.json"; mv .env "$backup/env-with-domains-json"; "#,
+    r#"for file; do if test -e "$file"; "#,
+    r#"then echo "kept $file, which was saved since; the older one is in $backup" >&2; "#,
+    r#"else cp "$backup/$file" "$file"; fi; done"#
+);
+
 /// The command that brings the files in `backup` back. The new files go there first, because they can have tokens and
 /// domains by then that nothing else has. For the same reason nothing is overwritten, whenever the command runs: it
 /// stops before any change if `backup` has new files already, and a file that is in domains/ by then stays, because
 /// cmail 0.8.0 saved it after the migration. Its older copy is still in `backup`.
+///
+/// It is one command with quoted words, because fish has another syntax than sh for the rest.
 fn way_back(default: &Path, backup: &Path) -> String {
-    let path = |path: &Path| quoted(&path.display().to_string());
-    let (store, own) = (default.with_file_name("domains.json"), default.with_file_name("domains"));
-    let (new_store, new_env) = (path(&backup.join("domains.json")), path(&backup.join("env-with-domains-json")));
-    let mut command = format!(
-        "test ! -e {new_store} && test ! -e {new_env} && mv {} {new_store} && mv {} {new_env}",
-        path(&store),
-        path(default)
-    );
-    // One by one, because cp -R refuses to copy to a domains/ that is a link.
+    let own = std::fs::read_dir(backup.join("domains")).into_iter().flatten().flatten();
+    let own = own.map(|file| format!("domains/{}", file.file_name().to_string_lossy()));
+    let mut files: Vec<String> = own.filter(|name| name.ends_with(".env")).collect();
+    files.sort();
     if backup.join(".env").exists() {
-        command += &format!(" && cp {} {}", path(&backup.join(".env")), path(default));
+        files.insert(0, ".env".into());
     }
-    let copies = backup.join("domains");
-    if std::fs::read_dir(&copies).is_ok_and(|mut files| files.next().is_some()) {
-        let (own, copies) = (path(&own), path(&copies));
-        let target = format!("{own}/\"${{file##*/}}\"");
-        // In a subshell, so that exit does not close the terminal.
-        command += &format!(
-            " && mkdir -p {own} && (for file in {copies}/*.env; do test -e {target} || cp \"$file\" {target} || exit 1; done)"
-        );
-    }
-    command
+    let directory = default.parent().unwrap_or(Path::new("/")).display().to_string();
+    let name = backup.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let words: Vec<String> = [directory, name].iter().chain(&files).map(|word| quoted(word)).collect();
+    format!("sh -c {} sh {}", quoted(WAY_BACK), words.join(" "))
 }
 
 /// The path of `domains.json`; `None` for a single file.
