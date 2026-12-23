@@ -80,8 +80,8 @@ pub struct Done {
     pub domains: Vec<String>,
     /// The directory with the copies, which hold tokens.
     pub backup: PathBuf,
-    /// The files to delete before the backup is copied back, to have the old layout again. `None` when the backup
-    /// has only what was removed now.
+    /// The files that must go before the backup is copied back, to have the old layout again. `None` when the backup
+    /// has only what was removed now, or not every token.
     pub restore: Option<Vec<PathBuf>>,
 }
 
@@ -198,6 +198,13 @@ fn finish(default: &Path, store: &Store) -> Result<Plan> {
         } else {
             plan.cleaned = plan.clean(&main.bytes, &main.saved, store);
         }
+    }
+    // Without settings in .env, only shared tokens are left to remove. An earlier run has done that with the settings
+    // if the backup has some; a token that is there now was set since.
+    let has_settings =
+        |env: &Path| config::read_file(env).is_ok_and(|saved| !config::domain_settings(&saved).is_empty());
+    if !has_settings(default) && plan.existing_backup().is_some_and(|backup| has_settings(&backup.join(".env"))) {
+        plan.cleaned = None;
     }
     let env = plan.cleaned.as_ref().or(plan.main.as_ref().map(|main| &main.bytes));
     let env = env.map_or(Ok(Vec::new()), |env| config::parse(env))?;
@@ -990,6 +997,35 @@ mod tests {
         assert_eq!(copy(".env"), "DEST_EMAIL=me@example.net\nCLOUDFLARE_API_TOKEN=nine\n");
         // Named tokens, which v0.8.0 refuses, are not lost either.
         assert!(copy(WITH_NAMES).contains("CF_SENDING_TOKEN__CLIENT=named"));
+    }
+
+    #[test]
+    fn a_shared_token_that_was_set_after_env_was_cleaned_stays() {
+        let files = [(".env", file("a.com", ["one", "", ""])), ("domains/b.org.env", file("b.org", ["", "", ""]))];
+        let (_directory, env) = old_layout(&files);
+        let calls = Cell::new(0);
+        let mut stop = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 {
+                die("stopped")
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(message(plan(&env).unwrap().apply(None, &mut stop)), "stopped");
+        assert!(used(&env, "b.org").contains(&"CLOUDFLARE_API_TOKEN=".to_string()));
+        config::set_token(&env, "CLOUDFLARE_API_TOKEN", None, None, "one").unwrap();
+        migrate(&env);
+        assert!(used(&env, "b.org").contains(&"CLOUDFLARE_API_TOKEN=one".to_string()));
+        assert!(plan(&env).unwrap().is_empty());
+        // A default file with only tokens looks the same before it is cleaned.
+        let tokens_only = [(".env", "CLOUDFLARE_API_TOKEN=one\n".to_string()), files[1].clone()];
+        let (_directory, env) = old_layout(&tokens_only);
+        calls.set(1);
+        assert_eq!(message(plan(&env).unwrap().apply(None, &mut stop)), "stopped");
+        assert!(config::store_beside(&env).unwrap().is_some());
+        migrate(&env);
+        assert!(used(&env, "b.org").contains(&"CLOUDFLARE_API_TOKEN=".to_string()));
     }
 
     #[test]

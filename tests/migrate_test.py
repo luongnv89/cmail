@@ -295,8 +295,15 @@ class Migrate(unittest.TestCase):
                 self.assertIn(f'The old files are in {backup}. They hold your tokens', out)
                 self.assertEqual({oct(p.stat().st_mode & 0o777) for p in (backup, backup / 'domains')}, {'0o700'})
                 self.assertEqual(self.tree(backup), old)
+                self.run_cmail('domains', 'add', 'example.edu')
+                new = self.tree()
                 self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1])
                 self.assertEqual(self.tree(), old)
+                # The new files are not lost: no copy has the domain that was added.
+                moved = self.tree(backup)
+                self.assertEqual(moved['domains.json'], new['domains.json'])
+                if 'env' not in files:
+                    self.assertEqual(moved['env-with-domains-json'], new['.env'])
         # domains/ can be a link to another directory.
         (self.directory / 'domains').rename(self.home / 'elsewhere')
         (self.directory / 'domains').symlink_to(self.home / 'elsewhere')

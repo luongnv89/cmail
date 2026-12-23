@@ -82,8 +82,11 @@ pub fn migrate(ctx: &Context<'_>, ui: &Ui, default: &Path, dry_run: bool, yes: b
     ));
     if let Some(files) = &done.restore {
         let path = |path: &Path| quoted(&path.display().to_string());
-        let files: Vec<String> = files.iter().map(|file| path(file)).collect();
-        let mut command = format!("rm {}", files.join(" "));
+        // Moved, not deleted: domains.json can have domains and settings by then that no copy has.
+        let kept =
+            |file: &Path| done.backup.join(if file == default { "env-with-domains-json" } else { "domains.json" });
+        let moves: Vec<String> = files.iter().map(|file| format!("mv {} {}", path(file), path(&kept(file)))).collect();
+        let mut command = moves.join(" && ");
         // One by one, because cp -R refuses to copy to a domains/ that is a link.
         if done.backup.join(".env").exists() {
             command += &format!(" && cp {} {env}", path(&done.backup.join(".env")), env = path(default));
