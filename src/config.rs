@@ -344,11 +344,20 @@ impl Chosen {
 
 /// What `env` and `store` say for `domain`, under the names a single file has. Read `store` first: a save
 /// replaces `.env` first, so a record never names a token that this does not see yet.
-fn read_split(env: &Path, store: &Store, domain: &str) -> Result<(Vec<(String, String)>, Chosen)> {
+fn read_split(env: &Path, store: &Store, domain: &str) -> Result<(Settings, Chosen)> {
+    split_settings(store, domain, || if exists_or_link(env) { read_file(env) } else { Ok(Vec::new()) })
+}
+
+/// [`read_split`] with `read_env` for the assignments in `.env`.
+fn split_settings(
+    store: &Store,
+    domain: &str,
+    read_env: impl FnOnce() -> Result<Settings>,
+) -> Result<(Settings, Chosen)> {
     let name = domain.to_ascii_lowercase();
     let record = if name.is_empty() { None } else { store.record(&name)? };
     let chosen = Chosen { name, record };
-    let mut saved = if exists_or_link(env) { read_file(env)? } else { Vec::new() };
+    let mut saved = read_env()?;
     saved.retain(|(key, _)| is_secret(key)); // [`ignored`] names the others
     for (shared, named) in chosen.named_tokens() {
         let token = value_of(&saved, &named).to_string(); // empty if missing, never the shared one
@@ -490,7 +499,7 @@ pub fn read_file(path: &Path) -> Result<Vec<(String, String)>> {
 }
 
 /// The content of a file that only the user can read.
-fn read_private(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
     let (bytes, mode) = read_owned(path)?;
     if mode != 0o600 {
         return config_error("selected config must have mode 600 (chmod 600 on the selected file)");
@@ -703,6 +712,20 @@ impl Config {
         Config::merge(env, unset(), &Overrides { domain: Some(domain.to_string()), ..Overrides::default() })
     }
 
+    /// What `domain` has when a single file for it, or for none, holds `saved`. With defaults, but without the
+    /// environment.
+    pub(crate) fn of_file(saved: Settings, domain: &str) -> Config {
+        let overrides = Overrides { domain: Some(domain.to_string()), ..Overrides::default() };
+        Config::assemble(PathBuf::new(), unset(), &overrides, saved, None)
+    }
+
+    /// The same in the split layout, when `.env` holds `env` and `domains.json` holds `store`.
+    pub(crate) fn of_split(env: Settings, store: &Store, domain: &str) -> Result<Config> {
+        let (saved, chosen) = split_settings(store, domain, || Ok(env))?;
+        let overrides = Overrides { domain: Some(domain.to_string()), ..Overrides::default() };
+        Ok(Config::assemble(PathBuf::new(), unset(), &overrides, saved, Some(chosen)))
+    }
+
     fn merge(path: PathBuf, mut values: HashMap<String, Option<String>>, overrides: &Overrides) -> Result<Config> {
         let place = Place::at(&path)?;
         let path = place.path().to_path_buf();
@@ -714,20 +737,27 @@ impl Config {
         if !current.is_empty() && !domain.eq_ignore_ascii_case(&current) {
             values.insert("CF_ZONE_ID".into(), None); // an exported one is not for the domain in the options
         }
-        let mut file_domain = String::new();
-        let mut chosen = None;
-        let saved = if let Some(store) = store_beside(&path)? {
-            let (saved, domain) = read_split(&path, &store, &domain)?;
-            file_domain = domain.name.clone();
-            chosen = Some(domain);
-            saved
+        let (saved, chosen) = if let Some(store) = store_beside(&path)? {
+            let (saved, chosen) = read_split(&path, &store, &domain)?;
+            (saved, Some(chosen))
         } else if exists_or_link(&path) {
-            let saved = read_file(&path)?;
-            file_domain = value_of(&saved, "DOMAIN").to_string();
-            saved
+            (read_file(&path)?, None)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
+        Ok(Config::assemble(path, values, overrides, saved, chosen))
+    }
+
+    /// Put `saved`, the defaults and the options around `values`, those of the environment.
+    fn assemble(
+        path: PathBuf,
+        mut values: HashMap<String, Option<String>>,
+        overrides: &Overrides,
+        saved: Settings,
+        chosen: Option<Chosen>,
+    ) -> Config {
+        let of_file = || value_of(&saved, "DOMAIN").to_string();
+        let file_domain = chosen.as_ref().map_or_else(of_file, |chosen| chosen.name.clone());
         for (key, value) in saved {
             values.entry(key).or_default().get_or_insert(value);
         }
@@ -769,7 +799,7 @@ impl Config {
         if !file_domain.is_empty() && domain != file_domain {
             config.put("CF_ZONE_ID", "");
         }
-        Ok(config)
+        config
     }
 
     /// Read and validate (the old `config_load`).
@@ -1296,6 +1326,13 @@ fn undo_tokens(env: &Path, old: Option<&[u8]>, tokens: &[(&str, &str)], unchange
     }
 }
 
+/// Lock the files beside `default` and those in `domains/`, always in this order. While the result lives, use nothing
+/// that takes one of these locks: it would wait for this one.
+pub(crate) fn lock_layout(default: &Path, unchanged: &str) -> Result<[Option<fs::File>; 2]> {
+    let own = default.with_file_name("domains").join("*.env"); // only its directory matters, and the message
+    Ok([lock_file(default, unchanged, || {})?, lock_file(&own, unchanged, || {})?])
+}
+
 /// Lock the files in the directory of `path` against other cmail programs and threads until the result
 /// is dropped. The lock is on the directory, because every write replaces the file itself.
 /// skills/cmail-setup/scripts/set_config.py takes the same lock.
@@ -1340,20 +1377,26 @@ fn temp_path(dir: &Path) -> PathBuf {
 
 /// The content of a file after these changes: its other lines, then each changed setting.
 pub fn with_settings(current: &[u8], changes: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = without_settings(current, |key| changes.iter().any(|(changed, _)| *changed == key));
+    for (key, value) in changes {
+        out.extend_from_slice(format!("{key}='{}'\n", value.replace('\'', "'\\''")).as_bytes());
+    }
+    out
+}
+
+/// The content of a file without its assignments to these keys.
+pub(crate) fn without_settings(current: &[u8], remove: impl Fn(&str) -> bool) -> Vec<u8> {
     let mut out = Vec::new();
     let body = current.strip_suffix(b"\n").unwrap_or(current);
     if !current.is_empty() {
         for line in body.split(|&b| b == b'\n') {
             let trimmed = line.iter().position(|&b| b != b' ' && b != b'\t').map_or(&line[..0], |p| &line[p..]);
-            let assigns = |key: &str| trimmed.starts_with(key.as_bytes()) && trimmed.get(key.len()) == Some(&b'=');
-            if !changes.iter().any(|(key, _)| assigns(key)) {
+            let key = trimmed.iter().position(|&b| b == b'=').and_then(|end| std::str::from_utf8(&trimmed[..end]).ok());
+            if !key.is_some_and(&remove) {
                 out.extend_from_slice(line);
                 out.push(b'\n');
             }
         }
-    }
-    for (key, value) in changes {
-        out.extend_from_slice(format!("{key}='{}'\n", value.replace('\'', "'\\''")).as_bytes());
     }
     out
 }
@@ -1388,7 +1431,7 @@ pub(crate) fn replace_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
     result
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 

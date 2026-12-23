@@ -40,7 +40,9 @@ pub fn token_name_valid(name: &str) -> bool {
 /// The tokens in the configuration file of one domain, to be matched with those in `.env`. It has no `Debug`, so
 /// that no message can hold one.
 pub struct FileTokens {
+    /// Names are made from it. `default` for a file without a domain.
     domain: String,
+    has_domain: bool,
     /// In the order of [`TOKEN_FIELDS`]; empty when the file has none.
     tokens: [String; 3],
 }
@@ -49,7 +51,12 @@ impl FileTokens {
     /// Those among the assignments `saved` of the file for `domain`. Named tokens are not used in such a file.
     pub fn new(domain: &str, saved: &[(String, String)]) -> FileTokens {
         let tokens = TOKEN_FIELDS.map(|(_, shared)| value_of(saved, shared).to_string());
-        FileTokens { domain: domain.to_ascii_lowercase(), tokens }
+        FileTokens { domain: domain.to_ascii_lowercase(), has_domain: true, tokens }
+    }
+
+    /// The same for a file that is for no domain.
+    pub fn without_domain(saved: &[(String, String)]) -> FileTokens {
+        FileTokens { has_domain: false, ..FileTokens::new("default", saved) }
     }
 }
 
@@ -114,26 +121,61 @@ impl Matched {
 /// from the domain. A token that is saved is never replaced. A key that is `named` by a record but missing in
 /// `.env` is not used either: the domain of that record would get the token too.
 pub fn match_tokens(saved: &[(String, String)], named: &HashSet<String>, files: &[FileTokens]) -> Matched {
+    let first = |kind: usize| files.iter().map(|file| file.tokens[kind].as_str()).find(|token| !token.is_empty());
+    match_with(saved, saved.iter().cloned().collect(), named, files, std::array::from_fn(first), false)
+}
+
+/// [`match_tokens`] for all files of the old layout, where `saved` are the assignments in the default file, so
+/// that each domain has the same tokens as before. A record cannot say that a domain has no token, so a kind has a
+/// shared token only if every domain has one of that kind: the one in `saved`, else the one in the most files.
+/// Files with the same token share its name too.
+pub fn match_all_tokens(saved: &[(String, String)], files: &[FileTokens]) -> Matched {
     let mut now: HashMap<String, String> = saved.iter().cloned().collect();
+    let shared = std::array::from_fn(|kind| {
+        if files.iter().any(|file| file.has_domain && file.tokens[kind].is_empty()) {
+            now.remove(TOKEN_FIELDS[kind].1);
+            return None;
+        }
+        let uses = |token: &str| files.iter().filter(|file| file.tokens[kind] == token).count();
+        let tokens = files.iter().map(|file| file.tokens[kind].as_str()).filter(|token| !token.is_empty());
+        tokens.rev().max_by_key(|token| uses(token)) // the last maximum, so the first in the order of the files
+    });
+    match_with(saved, now, &HashSet::new(), files, shared, true)
+}
+
+/// The tokens `now` are the ones in `saved` that can be used. When there is no shared one of a kind, the one in
+/// `new_shared` becomes it. With `one_name`, files with the same token use it under one name.
+fn match_with(
+    saved: &[(String, String)],
+    mut now: HashMap<String, String>,
+    named: &HashSet<String>,
+    files: &[FileTokens],
+    new_shared: [Option<&str>; 3],
+    one_name: bool,
+) -> Matched {
     let mut changes = Vec::new();
     let mut save = |now: &mut HashMap<String, String>, key: String, token: &str| {
         now.insert(key.clone(), token.to_string());
         changes.push((key, token.to_string()));
     };
     let mut uses: Vec<[TokenUse; 3]> = Vec::new();
-    for file in files {
-        uses.push(std::array::from_fn(|kind| {
+    for (index, file) in files.iter().enumerate() {
+        let used = std::array::from_fn(|kind| {
             let (shared, token) = (TOKEN_FIELDS[kind].1, file.tokens[kind].as_str());
             if token.is_empty() {
                 return TokenUse::NotSet;
             }
             match now.get(shared).map_or("", String::as_str) {
-                "" => {
+                "" if new_shared[kind] == Some(token) => {
                     save(&mut now, shared.to_string(), token);
                     return TokenUse::SharedSet;
                 }
                 same if same == token => return TokenUse::SharedSame,
                 _ => {}
+            }
+            let same = files[..index].iter().position(|other| other.tokens[kind] == token);
+            if let Some(before) = same.filter(|_| one_name) {
+                return uses[before][kind].clone();
             }
             let usable = |name: &String| {
                 let key = named_key(shared, name);
@@ -146,7 +188,8 @@ pub fn match_tokens(saved: &[(String, String)], named: &HashSet<String>, files: 
                 save(&mut now, key, token);
             }
             TokenUse::Named { name, added }
-        }));
+        });
+        uses.push(used);
     }
     // Only now, because a later file may have set the shared token.
     for used in uses.iter_mut().flat_map(|uses| uses.iter_mut().zip(TOKEN_FIELDS)) {
@@ -1140,6 +1183,60 @@ mod tests {
             let (changes, uses) = matched(env, &[], &[("example.org", ["new", "", ""])]);
             assert_eq!(changes, assignments(saved), "{env:?}");
             assert_eq!(uses, [[used, TokenUse::NotSet, TokenUse::NotSet]], "{env:?}");
+        }
+    }
+
+    #[test]
+    fn all_files_share_a_token_only_if_every_domain_has_one_of_that_kind() {
+        const KEY: &str = "CLOUDFLARE_API_TOKEN";
+        let of = |domain: &str, token: &str| match domain {
+            "" => FileTokens::without_domain(&assignments(&[(KEY, token)])),
+            domain => FileTokens::new(domain, &assignments(&[(KEY, token)])),
+        };
+        let [same, set] = [TokenUse::SharedSame, TokenUse::SharedSet];
+        for (env, files, saved, uses) in [
+            // The one in .env, however many have another.
+            (
+                "x",
+                &[("a.com", "x"), ("b.org", "y"), ("c.net", "y")][..],
+                &[("CLOUDFLARE_API_TOKEN__B_ORG", "y")][..],
+                vec![same.clone(), own("b_org", true), own("b_org", true)],
+            ),
+            // Else the one that most have, or the first of those.
+            (
+                "",
+                &[("a.com", "x"), ("b.org", "y"), ("c.net", "y")],
+                &[("CLOUDFLARE_API_TOKEN__A_COM", "x"), (KEY, "y")],
+                vec![own("a_com", true), set.clone(), same.clone()],
+            ),
+            (
+                "",
+                &[("", ""), ("b.org", "x"), ("c.net", "y")],
+                &[(KEY, "x"), ("CLOUDFLARE_API_TOKEN__C_NET", "y")],
+                vec![TokenUse::SharedInherited, set, own("c_net", true)],
+            ),
+            // None, if a domain would get it although it has none.
+            (
+                "x",
+                &[("a.com", "x"), ("b.org", ""), ("c.net", "x")],
+                &[("CLOUDFLARE_API_TOKEN__A_COM", "x")],
+                vec![own("a_com", true), TokenUse::NotSet, own("a_com", true)],
+            ),
+            (
+                "x",
+                &[("", "x"), ("b.org", "")],
+                &[("CLOUDFLARE_API_TOKEN__DEFAULT", "x")],
+                vec![own("default", true), TokenUse::NotSet],
+            ),
+        ] {
+            let files: Vec<_> = files.iter().map(|(domain, token)| of(domain, token)).collect();
+            let matched = match_all_tokens(&assignments(&[(KEY, env)]), &files);
+            assert_eq!(matched.changes(), assignments(saved));
+            assert_eq!(matched.uses().iter().map(|uses| uses[0].clone()).collect::<Vec<_>>(), uses);
+            // Once they are saved, the same names are found.
+            let env: Vec<_> =
+                [(KEY, env)].into_iter().filter(|_| !env.is_empty()).chain(saved.iter().copied()).collect();
+            assert!(match_all_tokens(&assignments(&env), &files).changes().is_empty(), "{env:?}");
         }
     }
 

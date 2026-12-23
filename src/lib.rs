@@ -14,6 +14,7 @@ pub mod domains;
 pub mod error;
 pub mod forward;
 pub mod godaddy;
+pub mod migrate;
 pub mod notify;
 pub mod output;
 pub mod program;
