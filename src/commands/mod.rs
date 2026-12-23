@@ -14,6 +14,7 @@ use crate::cli::{self, Command, ConfigCommand, Global, Invocation, SendingComman
 use crate::config::{self, Config, Overrides, Place, Source};
 use crate::context::Context;
 use crate::error::{config_error, Problem, Result, Step};
+use crate::term;
 use crate::ui::Ui;
 use cmail::program::{can_be_for_another, Program};
 use std::path::{Path, PathBuf};
@@ -33,7 +34,9 @@ pub struct Selected {
 pub fn select(cli: &cli::Cli) -> Selected {
     let selected = |source, program| Selected { source, program, domain: Ok(()) };
     let Global { config: chosen, domain, .. } = &cli.global;
-    if let Some(Command::Domains { .. }) = &cli.command {
+    if let Some(Command::Domains { .. } | Command::Config { command: Some(ConfigCommand::Migrate { .. }) }) =
+        &cli.command
+    {
         return selected(config::default_path().into(), "cmail".into()); // it manages the files there, whatever file is chosen
     }
     let chosen = chosen.as_deref();
@@ -276,7 +279,13 @@ fn warn_exported(ui: &Ui, command: Option<&Command>, source: &Source) {
         Some(Command::Setup(args)) => setup::overrides(source.domain.clone(), args),
         Some(Command::Domains { .. } | Command::Completion { .. } | Command::App { .. }) => return,
         Some(Command::Config {
-            command: Some(ConfigCommand::Init | ConfigCommand::Set { .. } | ConfigCommand::Path),
+            command:
+                Some(
+                    ConfigCommand::Init
+                    | ConfigCommand::Set { .. }
+                    | ConfigCommand::Migrate { .. }
+                    | ConfigCommand::Path,
+                ),
         }) => return,
         _ if !split && !config::exists_or_link(&source.path) => return,
         _ => source.overrides(),
@@ -324,7 +333,8 @@ fn replaced_domain(source: &Source, place: &Place) -> Option<(String, String)> {
 
 /// Name the settings that cmail ignores in a split `.env`, whatever the command does with the others.
 fn warn_ignored(ui: &Ui, command: Option<&Command>, source: &Source) {
-    if matches!(command, Some(Command::Completion { .. } | Command::App { .. })) {
+    let migrates = matches!(command, Some(Command::Config { command: Some(ConfigCommand::Migrate { .. }) }));
+    if migrates || matches!(command, Some(Command::Completion { .. } | Command::App { .. })) {
         return;
     }
     let Ok(place) = source.place() else { return }; // the command reports it
@@ -339,8 +349,36 @@ fn warn_ignored(ui: &Ui, command: Option<&Command>, source: &Source) {
     }
 }
 
-/// `domain` is why the command has no domain although it needs one, from [`select`].
+/// Name `cmail config migrate` once a command is done with the files of the old layout. Only for a person at a
+/// terminal: cron mails what a job prints, and scripts read it.
+fn mention_migration(ui: &Ui, command: Option<&Command>, path: &Path) {
+    let default = config::default_path();
+    let shown = !ui.options.json && !ui.options.quiet && term::fd_is_tty(2);
+    let is_managed = path == default || config::is_own_file(path);
+    let unrelated = matches!(
+        command,
+        Some(
+            Command::Completion { .. }
+                | Command::App { .. }
+                | Command::Config { command: Some(ConfigCommand::Migrate { .. }) }
+        )
+    );
+    if shown && is_managed && !unrelated && cmail::migrate::is_due(&default) {
+        ui.note(
+            "cmail can keep all domains in one file now, with one token; to see how: cmail config migrate --dry-run",
+        );
+    }
+}
+
+/// Run the command. `domain` is why it has no domain although it needs one, from [`select`].
 pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source, domain: Result<()>) -> Result<()> {
+    let file = path.path.clone();
+    run(ctx, ui, invocation, path, domain)?;
+    mention_migration(ui, invocation.cli.command.as_ref(), &file);
+    Ok(())
+}
+
+fn run(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source, domain: Result<()>) -> Result<()> {
     let command = invocation.cli.command.as_ref();
     let chosen = config::is_chosen(invocation.cli.global.config.as_deref());
     command.map_or(Ok(()), |command| require_file(ui, command, &path, chosen))?;
@@ -368,6 +406,9 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Sourc
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),
         Command::Notify(args) => notify::notify(ctx, ui, path, args),
+        Command::Config { command: Some(ConfigCommand::Migrate { dry_run, yes }) } => {
+            config_cmd::migrate(ctx, ui, &path.path, *dry_run, *yes)
+        }
         Command::Config { command: Some(sub) } => {
             config_cmd::run(ui, sub, path, domain, invocation.cli.global.config.is_some())
         }

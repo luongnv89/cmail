@@ -86,17 +86,7 @@ pub fn list(default: &Path) -> Result<Vec<Entry>> {
     } else if config::exists_or_link(default) {
         entries.push(Entry::file(default.to_path_buf(), true, state_of(default, None)));
     }
-    let directory = default.with_file_name("domains");
-    let names: BTreeSet<String> = match fs::read_dir(&directory) {
-        Ok(files) => files
-            .filter_map(|file| file.ok()?.file_name().to_str()?.strip_suffix(".env").map(str::to_ascii_lowercase))
-            .collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
-        Err(_) => {
-            return die(Problem::new(format!("could not read {}", directory.display()))
-                .next(" — ", "check the directory permissions"))
-        }
-    };
+    let names: BTreeSet<String> = own_names(default)?.iter().map(|name| name.to_ascii_lowercase()).collect();
     let main = entries.first().filter(|_| store.is_none()).map(|entry| entry.domain.clone()).unwrap_or_default();
     for name in names {
         // Commands look for the lowercase name only, so another spelling may not exist for them.
@@ -113,6 +103,23 @@ pub fn list(default: &Path) -> Result<Vec<Entry>> {
         entries.push(Entry::file(path, false, found));
     }
     Ok(entries)
+}
+
+/// The name of each file in `domains/`, as it is there but without `.env`, sorted. Not every one is a domain name.
+pub(crate) fn own_names(default: &Path) -> Result<Vec<String>> {
+    let directory = default.with_file_name("domains");
+    let mut names: Vec<String> = match fs::read_dir(&directory) {
+        Ok(files) => {
+            files.filter_map(|file| file.ok()?.file_name().to_str()?.strip_suffix(".env").map(str::to_string)).collect()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => {
+            return die(Problem::new(format!("could not read {}", directory.display()))
+                .next(" — ", "check the directory permissions"))
+        }
+    };
+    names.sort();
+    Ok(names)
 }
 
 /// The entry of one record of `store`, beside the default file. `used` is the domain that commands use
@@ -147,7 +154,7 @@ fn reason(error: Error) -> Problem {
 }
 
 /// The domain, state and problem of one file. `named` is the domain in its file name.
-fn state_of(path: &Path, named: Option<&str>) -> (String, State, Option<Problem>) {
+pub(crate) fn state_of(path: &Path, named: Option<&str>) -> (String, State, Option<Problem>) {
     let invalid = |domain: &str, problem| (named.unwrap_or(domain).to_string(), State::Invalid, Some(problem));
     let config = match Config::saved(path.to_path_buf()) {
         Ok(config) => config,
@@ -370,6 +377,11 @@ impl Import {
 /// A configuration error about one of the files to import.
 fn not_imported(error: Error, source: &Path) -> Error {
     about(error, format!("nothing was imported — {}", source.display()))
+}
+
+/// An error if [`import`] would refuse this file.
+pub(crate) fn check_importable(default: &Path, source: &Path) -> Result<()> {
+    checked(default, source, &[]).map(|_| ())
 }
 
 /// Copy existing configuration files, each to the own file of its `DOMAIN`. In the split layout, add a record
@@ -597,6 +609,11 @@ pub fn set_default(default: &Path, domain: &str) -> Result<(String, bool)> {
 fn split(default: &Path) -> Result<Store> {
     match config::store_beside(default)? {
         Some(store) => Ok(store),
+        None if is_fresh(default) => config_error(
+            Problem::new("no domain is configured yet, and there is no domains.json")
+                .next("; ", "to create it, run ")
+                .step(Step::CreateSettings),
+        ),
         None => config_error(
             Problem::new("there is no domains.json, so the default domain is the one in the default file")
                 .next("; ", "to choose another one, first run ")

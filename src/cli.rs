@@ -89,6 +89,23 @@ start in the default location that is two files: .env for the tokens and
 domains.json beside it for the settings of each domain. With --config, it is one
 file with every setting of one domain.";
 
+const CONFIG_MIGRATE_ABOUT: &str = "\
+Move the settings of every domain to domains.json, and keep only tokens in the
+default .env beside it. For a configuration of cmail 0.8.0 and older: the default
+file, and one for each further domain in domains/. Until you do this, cmail uses
+those files as before.
+
+Shows what changes and asks first; without a terminal, add --yes. --dry-run only
+shows it. The old files are copied to backup-DATE-TIME beside them, with their
+tokens; cmail prints how to use them again. Every domain keeps its settings and
+tokens. Only DRY_RUN=1 is not kept: add --dry-run to a command instead.
+
+A token becomes the shared one only if every domain has a token of that kind. If
+one domain has none, the others get named tokens, so that it does not start to
+use one of theirs.
+
+If this is stopped, run it again to finish. Never contacts Cloudflare.";
+
 const CONFIG_SHOW_ABOUT: &str = "\
 Show the settings in use for a domain, and whether each token is set, never its
 value. With domains.json, also which token the domain uses: the shared one, the
@@ -377,6 +394,16 @@ pub enum ConfigCommand {
         #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
         name: Option<String>,
     },
+    /// Move the settings of each domain from its own file to domains.json
+    #[command(long_about = CONFIG_MIGRATE_ABOUT)]
+    Migrate {
+        /// Show what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Change the files without asking; if the default file names no domain, no domain is the default
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// Print the selected configuration path without creating it; JSON adds that of domains.json
     Path,
 }
@@ -588,6 +615,14 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
         && matches!(command, Some(Command::Domains { .. } | Command::Completion { .. } | Command::App { .. }))
     {
         return fail(&format!("{command_path} does not accept --domain"));
+    }
+    if let Some(Command::Config { command: Some(ConfigCommand::Migrate { .. }) }) = command {
+        if cli.global.config.is_some() {
+            return fail("config migrate works on the default configuration and the files in domains/ beside it, not on --config");
+        }
+        if cli.global.domain.is_some() {
+            return fail("config migrate is for every domain, so it does not accept --domain");
+        }
     }
     if let Some(Command::Config { command: Some(ConfigCommand::Set { key, value, stdin, name }) }) = command {
         if !stdin && value.is_none() {

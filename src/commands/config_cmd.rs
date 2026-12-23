@@ -1,8 +1,9 @@
-//! `cmail config init|show|check|set|path`.
+//! `cmail config init|show|check|set|migrate|path`.
 
 use super::unconfigured;
 use crate::cli::ConfigCommand;
 use crate::config::{self, Config, Place, Source, TokenSet, KEYS};
+use crate::context::Context;
 use crate::error::{config_error, usage, Error, Problem, Result};
 use crate::output::{check, envelope, record};
 use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mode, Role};
@@ -10,6 +11,7 @@ use crate::term;
 use crate::ui::Ui;
 use cmail::domains;
 use cmail::forward::quoted;
+use cmail::migrate;
 use cmail::program::Program;
 use cmail::store::shown;
 use serde_json::{json, Map, Value};
@@ -38,7 +40,81 @@ pub fn run(ui: &Ui, command: &ConfigCommand, source: Source, domain: Result<()>,
             }
             Ok(())
         }
+        ConfigCommand::Migrate { .. } => unreachable!("dispatch runs it, because it is not for one file"),
     }
+}
+
+/// Change the files at the default location to the new layout, or with `dry_run` only show how.
+pub fn migrate(ctx: &Context<'_>, ui: &Ui, default: &Path, dry_run: bool, yes: bool) -> Result<()> {
+    if !dry_run && !yes && !term::stdin_is_tty() {
+        return usage("config migrate asks before it changes files — run it in a terminal, or add --yes or --dry-run");
+    }
+    if let Some(name) = config::chosen_by() {
+        ui.warn(&format!("{name} is set, so other commands use the file it names instead of these"));
+    }
+    if domains::is_fresh(default) {
+        ui.print("No domain is configured yet, so there is nothing to migrate.\nNext: cmail config init");
+        return Ok(());
+    }
+    let plan = migrate::plan(default)?;
+    let lines = plan.lines("to see one first, add --dry-run to a command", "cmail domains import").join("\n");
+    if dry_run || plan.is_empty() {
+        ui.print(&lines);
+        return Ok(());
+    }
+    ui.always(&format!("{lines}\n\n"));
+    let done = plan.run(ctx, yes)?;
+    let (store, count) = (default.with_file_name("domains.json"), done.domains.len());
+    let (store, env, backup) = (store.display(), default.display(), done.backup.display());
+    ui.print(&match done.moved {
+        Some(moved) => {
+            format!("Moved {} to {store}. The tokens are in {env}.", style::count(moved, "domain", "domains"))
+        }
+        None => format!("Removed what was left of the old files. {store} has the settings."),
+    });
+    match &done.default_domain {
+        Some(domain) => ui.print(&format!("The default domain is {domain}.")),
+        None if count > 1 => ui.print("There is no default domain; to choose one, run: cmail domains default DOMAIN"),
+        None => {}
+    }
+    ui.print(&format!(
+        "The old files are in {backup}. They hold your tokens: delete them once you no longer need them."
+    ));
+    if done.is_whole {
+        ui.print(&format!("To go back to cmail 0.8.0, run: {}", way_back(default, &done.backup)));
+    }
+    Ok(())
+}
+
+/// What [`way_back`] runs, with the directory, the name of the backup in it, and the files to copy from there.
+const WAY_BACK: &str = concat!(
+    r#"set -e; cd "$1"; backup=$2; shift 2; "#,
+    r#"if test -e "$backup/domains.json" || test -e "$backup/env-with-domains-json"; "#,
+    r#"then echo "$backup was used to go back already; nothing was changed" >&2; exit 1; fi; "#,
+    r#"mkdir -p domains; mv domains.json "$backup/domains.json"; mv .env "$backup/env-with-domains-json"; "#,
+    r#"for file; do if test -e "$file"; "#,
+    r#"then echo "kept $file, which was saved since; the older one is in $backup" >&2; "#,
+    r#"else cp "$backup/$file" "$file"; fi; done"#
+);
+
+/// The command that brings the files in `backup` back. The new files go there first, because they can have tokens and
+/// domains by then that nothing else has. For the same reason nothing is overwritten, whenever the command runs: it
+/// stops before any change if `backup` has new files already, and a file that is in domains/ by then stays, because
+/// cmail 0.8.0 saved it after the migration. Its older copy is still in `backup`.
+///
+/// It is one command with quoted words, because fish has another syntax than sh for the rest.
+fn way_back(default: &Path, backup: &Path) -> String {
+    let own = std::fs::read_dir(backup.join("domains")).into_iter().flatten().flatten();
+    let own = own.map(|file| format!("domains/{}", file.file_name().to_string_lossy()));
+    let mut files: Vec<String> = own.filter(|name| name.ends_with(".env")).collect();
+    files.sort();
+    if backup.join(".env").exists() {
+        files.insert(0, ".env".into());
+    }
+    let directory = default.parent().unwrap_or(Path::new("/")).display().to_string();
+    let name = backup.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let words: Vec<String> = [directory, name].iter().chain(&files).map(|word| quoted(word)).collect();
+    format!("sh -c {} sh {}", quoted(WAY_BACK), words.join(" "))
 }
 
 /// The path of `domains.json`; `None` for a single file.
