@@ -22,6 +22,9 @@ const PARTIAL: &str = "backup-partial";
 /// In the name of a backup that has only what an earlier run left, not all of the old layout.
 const REST: &str = "-rest";
 
+/// The copy in a backup of a `.env` with named tokens as it was, which v0.8.0 would refuse.
+const WITH_NAMES: &str = "env-with-named-tokens";
+
 type Settings = Vec<(String, String)>;
 
 /// A file as it is now. It has no `Debug`, so that no message can hold a token.
@@ -52,6 +55,8 @@ pub struct Plan {
     others: Vec<(PathBuf, Option<Problem>)>,
     /// What this leaves as it is because its domain is not in `domains.json`.
     kept: Vec<String>,
+    /// What the files that an earlier run left have and `domains.json` does not, because one of them was changed.
+    changed: Vec<String>,
 }
 
 /// The change to the new layout.
@@ -141,6 +146,7 @@ fn change(default: &Path) -> Result<Plan> {
         backup: None,
         others: Vec::new(),
         kept: Vec::new(),
+        changed: Vec::new(),
     };
     let switch = plan.new_layout().map_err(|error| about(error, UNCHANGED))?;
     let env = config::parse(&switch.env)?;
@@ -173,6 +179,7 @@ fn finish(default: &Path, store: &Store) -> Result<Plan> {
         backup: None,
         others: Vec::new(),
         kept: Vec::new(),
+        changed: Vec::new(),
     };
     for name in domains::own_names(default)? {
         let domain = name.to_ascii_lowercase();
@@ -192,6 +199,16 @@ fn finish(default: &Path, store: &Store) -> Result<Plan> {
             plan.cleaned = plan.clean(&main.bytes, &main.saved, store);
         }
     }
+    let env = plan.cleaned.as_ref().or(plan.main.as_ref().map(|main| &main.bytes));
+    let env = env.map_or(Ok(Vec::new()), |env| config::parse(env))?;
+    let changed = plan.sources().into_iter().filter_map(|(_, old)| {
+        let used = Config::of_split(env.clone(), store, &old.domain).ok().filter(|_| store.has(&old.domain))?;
+        let names = differences(&Config::of_file(config::parse(&old.bytes).ok()?, &old.domain), &used);
+        let is_not_used = "because domains.json has other settings for";
+        (!names.is_empty())
+            .then(|| format!("{} in {}, {is_not_used} {}", names.join(", "), plan.name(&old.path), old.domain))
+    });
+    plan.changed = changed.collect();
     Ok(plan)
 }
 
@@ -338,12 +355,12 @@ impl Plan {
             lines.push(format!("In {directory}, move the settings to domains.json; .env keeps the tokens."));
             lines.extend(self.domain_lines(switch));
             lines.extend(self.dry_run_lines(preview));
-            section(&mut lines, "Only in the backup:", self.backup_only());
         } else {
             let left =
                 if self.is_empty() { "there is nothing to migrate" } else { "remove what is left of the old files" };
             lines.push(format!("In {directory}, domains.json is in use already; {left}."));
         }
+        section(&mut lines, "Only in the backup:", self.backup_only());
         section(&mut lines, "Steps:", if self.is_empty() { Vec::new() } else { self.steps() });
         section(&mut lines, "Not changed:", self.kept.clone());
         let others = self.others.iter().map(|(path, problem)| match problem {
@@ -414,7 +431,8 @@ impl Plan {
                 lines.push(format!("{} in .env, which is for no domain", names.join(", ")));
             }
         }
-        for own in &self.own {
+        lines.extend(self.changed.iter().cloned());
+        for own in self.own.iter().filter(|_| self.is_switch()) {
             let named = own.saved.iter().map(|(key, _)| key.as_str()).filter(|key| config::is_named_token(key));
             let named: Vec<&str> = named.collect();
             let file = self.name(&own.path);
@@ -542,7 +560,7 @@ impl Plan {
             after()?;
         }
         let store = Store::read(&path)?;
-        let restore = is_whole(&backup).then(|| {
+        let restore = (is_whole(&backup) && self.is_every_token_in(&backup)).then(|| {
             let had_env = config::exists_or_link(&backup.join(".env"));
             [path].into_iter().chain((!had_env).then(|| self.env.clone())).collect()
         });
@@ -589,12 +607,15 @@ impl Plan {
             }
             config::create_private_dir(&partial.join("domains"))?;
             for old in self.files() {
-                // v0.8.0 refuses a file with named tokens. A run that stopped can have added them, and .env keeps them.
+                // v0.8.0 refuses a file with named tokens, so the copy that replaces .env has none.
                 let body = match old.path == self.env {
                     true => config::without_settings(&old.bytes, config::is_named_token),
                     false => old.bytes.clone(),
                 };
                 config::replace_file(&self.copy_path(&partial, old), &body)?;
+                if old.saved.iter().any(|(key, _)| config::is_named_token(key)) && old.path == self.env {
+                    config::replace_file(&partial.join(WITH_NAMES), &old.bytes)?;
+                }
             }
             let name = format!("backup-{}{}", timestamp(), if self.is_switch() { "" } else { REST });
             let names = std::iter::once(name.clone()).chain((2..).map(|number| format!("{name}-{number}")));
@@ -625,6 +646,20 @@ impl Plan {
         backups.into_iter().rev().find(|backup| !self.is_empty() && fits(backup))
     }
 
+    /// Whether each token in `.env` is in a file in `backup`, whatever its key is there, so that none is lost when the
+    /// backup is copied back.
+    fn is_every_token_in(&self, backup: &Path) -> bool {
+        let env = backup.join(".env");
+        let own = domains::own_names(&env).unwrap_or_default();
+        let own = own.iter().map(|name| backup.join("domains").join(format!("{name}.env")));
+        let files = own.chain([env.clone(), backup.join(WITH_NAMES)]);
+        let saved: Settings = files.filter_map(|path| config::read_file(&path).ok()).flatten().collect();
+        let mut tokens = self.main.iter().flat_map(|main| &main.saved).filter(|(key, _)| config::is_secret(key));
+        tokens.all(|(_, token)| {
+            token.is_empty() || saved.iter().any(|(key, copy)| config::is_secret(key) && copy == token)
+        })
+    }
+
     /// Whether `backup` has every file in `domains/` as it is now, and what is in `.env`.
     fn is_in(&self, backup: &Path) -> bool {
         let same = |own: &Old| config::read_private(&self.copy_path(backup, own)).is_ok_and(|bytes| bytes == own.bytes);
@@ -647,6 +682,7 @@ impl Plan {
         let rest = copy.as_deref().unwrap_or(config::SECRETS_TEMPLATE.as_bytes());
         let is_added = |key: &str| now.domain.is_empty() && config::value_of(&saved, key).is_empty();
         copies == self.own.len()
+            && self.is_every_token_in(backup)
             && (copy.is_some() || copies > 0)
             && (self.main.is_none() || without_tokens(rest) == without_tokens(&now.bytes))
             && TOKEN_FIELDS.iter().all(|(_, shared)| is_same(shared) || is_added(shared))
@@ -831,6 +867,11 @@ mod tests {
                         "{stops} {domain}: {now:?}"
                     );
                 }
+                assert!(
+                    next.changed.iter().all(|line| line.contains("domains/a.com.env")),
+                    "{stops} {:?}",
+                    next.changed
+                );
                 if !next.is_empty() {
                     let done = next.apply(None, &mut || Ok(())).ok().unwrap();
                     let env_was_there = original.contains_key(Path::new(".env"));
@@ -874,7 +915,8 @@ mod tests {
             .lines("", "")
             .contains(&"  domains/later.net.env, because later.net is not in domains.json and uses it".into()));
         let done = plan.apply(None, &mut || Ok(())).ok().unwrap();
-        assert_eq!((done.moved, done.restore.map(|files| files.len())), (None, Some(1)));
+        // The new tokens are only in .env, so it does not say how to replace that.
+        assert_eq!((done.moved, done.restore), (None, None));
         assert!(used(&env, "b.org").contains(&"DEST_EMAIL=new@example.net".to_string()));
         let saved = config::read_file(&env).unwrap();
         assert_eq!(["GDDY_PAT", "CF_SENDING_TOKEN"].map(|key| config::value_of(&saved, key)), ["new", "changed"]);
@@ -927,6 +969,47 @@ mod tests {
         fs::remove_file(env.with_file_name("domains.json")).unwrap();
         write(&env, "DEST_EMAIL=new@example.net\n");
         assert_eq!(plan(&env).unwrap().backup, None);
+    }
+
+    #[test]
+    fn a_backup_without_a_token_that_was_added_since_is_not_used_again() {
+        let own = ("domains/b.org.env", file("b.org", ["two", "", ""]));
+        let (_directory, env) =
+            old_layout(&[own, (".env", "DEST_EMAIL=me@example.net\nCLOUDFLARE_API_TOKEN=\n".into())]);
+        let first = plan(&env).unwrap().copy_files().ok().unwrap();
+        // The second step adds this one.
+        write(&env, "DEST_EMAIL=me@example.net\nCLOUDFLARE_API_TOKEN=two\n");
+        assert_eq!(plan(&env).unwrap().backup, Some(first.clone()));
+        write(&env, "DEST_EMAIL=me@example.net\nCLOUDFLARE_API_TOKEN=two\nCF_SENDING_TOKEN__CLIENT=named\n");
+        assert_eq!(plan(&env).unwrap().backup, None);
+        write(&env, "DEST_EMAIL=me@example.net\nCLOUDFLARE_API_TOKEN=nine\nCF_SENDING_TOKEN__CLIENT=named\n");
+        let backup = migrate(&env).backup;
+        assert_ne!(backup, first);
+        let copy = |name: &str| fs::read_to_string(backup.join(name)).unwrap();
+        assert_eq!(copy(".env"), "DEST_EMAIL=me@example.net\nCLOUDFLARE_API_TOKEN=nine\n");
+        // Named tokens, which v0.8.0 refuses, are not lost either.
+        assert!(copy(WITH_NAMES).contains("CF_SENDING_TOKEN__CLIENT=named"));
+    }
+
+    #[test]
+    fn a_change_in_a_file_that_is_not_used_any_more_is_named() {
+        let (_directory, env) = old_layout(&mixed());
+        let files = tree(env.parent().unwrap());
+        migrate(&env);
+        let own = config::domain_path(&env, "b.org").unwrap();
+        let body = &files[Path::new("domains/b.org.env")];
+        write(&own, body);
+        assert!(plan(&env).unwrap().changed.is_empty());
+        write(&own, &body.replace("b.org@example.net", "new@example.net").replace("one", "new"));
+        let shown = plan(&env).unwrap().lines("", "").join("\n");
+        let line =
+            "DEST_EMAIL, CLOUDFLARE_API_TOKEN in domains/b.org.env, because domains.json has other settings for b.org";
+        assert!(shown.contains(&format!("Only in the backup:\n  {line}\n")), "{shown}");
+        assert!(!shown.contains("new"), "{shown}");
+        migrate(&env);
+        write(&env, &format!("{}DEST_EMAIL=new@example.net\n", fs::read_to_string(&env).unwrap()));
+        let shown = plan(&env).unwrap().lines("", "").join("\n");
+        assert!(shown.contains("Only in the backup:\n  DEST_EMAIL in .env, which is for no domain\n"), "{shown}");
     }
 
     #[test]
