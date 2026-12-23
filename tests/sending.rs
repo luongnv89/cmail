@@ -177,7 +177,7 @@ fn a_refused_token_is_checked_again_once_it_has_access() {
     let (result, said) = told(&fixture, Dmarc::Auto, Scripted::new([Answer::Pick(0), Answer::Pick(0)]));
     result.unwrap();
     assert_eq!(questions(&said), [CHOICE, CHOICE]);
-    let how = "warn: to give CF_SENDING_TOKEN access to example.com, edit the token at https://dash.cloudflare.com/profile/api-tokens; the token itself stays the same";
+    let how = "warn: to give CF_SENDING_TOKEN access to example.com, edit the token at https://dash.cloudflare.com/profile/api-tokens: add a row for example.com under Zone Resources and keep the others. The token itself stays the same";
     // Only the 403 is about access: a token that Cloudflare rejects (401) needs more than that.
     assert_eq!(said.iter().filter(|line| *line == how).count(), 1, "{said:?}");
     assert!(said.iter().position(|line| line == how) < said.iter().position(|line| line == CHOICE), "{said:?}");
