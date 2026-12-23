@@ -4,7 +4,7 @@
 //! a program can refuse in between (the command line does, without a terminal). Every step looks at
 //! what is already there first, so a rerun skips what an earlier run finished.
 
-use crate::cloudflare::{account_recovery, nonempty_str, Cf};
+use crate::cloudflare::{account_recovery, nonempty_str, Cf, TokenName};
 use crate::config::{self, value_of, Config, NewToken, Overrides, TokenChoice};
 use crate::context::{Context, Nameservers, Trail, SETUP_STEPS};
 use crate::domains;
@@ -530,13 +530,13 @@ impl Origin {
         })
     }
 
-    /// How errors name the token, which never have its value. A single file has only one.
-    fn token_name(self, config: &Config) -> String {
+    /// How errors name the token. A single file has only one.
+    fn token_name(self, config: &Config) -> TokenName {
         match (config.token_key(TOKEN), self) {
-            (None, _) => TOKEN.into(),
-            (Some(key), Origin::Saved) => key,
-            (Some(_), Origin::Exported) => format!("the exported {TOKEN}"),
-            (Some(_), Origin::Typed) => "the new token, which is not saved yet".into(),
+            (None, _) => TokenName::Key(TOKEN.into()),
+            (Some(key), Origin::Saved) => TokenName::Key(key),
+            (Some(_), Origin::Exported) => TokenName::Exported,
+            (Some(_), Origin::Typed) => TokenName::Unsaved,
         }
     }
 }
@@ -657,16 +657,21 @@ fn keep_token(
         ctx.note(format!("This run uses the exported {TOKEN}. It is not saved: .env stays as it is."));
         return Ok(None);
     }
-    ctx.note(format!("The new token is not saved yet. Setup saves it once it can see {}.", config.get("DOMAIN")));
+    ctx.note(format!(
+        "The new token is not saved yet. Setup saves it once it can see {0} or you choose to add {0} to Cloudflare.",
+        config.get("DOMAIN")
+    ));
     Ok(Some(token))
 }
 
 /// Name the token by its `key` in `.env` from now on, and say so if later commands will not use it.
 fn token_is_saved(ctx: &Context<'_>, cf: &mut Cf, token: &str, key: String) {
     if std::env::var_os(TOKEN).is_some_and(|exported| exported != *token) {
-        ctx.warn(format!("{TOKEN} is exported, so later commands use that one instead of {key} until you unset it"));
+        ctx.warn(format!(
+            "later commands use the exported {TOKEN} instead of {key} in .env, until you unset the exported one"
+        ));
     }
-    cf.set_token_name(key);
+    cf.set_token_name(TokenName::Key(key));
 }
 
 /// Save the token that [`ensure_token`] or a new answer left `waiting`, if any. The user is asked before it
@@ -684,13 +689,15 @@ fn save_waiting(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, waiting: Op
             }
             // Asked again if another program changed what is in use while the question was open.
             NewToken::InUse { key, users } => {
+                let names = shown(&users);
                 let used = match users.len() {
-                    1 => "1 domain uses it".to_string(),
-                    count => format!("{count} domains use it"),
+                    1 => format!("1 domain uses it: {names}."),
+                    count => {
+                        format!("{count} domains use it: {names}. The new token needs access to each of them.")
+                    }
                 };
                 let question = format!(
-                    "replace {key} with the new token? {used}: {}. The new token needs access to each of them. No saves it for {domain} only",
-                    shown(&users)
+                    "replace {key} with the new token? {used} No keeps that token and saves the new one for {domain} only"
                 );
                 let replace = ctx.prompts.confirm(&question);
                 ctx.check()?;
@@ -818,6 +825,9 @@ fn create_zone(ctx: &Context<'_>, config: &Config, cf: &Cf, domain: &str) -> Res
         match accounts.len() {
             0 => {
                 account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
+                if config.token_key(TOKEN).is_some() {
+                    ctx.warn(cf.no_accounts(domain));
+                }
                 return die("no Cloudflare account visible to token — no zone created or nameservers changed");
             }
             1 => {}

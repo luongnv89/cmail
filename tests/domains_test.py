@@ -2348,9 +2348,25 @@ class Domains(unittest.TestCase):
             with self.subTest(answer=answer):
                 record = self.looked_up(*lookups)
                 _, err = self.typed(*self.SETUP, text=f'3\ntoken-new\n{answer}\n')
-                self.assertIn('replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: example.org, other.org.', err)
+                self.assertIn('replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: example.org, other.org. '
+                              'The new token needs access to each of them. '
+                              'No keeps that token and saves the new one for example.org only', err)
                 self.assertEqual(record('example.org').get('token'), None if other == new else 'example_org')
                 self.assertUsesTokens(new, other)
+
+    def test_a_rejected_new_token_leaves_the_saved_ones_alone(self):
+        record = self.looked_up(self.NO_ZONE)
+        active = self.fixtures['/user/tokens/verify']
+        rejected = {'_status': 401, 'success': False, 'errors': [{'code': 1000, 'message': 'Invalid API Token'}]}
+        self.answer(**{'/user/tokens/verify': {'_sequence': [active, rejected]}})
+        before = self.default.read_bytes()
+        _, err = self.typed(*self.SETUP, text='3\ntoken-new\n', code=1)
+        self.assertIn('token rejected: the new token is not saved, and the tokens in .env stay as they are. '
+                      'Run cmail --domain example.org setup again with an active API token', err)
+        self.assertNotIn('replace CLOUDFLARE_API_TOKEN', err)
+        self.assertNotIn('token-new', err)
+        self.assertNamesTheDomain(err)
+        self.assertEqual((self.default.read_bytes(), record('example.org').get('token')), (before, None))
 
     def test_an_exported_token_never_replaces_a_saved_one(self):
         exported = {'CLOUDFLARE_API_TOKEN': 'token-env'}

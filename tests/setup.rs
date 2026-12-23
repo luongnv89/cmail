@@ -6,7 +6,7 @@ mod probe;
 #[allow(dead_code)] // this file needs only part of it
 mod support;
 
-use cmail::config::{Config, Overrides};
+use cmail::config::{parse, value_of, Config, Overrides};
 use cmail::context::{Context, Nameservers};
 use cmail::error::Error;
 use cmail::setup::{Setup, Stopped};
@@ -644,7 +644,7 @@ fn a_new_domain_is_set_up_from_given_values_alone() {
 /// The key of the token that only example.com uses.
 const OWN: &str = "CLOUDFLARE_API_TOKEN__EXAMPLE_COM";
 const CHOICES: &str = "choose: what should setup do for example.com? [Add example.com to Cloudflare | Check again, after giving the token access to example.com | Use another token for example.com]";
-const REPLACE: &str = "confirm: replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: other.example, example.com. The new token needs access to each of them. No saves it for example.com only";
+const REPLACE: &str = "confirm: replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: other.example, example.com. The new token needs access to each of them. No keeps that token and saves the new one for example.com only";
 
 /// A domain beside `domains.json` that is set up at Cloudflare, but each lookup of its zone gives the next of
 /// `lookups`. Its saved token, `synthetic-token`, is the shared one.
@@ -761,6 +761,8 @@ fn a_new_token_that_cannot_see_the_domain_is_saved_only_with_a_new_zone() {
 
     let (result, said) = told(&fixture, Some("new-token"), Scripted::new([Answer::Pick(0), Answer::No]));
     result.unwrap();
+    let note = "note: The new token is not saved yet. Setup saves it once it can see example.com or you choose to add example.com to Cloudflare.";
+    assert!(said.contains(&note.to_string()), "{said:?}");
     assert_eq!(questions(&said), [CHOICES, REPLACE]);
     let place = |line: &str| said.iter().position(|said| said.starts_with(line)).unwrap();
     assert!(place("done: Cloudflare token saved") < place("info: creating zone"), "{said:?}");
@@ -813,14 +815,65 @@ fn an_exported_token_is_only_for_the_run() {
     let answers = [Answer::Pick(2), Answer::Typed("own-token"), Answer::No];
     let (result, said) = told(&fixture, None, Scripted::new(answers));
     result.unwrap();
-    let warning = format!(
-        "warn: CLOUDFLARE_API_TOKEN is exported, so later commands use that one instead of {OWN} until you unset it"
-    );
-    assert!(said.contains(&warning), "{said:?}");
+    let warning = |key: &str| {
+        format!("warn: later commands use the exported CLOUDFLARE_API_TOKEN instead of {key} in .env, until you unset the exported one")
+    };
+    assert!(said.contains(&warning(OWN)), "{said:?}");
     assert_eq!(
         (fixture.saved("CLOUDFLARE_API_TOKEN"), fixture.saved(OWN)),
         ("synthetic-token".into(), "own-token".into())
     );
+    drop(fixture); // one fixture at a time
+
+    // The same when the other token becomes the shared one, which has the name of the exported one.
+    let fixture = looked_up([json!([]), json!([zone("active")])]);
+    std::env::set_var("CLOUDFLARE_API_TOKEN", "exported-token"); // the next fixture removes it
+    let answers = [Answer::Pick(2), Answer::Typed("new-token"), Answer::Yes];
+    let (result, said) = told(&fixture, None, Scripted::new(answers));
+    result.unwrap();
+    assert!(said.contains(&warning("CLOUDFLARE_API_TOKEN")), "{said:?}");
+    assert_eq!(fixture.saved("CLOUDFLARE_API_TOKEN"), "new-token");
+}
+
+#[test]
+fn the_question_about_the_only_domain_of_a_token_says_what_no_does() {
+    let one = "confirm: replace CLOUDFLARE_API_TOKEN with the new token? 1 domain uses it: example.com. No keeps that token and saves the new one for example.com only";
+    for (answer, shared, own) in [(Answer::Yes, "new-token", ""), (Answer::No, "synthetic-token", "new-token")] {
+        let fixture = looked_up([json!([zone("active")])]);
+        let path = fixture.env_path().with_file_name("domains.json");
+        let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        store["domains"].as_object_mut().unwrap().remove("other.example").unwrap();
+        write_private(&path, store.to_string().as_bytes());
+        let (result, said) = told(&fixture, Some("new-token"), Scripted::new([answer]));
+        result.unwrap();
+        assert_eq!(questions(&said), [one]);
+        let tokens = parse(fixture.files()[".env"].as_bytes()).unwrap();
+        assert_eq!((value_of(&tokens, "CLOUDFLARE_API_TOKEN"), value_of(&tokens, OWN)), (shared, own));
+    }
+}
+
+#[test]
+fn a_token_that_sees_no_account_is_named_beside_domains_json() {
+    let hint = |name: &str| {
+        format!("warn: Cloudflare did not list the accounts with {name}. Its Account Resources must include the account that owns example.com")
+    };
+    for (token, answers, name) in [
+        (None, vec![Answer::Pick(0)], "CLOUDFLARE_API_TOKEN"),
+        (Some("new-token"), vec![Answer::Pick(0), Answer::No], OWN),
+    ] {
+        let fixture = looked_up([json!([])]);
+        fixture.route("GET /accounts", json!([]));
+        let (result, said) = told(&fixture, token, Scripted::new(answers));
+        assert_eq!(failure(result), "no Cloudflare account visible to token — no zone created or nameservers changed");
+        assert!(said.contains(&hint(name)), "{said:?}");
+        assert_eq!(fixture.writes(), []);
+    }
+    // A single file has only one token, so there is nothing to tell apart.
+    let fixture = empty_account(CONFIG);
+    fixture.route("GET /accounts", json!([]));
+    let prompts = Scripted::new([]);
+    assert!(setup(&fixture, &Context::new(&prompts)).is_err());
+    assert!(prompts.transcript().iter().all(|line| !line.contains("did not list the accounts")));
 }
 
 #[test]

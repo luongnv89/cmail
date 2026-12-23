@@ -501,11 +501,9 @@ esac
             press(&mut window, START);
             reply(&mut window, "Yes");
             let Kind::Confirm(question) = asked(&window) else { panic!("{:?}", asked(&window)) };
-            assert!(
-                question.starts_with(
-                    "replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: other.example, example.com."
-                ),
-                "{question}"
+            assert_eq!(
+                question,
+                "replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: other.example, example.com. The new token needs access to each of them. No keeps that token and saves the new one for example.com only"
             );
             assert!(!shown(&window, "synthetic-token"), "the token is never shown");
             reply(&mut window, button);
