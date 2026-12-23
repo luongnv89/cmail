@@ -5,7 +5,7 @@
 //! what is already there first, so a rerun skips what an earlier run finished.
 
 use crate::cloudflare::{account_recovery, nonempty_str, Cf};
-use crate::config::{self, Config, Overrides};
+use crate::config::{self, value_of, Config, NewToken, Overrides, TokenChoice};
 use crate::context::{Context, Nameservers, Trail, SETUP_STEPS};
 use crate::domains;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
@@ -13,9 +13,17 @@ use crate::find_tool;
 use crate::godaddy::{self, normalize_nameservers, Io};
 use crate::output::{check, Check};
 use crate::program::Program;
+use crate::store::shown;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+const TOKEN_SAVED: &str = "Cloudflare token verified and saved to .env";
+
+/// What setup beside `domains.json` offers when the token cannot see the domain, for a sentence.
+pub const ZONE_CHOICES: &str =
+    "add the domain to Cloudflare, check again after giving the token access to it, or use another token for it";
 
 /// Setup with its configuration loaded; nothing has been sent or saved yet.
 pub struct Setup {
@@ -162,11 +170,12 @@ impl Setup {
         let mut cf = Cf::new(&config)?;
         cf.set_cmail(cmail);
         ctx.check()?;
-        // A token typed for this run is saved once Cloudflare says it is active.
+        // A token typed for this run is saved once Cloudflare says it is active, or once it sees the domain if it
+        // would replace another one.
         let given = self.overrides.token.as_deref().is_some_and(|token| !token.is_empty());
-        ensure_token(ctx, &mut config, &mut cf, given)?;
+        let waiting = ensure_token(ctx, &mut config, &mut cf, given)?;
         ctx.check()?;
-        let (zone, nameservers) = zone_ensure(ctx, &config, &cf)?;
+        let (zone, nameservers) = zone_ensure(ctx, &mut config, &mut cf, waiting)?;
         config.set_zone_id(&zone)?;
         ctx.check()?;
         if godaddy {
@@ -194,6 +203,8 @@ impl Setup {
         self.warn_other_domain(ctx);
         let mut cf = Cf::new(config)?;
         cf.set_cmail(&self.cmail);
+        let given = self.overrides.token.as_deref().is_some_and(|token| !token.is_empty());
+        cf.set_token_name(Origin::of(config, given)?.token_name(config));
         let (domain, dest) = (config.get("DOMAIN").to_string(), config.get("DEST_EMAIL").to_string());
         let registrar = config.registrar().to_string();
         let mut actions: Vec<Check> = Vec::new();
@@ -309,7 +320,14 @@ impl Setup {
                     );
                 }
             }
-            act("zone", "planned", "Create a Cloudflare zone and fetch its assigned nameservers.", "");
+            let fresh = self.may_start && domains::is_fresh(&config.path);
+            if fresh || config.token_key(TOKEN).is_some() {
+                let message =
+                    format!("{domain} was not found with {}. Setup asks before it creates a zone.", cf.token_name());
+                act("zone", "planned", &message, &format!("Choose when setup asks: {ZONE_CHOICES}."));
+            } else {
+                act("zone", "planned", "Create a Cloudflare zone and fetch its assigned nameservers.", "");
+            }
         }
         if registrar != "godaddy" {
             if zone_state == "active" {
@@ -487,26 +505,96 @@ fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secr
     config.answer(ctx, key, &value)
 }
 
-/// `given`: the token was typed for this run, so it is not in the file yet.
-fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, given: bool) -> Result<()> {
+/// Where the Cloudflare token of a run comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    /// The file: writing it back could undo one saved in the meantime.
+    Saved,
+    /// The environment, for this run.
+    Exported,
+    /// The user typed it for this run.
+    Typed,
+}
+
+impl Origin {
+    /// `given`: the token was typed for this run, so it is not in the file yet. Beside `domains.json` it counts
+    /// as saved if the domain has the same one there.
+    fn of(config: &Config, given: bool) -> Result<Origin> {
+        if config.token_key(TOKEN).is_some() && saved_token(config)? == config.get(TOKEN) {
+            return Ok(Origin::Saved);
+        }
+        Ok(match std::env::var_os(TOKEN) {
+            _ if given => Origin::Typed,
+            Some(_) => Origin::Exported,
+            None => Origin::Saved,
+        })
+    }
+
+    /// How errors name the token, which never have its value. A single file has only one.
+    fn token_name(self, config: &Config) -> String {
+        match (config.token_key(TOKEN), self) {
+            (None, _) => TOKEN.into(),
+            (Some(key), Origin::Saved) => key,
+            (Some(_), Origin::Exported) => format!("the exported {TOKEN}"),
+            (Some(_), Origin::Typed) => "the new token, which is not saved yet".into(),
+        }
+    }
+}
+
+/// The token that the files have for the domain now; empty when there is none.
+fn saved_token(config: &Config) -> Result<String> {
+    Ok(value_of(&config.reread()?.unwrap_or_default(), TOKEN).to_string())
+}
+
+/// Returns an active token that is not saved yet, because it would replace another one beside `domains.json`.
+fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, given: bool) -> Result<Option<String>> {
     ctx.step_of(3, SETUP_STEPS, "Cloudflare API token");
-    let mut token = config.get("CLOUDFLARE_API_TOKEN").to_string();
-    // A token from the file is there already. Writing it back could undo one saved in the meantime.
-    let mut unsaved = given || std::env::var_os("CLOUDFLARE_API_TOKEN").is_some();
+    let origin = Origin::of(config, given)?;
+    cf.set_token_name(origin.token_name(config));
+    let token = config.get(TOKEN).to_string();
+    let (token, origin) = match active_token(ctx, config, cf, &token)? {
+        Some(pasted) => (pasted, Origin::Typed),
+        None => (token, origin),
+    };
+    let waiting = if config.token_key(TOKEN).is_some() {
+        keep_token(ctx, config, cf, token, origin)?
+    } else {
+        if origin != Origin::Saved {
+            config.set(TOKEN, &token)?;
+        }
+        ctx.done(TOKEN_SAVED);
+        None
+    };
+    ctx.note("Token is active; account/zone permissions are checked by the following steps.");
+    Ok(waiting)
+}
+
+/// Check `token`, which `cf` has, and ask for another one until Cloudflare says that it is active. Returns the
+/// pasted one, if any; an empty `token` asks at once.
+fn active_token(ctx: &Context<'_>, config: &Config, cf: &mut Cf, token: &str) -> Result<Option<String>> {
+    let mut pasted: Option<String> = None;
     loop {
-        if !token.is_empty() {
+        if !pasted.as_deref().unwrap_or(token).is_empty() {
             let response = cf.get(ctx, "/user/tokens/verify")?;
             let Some(state) = nonempty_str(&response["result"]["status"]) else {
                 return die(Problem::new("Cloudflare returned no token status")
                     .next(" — ", "check https://www.cloudflarestatus.com/ before replacing credentials"));
             };
             if state == "active" {
-                break;
+                return Ok(pasted);
             }
             ctx.warn(format!("token is '{state}' — create an active replacement token"));
         }
-        ctx.text(
-            "Cloudflare has no self-service OAuth for scripts — a scoped API token is
+        let token = paste_token(ctx)?;
+        cf.set_token(&token);
+        cf.set_token_name(Origin::Typed.token_name(config));
+        pasted = Some(token);
+    }
+}
+
+fn paste_token(ctx: &Context<'_>) -> Result<String> {
+    ctx.text(
+        "Cloudflare has no self-service OAuth for scripts — a scoped API token is
 needed once. Create it now (browser will open):
 
   1. \"Create token\" -> \"Custom token\" -> \"Get started\"
@@ -524,30 +612,93 @@ needed once. Create it now (browser will open):
   4. Create token, copy it, paste below (input hidden).
 
 ",
-        );
-        ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
-        let Some(pasted) = ctx.prompts.ask("paste Cloudflare API token", true) else {
-            return die(Problem::new("no token input")
-                .next(" — ", "run ")
-                .step(Step::AnswerSetup)
-                .and(" or set CLOUDFLARE_API_TOKEN with ")
-                .step(Step::Set("CLOUDFLARE_API_TOKEN")));
-        };
-        if pasted.is_empty() {
-            return die(Problem::new("token required")
-                .next(" — ", "create a custom API token at https://dash.cloudflare.com/profile/api-tokens and rerun ")
-                .step(Step::Setup));
+    );
+    ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
+    let Some(pasted) = ctx.prompts.ask("paste Cloudflare API token", true) else {
+        return die(Problem::new("no token input")
+            .next(" — ", "run ")
+            .step(Step::AnswerSetup)
+            .and(" or set CLOUDFLARE_API_TOKEN with ")
+            .step(Step::Set("CLOUDFLARE_API_TOKEN")));
+    };
+    if pasted.is_empty() {
+        return die(Problem::new("token required")
+            .next(" — ", "create a custom API token at https://dash.cloudflare.com/profile/api-tokens and rerun ")
+            .step(Step::Setup));
+    }
+    Ok(pasted)
+}
+
+/// Beside `domains.json`, save an active token if it is the first one there. One that would replace another is
+/// returned instead: setup saves it once it sees the domain. An exported one is then only for this run.
+fn keep_token(
+    ctx: &Context<'_>,
+    config: &mut Config,
+    cf: &mut Cf,
+    token: String,
+    origin: Origin,
+) -> Result<Option<String>> {
+    if origin == Origin::Saved {
+        ctx.done(TOKEN_SAVED);
+        return Ok(None);
+    }
+    let saved = saved_token(config)?;
+    // An exported token becomes the shared one if there is none, but never a named one.
+    let first = saved.is_empty() && (origin == Origin::Typed || config.token_key(TOKEN).as_deref() == Some(TOKEN));
+    if first || saved == token {
+        if let NewToken::Saved { key, .. } = config.save_token(TOKEN, &token, &TokenChoice::Ask)? {
+            ctx.done(TOKEN_SAVED);
+            token_is_saved(ctx, cf, &token, key);
+            return Ok(None);
         }
-        token = pasted;
-        unsaved = true;
-        cf.set_token(&token);
     }
-    if unsaved {
-        config.set("CLOUDFLARE_API_TOKEN", &token)?;
+    ctx.done("Cloudflare token verified");
+    if origin == Origin::Exported {
+        ctx.note(format!("This run uses the exported {TOKEN}. It is not saved: .env stays as it is."));
+        return Ok(None);
     }
-    ctx.done("Cloudflare token verified and saved to .env");
-    ctx.note("Token is active; account/zone permissions are checked by the following steps.");
-    Ok(())
+    ctx.note(format!("The new token is not saved yet. Setup saves it once it can see {}.", config.get("DOMAIN")));
+    Ok(Some(token))
+}
+
+/// Name the token by its `key` in `.env` from now on, and say so if later commands will not use it.
+fn token_is_saved(ctx: &Context<'_>, cf: &mut Cf, token: &str, key: String) {
+    if std::env::var_os(TOKEN).is_some_and(|exported| exported != *token) {
+        ctx.warn(format!("{TOKEN} is exported, so later commands use that one instead of {key} until you unset it"));
+    }
+    cf.set_token_name(key);
+}
+
+/// Save the token that [`ensure_token`] or a new answer left `waiting`, if any. The user is asked before it
+/// replaces one that other commands use.
+fn save_waiting(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, waiting: Option<String>) -> Result<()> {
+    let Some(token) = waiting else { return Ok(()) };
+    let domain = config.get("DOMAIN").to_string();
+    let mut choice = TokenChoice::Ask;
+    loop {
+        match config.save_token(TOKEN, &token, &choice)? {
+            NewToken::Saved { key, .. } => {
+                ctx.done(&format!("Cloudflare token saved to .env as {key}"));
+                token_is_saved(ctx, cf, &token, key);
+                return Ok(());
+            }
+            // Asked again if another program changed what is in use while the question was open.
+            NewToken::InUse { key, users } => {
+                let used = match users.len() {
+                    1 => "1 domain uses it".to_string(),
+                    count => format!("{count} domains use it"),
+                };
+                let question = format!(
+                    "replace {key} with the new token? {used}: {}. The new token needs access to each of them. No saves it for {domain} only",
+                    shown(&users)
+                );
+                let replace = ctx.prompts.confirm(&question);
+                ctx.check()?;
+                // No answer means no too. That approves nothing: no other domain gets another token.
+                choice = if replace { TokenChoice::Replace { key, users } } else { TokenChoice::Own };
+            }
+        }
+    }
 }
 
 fn valid_nameservers(zone: &Value) -> Option<Vec<String>> {
@@ -558,69 +709,149 @@ fn valid_nameservers(zone: &Value) -> Option<Vec<String>> {
     Some(list.iter().map(|n| n.as_str().unwrap().to_string()).collect())
 }
 
-fn zone_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf) -> Result<(String, Vec<String>)> {
-    let domain = config.get("DOMAIN");
+/// `waiting` is what [`ensure_token`] returned.
+fn zone_ensure(
+    ctx: &Context<'_>,
+    config: &mut Config,
+    cf: &mut Cf,
+    waiting: Option<String>,
+) -> Result<(String, Vec<String>)> {
+    let domain = config.get("DOMAIN").to_string();
     ctx.step_of(4, SETUP_STEPS, &format!("Cloudflare zone: {domain}"));
-    let response = cf.get(ctx, &format!("/zones?name={domain}"))?;
-    let Some(zones) = response["result"].as_array() else {
-        return die("Cloudflare returned an invalid zone list — no zone created or nameservers changed");
-    };
-    let mut zone_id = zones.first().and_then(|z| z["id"].as_str()).unwrap_or("").to_string();
-    if zone_id.is_empty() {
-        let mut account = config.get("CF_ACCOUNT_ID").to_string();
-        if account.is_empty() {
-            let response = cf.get(ctx, "/accounts")?;
-            let Some(accounts) = response["result"].as_array() else {
-                return die("Cloudflare returned an invalid account list — no zone created or nameservers changed");
-            };
-            match accounts.len() {
-                0 => {
-                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
-                    return die("no Cloudflare account visible to token — no zone created or nameservers changed");
-                }
-                1 => {}
-                _ => {
-                    ctx.warn("multiple Cloudflare accounts visible; refusing to choose one automatically");
-                    let listed: String = accounts
-                        .iter()
-                        .map(|a| {
-                            format!("  {}: {}\n", a["name"].as_str().unwrap_or(""), a["id"].as_str().unwrap_or(""))
-                        })
-                        .collect();
-                    ctx.text(&listed);
-                    account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
-                    return die("set CF_ACCOUNT_ID to the intended account — no zone created or nameservers changed");
-                }
-            }
-            account = match nonempty_str(&accounts[0]["id"]) {
-                Some(id) => id.to_string(),
-                None => return die("Cloudflare account has no valid ID — no zone created or nameservers changed"),
-            };
-        }
-        if !config::field_valid("CF_ACCOUNT_ID", &account) {
-            return die(
-                "CF_ACCOUNT_ID must be the 32-character account ID from the Cloudflare dashboard, not the account name",
-            );
-        }
-        ctx.info(&format!("creating zone {domain} in account {account}"));
-        let created =
-            cf.request(ctx, "POST", "/zones", Some(&json!({"name": domain, "account": {"id": account}})), None)?;
-        zone_id = match nonempty_str(&created["result"]["id"]) {
-            Some(id) => id.to_string(),
-            None => {
-                return die(Problem::new("Cloudflare did not confirm zone creation")
-                    .next(" — ", "check the dashboard before retrying"))
-            }
-        };
+    let found = if config.token_key(TOKEN).is_some() {
+        choose_zone(ctx, config, cf, &domain, waiting)?
     } else {
-        ctx.done("zone already exists");
-    }
+        let response = cf.get(ctx, &format!("/zones?name={domain}"))?;
+        zone_list(&response)?.first().and_then(|zone| nonempty_str(&zone["id"])).map(str::to_string)
+    };
+    let zone_id = match found {
+        Some(id) => {
+            ctx.done("zone already exists");
+            id
+        }
+        None => create_zone(ctx, config, cf, &domain)?,
+    };
     let zone = cf.get(ctx, &format!("/zones/{zone_id}"))?;
     let Some(nameservers) = valid_nameservers(&zone) else {
         return die(no_nameservers());
     };
     ctx.done(&format!("zone {zone_id} — nameservers: {}", nameservers.join(" ")));
     Ok((zone_id, nameservers))
+}
+
+fn zone_list(response: &Value) -> Result<&Vec<Value>> {
+    match response["result"].as_array() {
+        Some(zones) => Ok(zones),
+        None => die("Cloudflare returned an invalid zone list — no zone created or nameservers changed"),
+    }
+}
+
+/// The zone of `domain`, or `None` once the user chose to create it. Not finding it can also mean that the token
+/// cannot see it, so nothing is created without that answer.
+fn choose_zone(
+    ctx: &Context<'_>,
+    config: &mut Config,
+    cf: &mut Cf,
+    domain: &str,
+    mut waiting: Option<String>,
+) -> Result<Option<String>> {
+    let options = [
+        format!("Add {domain} to Cloudflare"),
+        format!("Check again, after giving the token access to {domain}"),
+        format!("Use another token for {domain}"),
+    ];
+    loop {
+        if let Some(zone) = visible_zone(ctx, cf, domain)? {
+            save_waiting(ctx, config, cf, waiting)?;
+            return Ok(Some(zone));
+        }
+        ctx.warn(format!(
+            "{domain} was not found with {}. Either it is not on Cloudflare yet, or the token has no access to it. To give it access, edit the token at https://dash.cloudflare.com/profile/api-tokens and include {domain} under Zone Resources; the token itself stays the same",
+            cf.token_name()
+        ));
+        match ctx.prompts.choose(&format!("what should setup do for {domain}?"), &options) {
+            Some(0) => {
+                save_waiting(ctx, config, cf, waiting)?; // first, so that a new zone never needs a lost token
+                return Ok(None);
+            }
+            Some(1) => {}
+            Some(2) => {
+                if let Some(token) = active_token(ctx, config, cf, "")? {
+                    waiting = keep_token(ctx, config, cf, token, Origin::Typed)?;
+                }
+            }
+            _ => {
+                ctx.check()?;
+                let lost = if waiting.is_some() { ", and the new token was not saved" } else { "" };
+                return die(Problem::new(format!("no choice was made, so nothing was created at Cloudflare{lost}"))
+                    .next(" — ", "run ")
+                    .step(Step::AnswerSetup)
+                    .and(format!(" and choose: {ZONE_CHOICES}")));
+            }
+        }
+    }
+}
+
+/// The ID of the zone named `domain` if the token can see it. A token that may not read zones cannot.
+fn visible_zone(ctx: &Context<'_>, cf: &Cf, domain: &str) -> Result<Option<String>> {
+    let path = format!("/zones?name={domain}");
+    let response = match cf.call(ctx, "GET", &path, None, None)? {
+        Ok(response) => response,
+        Err(error) if error.status == 403 => {
+            cf.explain(ctx, "GET", &path, &error);
+            return Ok(None);
+        }
+        Err(error) => return cf.fail(ctx, "GET", &path, error),
+    };
+    let mut named = zone_list(&response)?.iter().filter(|zone| zone["name"].as_str() == Some(domain));
+    Ok(named.find_map(|zone| nonempty_str(&zone["id"])).map(str::to_string))
+}
+
+/// Create the zone of `domain` in the one account that is configured or visible, and return its ID.
+fn create_zone(ctx: &Context<'_>, config: &Config, cf: &Cf, domain: &str) -> Result<String> {
+    let mut account = config.get("CF_ACCOUNT_ID").to_string();
+    if account.is_empty() {
+        let response = cf.get(ctx, "/accounts")?;
+        let Some(accounts) = response["result"].as_array() else {
+            return die("Cloudflare returned an invalid account list — no zone created or nameservers changed");
+        };
+        match accounts.len() {
+            0 => {
+                account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
+                return die("no Cloudflare account visible to token — no zone created or nameservers changed");
+            }
+            1 => {}
+            _ => {
+                ctx.warn("multiple Cloudflare accounts visible; refusing to choose one automatically");
+                let listed: String = accounts
+                    .iter()
+                    .map(|a| format!("  {}: {}\n", a["name"].as_str().unwrap_or(""), a["id"].as_str().unwrap_or("")))
+                    .collect();
+                ctx.text(&listed);
+                account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
+                return die("set CF_ACCOUNT_ID to the intended account — no zone created or nameservers changed");
+            }
+        }
+        account = match nonempty_str(&accounts[0]["id"]) {
+            Some(id) => id.to_string(),
+            None => return die("Cloudflare account has no valid ID — no zone created or nameservers changed"),
+        };
+    }
+    if !config::field_valid("CF_ACCOUNT_ID", &account) {
+        return die(
+            "CF_ACCOUNT_ID must be the 32-character account ID from the Cloudflare dashboard, not the account name",
+        );
+    }
+    ctx.info(&format!("creating zone {domain} in account {account}"));
+    let created =
+        cf.request(ctx, "POST", "/zones", Some(&json!({"name": domain, "account": {"id": account}})), None)?;
+    match nonempty_str(&created["result"]["id"]) {
+        Some(id) => Ok(id.to_string()),
+        None => {
+            die(Problem::new("Cloudflare did not confirm zone creation")
+                .next(" — ", "check the dashboard before retrying"))
+        }
+    }
 }
 
 /// What a zone status means while setup waits for Cloudflare to activate the zone. The desktop app

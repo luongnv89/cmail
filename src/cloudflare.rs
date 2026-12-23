@@ -21,6 +21,8 @@ pub struct Cf {
     cmail: Program,
     /// [`Config::is_unconfigured`]: hints say to run setup first instead of setting something.
     unconfigured: bool,
+    /// How errors name the token, never its value. Only setup, which may use one that is not saved, says it.
+    token_name: Option<String>,
 }
 
 /// A Cloudflare answer that was not a success: HTTP status, `errors[].code` values, redacted detail.
@@ -243,6 +245,7 @@ impl Cf {
             domain: config.get("DOMAIN").to_string(),
             cmail: "cmail".into(),
             unconfigured: config.is_unconfigured(),
+            token_name: None,
         })
     }
 
@@ -255,11 +258,22 @@ impl Cf {
             domain: config.get("DOMAIN").to_string(),
             cmail: "cmail".into(),
             unconfigured: config.is_unconfigured(),
+            token_name: None,
         })
     }
 
     pub fn set_token(&mut self, token: &str) {
         self.token = token.to_string();
+    }
+
+    /// Name the token in the hints after a refused request.
+    pub(crate) fn set_token_name(&mut self, name: impl Into<String>) {
+        self.token_name = Some(name.into());
+    }
+
+    /// The name from [`Cf::set_token_name`].
+    pub(crate) fn token_name(&self) -> &str {
+        self.token_name.as_deref().unwrap_or("CLOUDFLARE_API_TOKEN")
     }
 
     pub fn set_cmail(&mut self, cmail: impl Into<Program>) {
@@ -405,19 +419,21 @@ impl Cf {
 
     /// Print the hint for a failed call and stop with its status and redacted detail.
     pub fn fail<T>(&self, ctx: &Context<'_>, method: &str, path: &str, error: ApiError) -> Result<T> {
-        let ApiError { status, codes, detail } = error;
+        self.explain(ctx, method, path, &error);
+        let ApiError { status, detail, .. } = error;
+        die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"))
+    }
+
+    /// Print the hint for a failed call, for a caller that can go on after it.
+    pub(crate) fn explain(&self, ctx: &Context<'_>, method: &str, path: &str, error: &ApiError) {
+        let ApiError { status, codes, .. } = error;
+        let status = *status;
         let domain = if self.domain.is_empty() { "your domain" } else { &self.domain };
         let route = path.split('?').next().unwrap_or(path);
         if route.contains("/email/sending/") {
             // Sending routes use their own token and table; the receive-token hints below would mislead.
-            ctx.warn(sending_hint(
-                status,
-                &codes,
-                domain,
-                &self.cmail,
-                self.setup_first("CF_SENDING_TOKEN").as_deref(),
-            ));
-            return die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"));
+            ctx.warn(sending_hint(status, codes, domain, &self.cmail, self.setup_first("CF_SENDING_TOKEN").as_deref()));
+            return;
         }
         if status == 401 || status == 403 {
             if route.starts_with("/accounts/") && route.contains("/email/routing/addresses") {
@@ -439,6 +455,13 @@ impl Cf {
             } else {
                 ctx.warn(format!("check token resource access and permissions for {path}"));
             }
+            match &self.token_name {
+                Some(name) if route == "/accounts" => ctx.warn(format!(
+                    "Cloudflare did not list the accounts with {name}. Its Account Resources must include the account that owns {domain}"
+                )),
+                Some(name) => ctx.warn(format!("Cloudflare refused this request with {name}")),
+                None => {}
+            }
         }
         if route.starts_with("/zones/") && route.ends_with("/email/routing/dns") {
             ctx.warn(format!(
@@ -450,7 +473,6 @@ impl Cf {
         } else if (500..600).contains(&status) {
             ctx.warn("Cloudflare service error — check https://www.cloudflarestatus.com/ and retry later; inspect the dashboard first if a write was attempted");
         }
-        die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"))
     }
 
     /// Every Email Sending subdomain of a zone, across all pages. Nothing is printed: the
@@ -938,6 +960,7 @@ mod tests {
             domain: String::new(),
             cmail: "cmail".into(),
             unconfigured: false,
+            token_name: None,
         };
         // The token starts 10 characters before the 500-character cut, so a cut taken first would keep
         // its first 10 characters.
@@ -953,14 +976,44 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_request_names_the_token_only_when_setup_said_which_it_is() {
+        let mut cf = Cf::new(&Config::of_file(Vec::new(), "example.com")).unwrap();
+        let said = |cf: &Cf, path: &str, status: u16| {
+            let prompts = crate::support::Scripted::new([]);
+            cf.explain(
+                &Context::new(&prompts),
+                "GET",
+                path,
+                &ApiError { status, codes: vec![], detail: String::new() },
+            );
+            prompts.transcript()
+        };
+        let hint = "warn: check token access to this zone and grant Zone > Zone Settings > Edit";
+        assert_eq!(said(&cf, "/zones/z/email/routing", 403), [hint]);
+        cf.set_token_name("the new token");
+        let named = "warn: Cloudflare refused this request with the new token";
+        assert_eq!(said(&cf, "/zones/z/email/routing", 403), [hint, named]);
+        assert_eq!(said(&cf, "/zones/z/email/routing", 404), Vec::<String>::new());
+        let accounts = said(&cf, "/accounts", 403);
+        assert_eq!(accounts.last().unwrap(), "warn: Cloudflare did not list the accounts with the new token. Its Account Resources must include the account that owns example.com");
+    }
+
+    #[test]
     fn a_token_inside_the_other_token_leaves_no_tail() {
         let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCD".to_string();
         let short = long[..20].to_string();
         // Either client may hold the shorter token; the longer one must still vanish whole.
         for (token, other_secret) in [(short.clone(), long.clone()), (long.clone(), short.clone())] {
             let empty = String::new;
-            let cf =
-                Cf { token, other_secret, base: empty(), domain: empty(), cmail: "cmail".into(), unconfigured: false };
+            let cf = Cf {
+                token,
+                other_secret,
+                base: empty(),
+                domain: empty(),
+                cmail: "cmail".into(),
+                unconfigured: false,
+                token_name: None,
+            };
             let detail = cf.error_detail(&format!("echo {long} and {short}"), None);
             assert_eq!(detail, "non-JSON response: echo [redacted] and [redacted]");
         }

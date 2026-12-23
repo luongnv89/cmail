@@ -114,6 +114,11 @@ fn failure(result: Result<Config, Stopped>) -> String {
     }
 }
 
+/// The answer that setup needs beside `domains.json` when it does not find the zone: to add the domain.
+fn add_zone(layout: Layout) -> Option<Answer> {
+    (layout == Layout::Split).then_some(Answer::Pick(0))
+}
+
 fn requests(writes: &[(String, Value)]) -> Vec<&str> {
     writes.iter().map(|(request, _)| request.as_str()).collect()
 }
@@ -171,7 +176,7 @@ fn a_rerun_after_a_stop_skips_the_finished_steps() {
     for layout in LAYOUTS {
         let fixture = account(layout, CONFIG);
         fixture.route_each(&format!("GET /zones/{ZONE}"), ["pending", "pending", "active"].map(zone));
-        let prompts = Probe::new([], 0, &|| ());
+        let prompts = Probe::new(add_zone(layout), 0, &|| ());
         let ctx = Context::new(&prompts);
         let result = setup(&fixture, &ctx);
         assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
@@ -547,7 +552,7 @@ fn a_stop_between_steps_sends_nothing_more_and_keeps_what_was_saved() {
     for layout in LAYOUTS {
         // Asked to stop while the zone is created: the zone is still recorded, then setup stops.
         let fixture = account(layout, CONFIG);
-        let prompts = Scripted::new([]).stop_after("step: Cloudflare zone: example.com");
+        let prompts = Scripted::new(add_zone(layout)).stop_after("step: Cloudflare zone: example.com");
         let ctx = Context::new(&prompts);
         let result = setup(&fixture, &ctx);
         let Err(Stopped::Failed(Error::Cancelled(problem))) = result else { panic!("expected a stop, got {result:?}") };
@@ -634,4 +639,207 @@ fn a_new_domain_is_set_up_from_given_values_alone() {
         assert!(saved.contains(&format!("{key}='{value}'\n")), "{saved}");
     }
     assert_eq!(fixture.config(), "", "the other file is not changed");
+}
+
+/// The key of the token that only example.com uses.
+const OWN: &str = "CLOUDFLARE_API_TOKEN__EXAMPLE_COM";
+const CHOICES: &str = "choose: what should setup do for example.com? [Add example.com to Cloudflare | Check again, after giving the token access to example.com | Use another token for example.com]";
+const REPLACE: &str = "confirm: replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: other.example, example.com. The new token needs access to each of them. No saves it for example.com only";
+
+/// A domain beside `domains.json` that is set up at Cloudflare, but each lookup of its zone gives the next of
+/// `lookups`. Its saved token, `synthetic-token`, is the shared one.
+fn looked_up(lookups: impl IntoIterator<Item = Value>) -> Fixture {
+    let fixture = finished_account(Layout::Split, json!([rule("hello", "owner@example.net")]));
+    fixture.save_as_another_program("ADDRESSES", "hello");
+    fixture.route_each(&zones(), lookups);
+    fixture
+}
+
+/// Setup with `token` typed in the app, if any, and what it said, which never has a token.
+fn told(fixture: &Fixture, token: Option<&str>, prompts: Scripted) -> (Result<Config, Stopped>, Vec<String>) {
+    let source = fixture.source();
+    let given = Overrides { token: token.map(str::to_string), ..source.overrides() };
+    let result = Setup::load(source.path, given).unwrap().run_in(&Context::new(&prompts));
+    let said = prompts.transcript();
+    for token in ["synthetic-token", "new-token", "own-token", "wrong-token", "exported-token"] {
+        assert!(said.iter().all(|line| !line.contains(token)), "{said:?}");
+    }
+    (result, said)
+}
+
+fn questions(said: &[String]) -> Vec<&str> {
+    let asked = |line: &&str| ["ask", "choose", "confirm"].iter().any(|kind| line.starts_with(kind));
+    said.iter().map(String::as_str).filter(asked).collect()
+}
+
+#[test]
+fn a_domain_that_the_token_cannot_see_is_created_only_when_the_user_says_so() {
+    // The zone of another domain in the answer is not this one either.
+    let mut other = zone("active");
+    other["name"] = json!("shop.example.com");
+    for lookup in [json!([]), json!([other])] {
+        let fixture = looked_up([lookup.clone()]);
+        let (result, said) = told(&fixture, None, Scripted::new([Answer::Pick(0)]));
+        result.unwrap();
+        assert_eq!(questions(&said), [CHOICES]);
+        assert_eq!(requests(&fixture.writes()), ["POST /zones"]);
+        assert_eq!(fixture.saved("CF_ZONE_ID"), ZONE);
+        drop(fixture); // one fixture at a time
+
+        let fixture = looked_up([lookup]);
+        let before = fixture.files();
+        let prompts = Scripted::new([]);
+        let Err(Stopped::Failed(Error::Fail(problem))) = setup(&fixture, &Context::new(&prompts)) else {
+            panic!("no answer is no approval")
+        };
+        assert_eq!(
+            problem.sentence(&support::Commands),
+            "no choice was made, so nothing was created at Cloudflare — run cmail setup in an interactive terminal and choose: add the domain to Cloudflare, check again after giving the token access to it, or use another token for it"
+        );
+        assert_eq!((fixture.writes(), fixture.files()), (vec![], before));
+    }
+}
+
+#[test]
+fn the_zone_is_looked_up_again_once_the_token_has_access() {
+    let fixture = looked_up([json!([]), json!([]), json!([zone("active")])]);
+    let tokens = fixture.files()[".env"].clone();
+    let (result, said) = told(&fixture, None, Scripted::new([Answer::Pick(1), Answer::Pick(1)]));
+    result.unwrap();
+    assert_eq!(questions(&said), [CHOICES, CHOICES]);
+    assert!(said.contains(&"done: zone already exists".to_string()), "{said:?}");
+    assert_eq!((fixture.writes(), &fixture.files()[".env"]), (vec![], &tokens));
+}
+
+#[test]
+fn another_token_for_the_domain_is_saved_once_it_sees_the_domain() {
+    let fixture = looked_up([json!([]), json!([]), json!([zone("active")])]);
+    let answers = [Answer::Pick(2), Answer::Typed("wrong-token"), Answer::Pick(2), Answer::Typed("own-token")];
+    let (result, said) = told(&fixture, None, Scripted::new(answers.into_iter().chain([Answer::No])));
+    assert_eq!(result.unwrap().get("CLOUDFLARE_API_TOKEN"), "own-token");
+    let paste = "ask secret: paste Cloudflare API token";
+    assert_eq!(questions(&said), [CHOICES, paste, CHOICES, paste, REPLACE]);
+    assert!(said.contains(&format!("done: Cloudflare token saved to .env as {OWN}")), "{said:?}");
+    assert_eq!(
+        (fixture.saved("CLOUDFLARE_API_TOKEN"), fixture.saved(OWN)),
+        ("synthetic-token".into(), "own-token".into())
+    );
+    assert!(!fixture.files()[".env"].contains("wrong-token"), "it never saw the domain");
+}
+
+#[test]
+fn a_new_token_replaces_the_shared_one_only_after_a_yes() {
+    for (answer, shared, own) in [
+        (Some(Answer::Yes), "new-token", ""),
+        (Some(Answer::No), "synthetic-token", "new-token"),
+        (None, "synthetic-token", "new-token"),
+    ] {
+        let fixture = looked_up([json!([zone("active")])]);
+        let (result, said) = told(&fixture, Some("new-token"), Scripted::new(answer));
+        result.unwrap();
+        assert_eq!(questions(&said), [REPLACE]);
+        assert_eq!((fixture.saved("CLOUDFLARE_API_TOKEN").as_str(), fixture.saved(OWN).as_str()), (shared, own));
+        let used = Config::load(fixture.source().path, &fixture.source().overrides()).unwrap();
+        assert_eq!(used.get("CLOUDFLARE_API_TOKEN"), "new-token", "later commands use it");
+    }
+    // The same token again replaces nothing.
+    let fixture = looked_up([json!([zone("active")])]);
+    let before = fixture.files()[".env"].clone();
+    let (result, said) = told(&fixture, Some("synthetic-token"), Scripted::new([]));
+    result.unwrap();
+    assert_eq!((questions(&said), &fixture.files()[".env"]), (vec![], &before));
+}
+
+#[test]
+fn a_new_token_that_cannot_see_the_domain_is_saved_only_with_a_new_zone() {
+    let fixture = looked_up([json!([])]);
+    let before = fixture.files();
+    let (result, _) = told(&fixture, Some("new-token"), Scripted::new([]));
+    let message = failure(result);
+    assert_eq!(message, "no choice was made, so nothing was created at Cloudflare, and the new token was not saved");
+    assert_eq!((fixture.writes(), fixture.files()), (vec![], before));
+
+    let (result, said) = told(&fixture, Some("new-token"), Scripted::new([Answer::Pick(0), Answer::No]));
+    result.unwrap();
+    assert_eq!(questions(&said), [CHOICES, REPLACE]);
+    let place = |line: &str| said.iter().position(|said| said.starts_with(line)).unwrap();
+    assert!(place("done: Cloudflare token saved") < place("info: creating zone"), "{said:?}");
+    assert_eq!((requests(&fixture.writes()), fixture.saved(OWN)), (vec!["POST /zones"], "new-token".into()));
+}
+
+#[test]
+fn a_stop_at_a_question_about_the_token_or_the_zone_changes_nothing() {
+    for (lookup, question) in [(json!([]), CHOICES), (json!([zone("active")]), REPLACE)] {
+        let fixture = looked_up([lookup]);
+        let before = fixture.files();
+        let (result, _) = told(&fixture, Some("new-token"), Scripted::new([]).stop_after(question));
+        assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
+        assert_eq!((fixture.writes(), fixture.files()), (vec![], before));
+    }
+}
+
+#[test]
+fn a_yes_counts_only_for_the_domains_that_the_question_named() {
+    let fixture = looked_up([json!([zone("active")])]);
+    let path = fixture.env_path().with_file_name("domains.json");
+    let prompts = Scripted::new([Answer::Yes, Answer::No]).before("confirm: replace", move || {
+        let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        store["domains"]["third.example"] = json!({});
+        write_private(&path, store.to_string().as_bytes());
+    });
+    let (result, said) = told(&fixture, Some("new-token"), prompts);
+    result.unwrap();
+    let three = REPLACE.replace(
+        "2 domains use it: other.example, example.com",
+        "3 domains use it: other.example, example.com, third.example",
+    );
+    assert_eq!(questions(&said), [REPLACE, three.as_str()]);
+    assert_eq!(
+        (fixture.saved("CLOUDFLARE_API_TOKEN"), fixture.saved(OWN)),
+        ("synthetic-token".into(), "new-token".into())
+    );
+}
+
+#[test]
+fn an_exported_token_is_only_for_the_run() {
+    let fixture = looked_up([json!([zone("active")]), json!([]), json!([zone("active")])]);
+    let before = fixture.files()[".env"].clone();
+    std::env::set_var("CLOUDFLARE_API_TOKEN", "exported-token"); // the next fixture removes it
+    let (result, said) = told(&fixture, None, Scripted::new([]));
+    assert_eq!(result.unwrap().get("CLOUDFLARE_API_TOKEN"), "exported-token");
+    assert_eq!((questions(&said), &fixture.files()[".env"]), (vec![], &before));
+
+    // Another token is saved, but the exported one still goes before it.
+    let answers = [Answer::Pick(2), Answer::Typed("own-token"), Answer::No];
+    let (result, said) = told(&fixture, None, Scripted::new(answers));
+    result.unwrap();
+    let warning = format!(
+        "warn: CLOUDFLARE_API_TOKEN is exported, so later commands use that one instead of {OWN} until you unset it"
+    );
+    assert!(said.contains(&warning), "{said:?}");
+    assert_eq!(
+        (fixture.saved("CLOUDFLARE_API_TOKEN"), fixture.saved(OWN)),
+        ("synthetic-token".into(), "own-token".into())
+    );
+}
+
+#[test]
+fn the_plan_says_that_setup_asks_before_it_creates_a_zone() {
+    let plan = |setup: Setup| {
+        let plan = setup.plan(&Context::new(&Scripted::new([]))).unwrap();
+        plan.actions.into_iter().find(|action| action.name == "zone").unwrap()
+    };
+    let asks = "example.com was not found with CLOUDFLARE_API_TOKEN. Setup asks before it creates a zone.";
+    for (layout, message) in
+        [(Layout::File, "Create a Cloudflare zone and fetch its assigned nameservers."), (Layout::Split, asks)]
+    {
+        let fixture = account(layout, CONFIG);
+        let zone = plan(load(&fixture));
+        assert_eq!((zone.state.as_str(), zone.message.as_str()), ("planned", message));
+        assert_eq!(zone.next.contains("use another token for it"), layout == Layout::Split, "{}", zone.next);
+    }
+    // A first domain, which will create domains.json.
+    let fixture = account(Layout::File, "");
+    let setup = Setup::load(fixture.env_path(), given("hello")).unwrap().at_default(true);
+    assert_eq!(plan(setup).message, asks);
 }

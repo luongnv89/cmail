@@ -1133,6 +1133,24 @@ impl Config {
         Locked::open_for(&self.path, Some(self.saved_domain()), waiting)
     }
 
+    /// Save a new token for the domain in the split layout; `shared` is its key without a name. It replaces a token
+    /// that other domains may use only as `choice` says. Both files are changed, or neither.
+    pub fn save_token(&mut self, shared: &str, token: &str, choice: &TokenChoice) -> Result<NewToken> {
+        check_value(shared, token)?;
+        if token.is_empty() {
+            return config_error(format!("{shared} must not be empty; nothing was saved"));
+        }
+        let domain = self.saved_domain();
+        let (done, record) = change_split(&self.path, "nothing was saved", |saved, store| {
+            place_token(saved, store, domain, (shared, token), choice)
+        })?;
+        if let (NewToken::Saved { .. }, Some(chosen)) = (&done, &mut self.chosen) {
+            chosen.record = Some(record); // which names the token that later saves change
+            self.put(shared, token);
+        }
+        Ok(done)
+    }
+
     /// Save settings chosen from what `locked` read, in one write to each file they belong in.
     pub fn save(&mut self, locked: Locked, changes: &[(&str, &str)]) -> Result<()> {
         let key = changes.last().map_or("", |(key, _)| key); // what the user set, after what follows from it
@@ -1210,6 +1228,64 @@ pub fn set_checked(read: impl FnOnce() -> Result<Config>, domain: Option<&str>, 
         }
     }
     config.set(key, value)
+}
+
+/// What to do with a new token when the domain has another one, which [`Config::save_token`] never replaces unasked
+/// if other domains may use it too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenChoice {
+    /// Save nothing then, and say what is in use, so that the user can be asked.
+    Ask,
+    /// Replace the one with this key in `.env`, if exactly these domains use it: the user agreed for them only.
+    Replace { key: String, users: Vec<String> },
+    /// Save it under a new name, for this domain only.
+    Own,
+}
+
+/// What [`Config::save_token`] did. The key is the one in `.env`, and the domains are those that use it, as
+/// [`Store::users_of`] has them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewToken {
+    Saved {
+        key: String,
+        users: Vec<String>,
+    },
+    /// Nothing is saved: the domain uses this token, which is another one.
+    InUse {
+        key: String,
+        users: Vec<String>,
+    },
+}
+
+/// The change for [`Config::save_token`], from the assignments `saved` in `.env`: the token to save there by its key,
+/// and the record of `domain` afterwards.
+fn place_token(
+    saved: &[(String, String)],
+    store: &mut Store,
+    domain: &str,
+    (shared, token): (&str, &str),
+    choice: &TokenChoice,
+) -> Result<(Settings, (NewToken, Record))> {
+    let Some(mut record) = store.record(domain)? else { return no_record(domain) };
+    let mut key = store.token_key(domain, shared).unwrap_or(shared.to_string());
+    let mut users = store.users_of(shared, &key);
+    let there = value_of(saved, &key);
+    if there == token {
+        return Ok((Vec::new(), (NewToken::Saved { key, users }, record)));
+    }
+    let agreed = matches!(choice, TokenChoice::Replace { key: told, users: with } if *told == key && *with == users);
+    // An empty token is filled for every domain that uses it: none of them works without one.
+    let free = there.is_empty() || (key != shared && users.len() == 1);
+    if !free && !agreed {
+        if *choice != TokenChoice::Own {
+            return Ok((Vec::new(), (NewToken::InUse { key, users }, record)));
+        }
+        let name = store.free_token_name(saved, shared, domain);
+        record.use_token(shared, &name);
+        store.put(domain, &record)?;
+        (key, users) = (named_key(shared, &name), vec![domain.to_string()]);
+    }
+    Ok((vec![(key.clone(), token.to_string())], (NewToken::Saved { key, users }, record)))
 }
 
 /// What [`set_token`] did.
@@ -2647,6 +2723,81 @@ mod tests {
         assert_eq!(message, "could not save DEST_EMAIL, GDDY_PAT, NOTIFY_FROM in config");
         assert_eq!((config.get("GDDY_PAT"), config.get("DEST_EMAIL")), ("pat", "com@example.net"));
         assert_eq!(fs::read_to_string(dir.path().join("domains.json")).unwrap(), TWO);
+    }
+
+    #[test]
+    fn a_new_token_replaces_one_that_others_use_only_as_the_user_chose() {
+        const KEY: &str = "CLOUDFLARE_API_TOKEN";
+        let (com, org) = ("example.com".to_string(), "example.org".to_string());
+        let both = vec![com.clone(), org.clone()];
+        let replace = |key: &str, users: &[String]| TokenChoice::Replace { key: key.into(), users: users.to_vec() };
+        let (dir, env) = two_domains();
+        let files =
+            || (fs::read_to_string(&env).unwrap(), fs::read_to_string(dir.path().join("domains.json")).unwrap());
+        let before = files();
+        let save = |token: &str, choice: TokenChoice| saved_as(&env, "example.com").save_token(KEY, token, &choice);
+        // The same token is there already.
+        let same = NewToken::Saved { key: KEY.into(), users: both.clone() };
+        for choice in [TokenChoice::Ask, TokenChoice::Own] {
+            assert_eq!(save("shared", choice).unwrap(), same);
+        }
+        // The user must be told exactly what is replaced.
+        let in_use = NewToken::InUse { key: KEY.into(), users: both.clone() };
+        for choice in [TokenChoice::Ask, replace(KEY, &both[..1]), replace("CLOUDFLARE_API_TOKEN__CLIENT", &both)] {
+            assert_eq!(save("new", choice).unwrap(), in_use);
+        }
+        assert!(config_problem(save("", TokenChoice::Own)).contains("must not be empty"));
+        config_problem(saved_as(&env, "example.net").save_token(KEY, "new", &TokenChoice::Own));
+        assert_eq!(files(), before);
+        assert_eq!(save("new", replace(KEY, &both)).unwrap(), same);
+        assert_eq!(saved_as(&env, "example.org").get(KEY), "new");
+
+        // Under a name of its own, which later saves change too.
+        let mut config = saved_as(&env, "example.com");
+        let own = NewToken::Saved { key: "CLOUDFLARE_API_TOKEN__EXAMPLE_COM".into(), users: vec![com] };
+        assert_eq!(config.save_token(KEY, "own", &TokenChoice::Own).unwrap(), own);
+        assert_eq!(config.get(KEY), "own");
+        config.set(KEY, "later").unwrap();
+        // Nobody else uses it, so nobody is asked.
+        assert_eq!(config.save_token(KEY, "last", &TokenChoice::Ask).unwrap(), own);
+        assert_eq!((saved_as(&env, "example.com").get(KEY), saved_as(&env, "example.org").get(KEY)), ("last", "new"));
+    }
+
+    #[test]
+    fn a_new_token_fills_an_empty_one_and_a_named_one_in_use_is_not_replaced() {
+        const KEY: &str = "CF_SENDING_TOKEN";
+        let named = r#"{"version": 1, "domains": {"a.example": {"sending_token": "client"}, "b.example": {"sending_token": "client"}, "c.example": {}}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path(), &[("domains.json", named)]);
+        let env = dir.path().join(".env");
+        let save =
+            |domain: &str, token: &str| saved_as(&env, domain).save_token(KEY, token, &TokenChoice::Ask).unwrap();
+        let both = || (format!("{KEY}__CLIENT"), vec!["a.example".to_string(), "b.example".to_string()]);
+        let (key, users) = both();
+        assert_eq!(save("a.example", "first"), NewToken::Saved { key, users });
+        let (key, users) = both();
+        assert_eq!(save("b.example", "second"), NewToken::InUse { key, users });
+        assert_eq!(save("c.example", "shared"), NewToken::Saved { key: KEY.into(), users: vec!["c.example".into()] });
+        let tokens = ["a.example", "b.example", "c.example"].map(|domain| saved_as(&env, domain).get(KEY).to_string());
+        assert_eq!(tokens, ["first", "first", "shared"]);
+    }
+
+    #[test]
+    fn a_new_token_that_cannot_be_named_for_its_domain_is_not_kept() {
+        let (dir, env) = two_domains();
+        let (store_path, aside) = (dir.path().join("domains.json"), dir.path().join("aside"));
+        let result = change_split(&env, "nothing was saved", |saved, store| {
+            // A directory in place of domains.json, once it has been read, cannot be replaced.
+            fs::rename(&store_path, &aside).unwrap();
+            fs::create_dir(&store_path).unwrap();
+            place_token(saved, store, "example.com", ("CLOUDFLARE_API_TOKEN", "value-1"), &TokenChoice::Own)
+        });
+        let Err(Error::Fail(problem)) = result else { panic!("expected a failure") };
+        assert_eq!(problem.message, "could not save domains.json; nothing was saved");
+        assert_eq!(
+            (fs::read_to_string(&env).unwrap(), fs::read_to_string(&aside).unwrap()),
+            (TOKENS.into(), TWO.into())
+        );
     }
 
     /// Add example.net with this Cloudflare token to the files beside `env`, after `before`, which gets the store.

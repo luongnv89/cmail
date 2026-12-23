@@ -13,7 +13,7 @@ use crate::ui::Ui;
 use cmail::domains;
 use cmail::program::Program;
 use cmail::send_as::SendAs;
-use cmail::setup::{self, Plan, Recovery, Setup, Stopped};
+use cmail::setup::{self, Plan, Recovery, Setup, Stopped, ZONE_CHOICES};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -145,6 +145,7 @@ fn run(
 ) -> Result<()> {
     let cmail = &ui.options.program;
     let at_default = at_default(&source, chosen);
+    let layout = Layout::of(&source, chosen);
     let setup = match Setup::load(source.path, overrides(source.domain, args)) {
         Ok(setup) => setup.with_cmail(cmail).at_default(at_default),
         Err(error) => {
@@ -161,6 +162,9 @@ fn run(
         return usage("JSON setup output requires --dry-run");
     }
     if !term::stdin_is_tty() {
+        if matches!(layout, Layout::Split | Layout::Fresh) {
+            return usage(format!("setup requires terminal input; nothing was created. When the token cannot see the domain, setup asks whether to {ZONE_CHOICES}. Run it interactively, or use setup --dry-run in scripts to look first"));
+        }
         return usage("setup requires terminal input; run it interactively, or use setup --dry-run in scripts");
     }
     let config = setup.config();
