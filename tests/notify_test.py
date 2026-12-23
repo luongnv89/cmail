@@ -520,5 +520,60 @@ class Refusals(Notify):
                 self.assertNotIn('correct the private config', result.stderr)
 
 
+class OldPaths(Notify):
+    """Cron lines from cmail 0.8.0 name the file of a domain, which `config migrate` removes."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.config.with_name('domains') / 'example.com.env'
+        self.old.parent.mkdir(mode=0o700)
+        self.config.rename(self.old)
+        # The default domain has other tokens and settings, so a run that uses them by mistake sends another request.
+        self.write_config(DOMAIN='example.org', DEST_EMAIL='other@example.net', ADDRESSES='other', NOTIFY_FROM='other',
+                          CLOUDFLARE_API_TOKEN='token-other', CF_SENDING_TOKEN='token-other-send', CF_ZONE_ID='f' * 32)
+        del self.env['ENV_FILE']
+        self.ways = ((('--config', str(self.old)), {}), ((), {'CMAIL_CONFIG': str(self.old)}), ((), {'ENV_FILE': str(self.old)}))
+
+    def cmail(self, *args, env=None):
+        return self.checked(subprocess.run([str(BIN), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                           env={**self.env, **(env or {})}, timeout=20))
+
+    def runs(self):
+        """What each way to name the old path prints, and every request it makes with its token and body."""
+        found = []
+        for options, env in self.ways:
+            for args, stdin in ((('--subject', 'backup', 'done'), ''), (('--stdin',), 'done\n')):
+                for log in (self.calls, self.payloads, self.auth):
+                    log.unlink(missing_ok=True)
+                result = self.run_notify(*args, stdin=stdin, options=options, env=env)
+                self.expect(result, 0)
+                found.append((result.stdout, result.stderr, self.requests(), self.sent(), self.read(self.auth)))
+        return found
+
+    def test_the_old_path_sends_the_same_request_after_the_migration(self):
+        before = self.runs()
+        self.assertEqual([run[3][0]['from'] for run in before], ['hello@example.com'] * 6)
+        self.assertEqual({run[1] for run in before}, {''})  # cron mails what a job prints
+        self.expect(self.cmail('config', 'migrate', '--yes'), 0, 'Moved 2 domains')
+        self.assertFalse(self.old.exists())
+        self.assertTrue(self.config.with_name('domains.json').exists())
+        self.assertEqual(self.runs(), before)
+        self.assertFalse(self.old.exists())
+
+    def test_the_old_path_of_a_removed_domain_sends_nothing_and_names_it(self):
+        self.expect(self.cmail('config', 'migrate', '--yes'), 0)
+        self.expect(self.cmail('domains', 'remove', 'example.com', '--yes'), 0)
+        for options, env in self.ways:
+            for more in ((), ('--domain', 'example.com')):
+                with self.subTest(options=options, env=env, more=more):
+                    self.refused_before_any_request(self.run_notify('done', options=(*options, *more), env=env), 3,
+                                                    'example.com is not in domains.json')
+        # Without a file, exported settings are enough, as in 0.8.0.
+        exported = {name: value for name, value in SETTINGS.items() if name != 'GDDY_ENV'}
+        for options, env in self.ways:
+            self.expect(self.run_notify('done', options=options, env={**exported, **env}), 0)
+        self.assertEqual({body['from'] for body in self.sent()}, {'hello@example.com'})
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -182,6 +182,14 @@ fn parse_own_path(path: &Path) -> Option<(PathBuf, String)> {
     Some((directory.with_file_name(".env"), domain))
 }
 
+/// The `.env` and the domain that the path of a domain's own file stood for, when the file is gone and the
+/// `domains.json` beside that `.env` does not have the domain either, such as after `cmail domains remove`.
+pub fn removed_domain(path: &Path) -> Option<(PathBuf, String)> {
+    let (env, domain) = parse_own_path(path).filter(|(_, domain)| domain_valid(domain) && !exists_or_link(path))?;
+    let store = store_beside(&env).ok()??;
+    (!store.has(&domain)).then_some((env, domain))
+}
+
 /// Where the settings of `domain` belong when the user chose no file: in the default file if it is for
 /// this domain, or for none yet, and otherwise in the domain's own file, which may not exist. In the
 /// split layout the default file stands for every domain.
