@@ -1,16 +1,16 @@
-//! `cmail domains list|add|import|remove`.
+//! `cmail domains list|add|import|remove|default`.
 
 use crate::cli::DomainsCommand;
 use crate::commands::config_cmd::shown_path;
-use crate::config;
+use crate::config::{self, Place};
 use crate::context::Context;
-use crate::error::{usage, Result};
+use crate::error::{config_error, usage, Problem, Result};
 use crate::output::{envelope, record};
 use crate::style::{self, boxed, clean, span, stack, status, Level, Mode, Record, Role};
 use crate::term;
 use crate::ui::Ui;
 use crate::wording::Commands;
-use cmail::domains::{self, Entry, State};
+use cmail::domains::{self, Entry, RemovedRecord, State};
 use cmail::forward::quoted;
 use cmail::program::Program;
 use serde_json::json;
@@ -28,38 +28,106 @@ pub fn run(ctx: &Context<'_>, ui: &Ui, command: &DomainsCommand, default: &Path)
             if !yes && !term::stdin_is_tty() {
                 return usage("domains remove asks before it deletes — run it in a terminal, or add --yes");
             }
-            let path = domains::remove(ctx, default, domain, *yes)?.display().to_string();
-            let domain = domain.to_ascii_lowercase();
-            if ui.options.json {
-                ui.print(&envelope("domains remove", json!({"domain": domain, "path": path, "removed": true})));
+            let removed = domains::remove(ctx, default, domain, *yes)?;
+            let path = removed.path.display().to_string();
+            if let Some(record) = &removed.record {
+                removed_record(ui, default, &removed.domain, &path, record);
+            } else if ui.options.json {
+                let data = json!({"domain": removed.domain, "path": path, "removed": true});
+                ui.print(&envelope("domains remove", data));
             } else {
                 ui.print(&format!("Deleted {path}. Nothing was changed at Cloudflare."));
             }
             Ok(())
         }
+        DomainsCommand::Default { name } => default_domain(ui, default, name.as_deref()),
     }
+}
+
+/// Report a domain that is no longer in `domains.json`, at `path`.
+fn removed_record(ui: &Ui, default: &Path, domain: &str, path: &str, record: &RemovedRecord) {
+    let RemovedRecord { new_default, unused_tokens, file } = record;
+    if ui.options.json {
+        let data = json!({"domain": domain, "path": path, "removed": true, "new_default": new_default,
+                          "unused_tokens": unused_tokens});
+        ui.print(&envelope("domains remove", data));
+    } else {
+        ui.print(&format!("Removed {domain} from {path}. Nothing was changed at Cloudflare."));
+        if let Some(new) = new_default {
+            ui.print(&format!("The default domain is now {new}."));
+        }
+        if !unused_tokens.is_empty() {
+            let they_are = if unused_tokens.len() == 1 { "it is" } else { "they are" };
+            ui.print(&format!(
+                "No domain uses {} any more; {they_are} still in {}.",
+                unused_tokens.join(" or "),
+                default.display()
+            ));
+        }
+    }
+    if let Some(file) = file {
+        ui.warn(&format!(
+            "{} is still there, so {domain} now uses the settings and tokens in it; to delete that file too, run: cmail domains remove {domain}",
+            file.display()
+        ));
+    }
+}
+
+/// Show the domain that commands use without one, or change it to `name`.
+fn default_domain(ui: &Ui, default: &Path, name: Option<&str>) -> Result<()> {
+    let (domain, changed) = match name {
+        Some(name) => domains::set_default(default, name)?,
+        None => match domains::default_domain(default)? {
+            Some(domain) => (domain, false),
+            None => {
+                return config_error(
+                    Problem::new("domains.json has no domain").next("; ", "add one: cmail domains add DOMAIN"),
+                )
+            }
+        },
+    };
+    if ui.options.json {
+        ui.print(&envelope("domains default", json!({"domain": domain, "changed": changed})));
+    } else {
+        ui.print(&match name {
+            None => domain,
+            Some(_) if changed => format!("The default domain is now {domain}."),
+            Some(_) => format!("The default domain is {domain} already."),
+        });
+    }
+    Ok(())
 }
 
 fn list(ui: &Ui, default: &Path) -> Result<()> {
     let entries = domains::list(default)?;
+    let split = matches!(Place::at(default), Ok(Place::Split { .. }));
+    if let Ok(Some(Err(error))) = config::store_beside(default).map(|store| store.map(|store| store.default_domain())) {
+        error.problem().into_iter().for_each(|problem| ui.warn(&sentence(problem)));
+    }
     if ui.options.json {
         let rows: Vec<_> = entries
             .iter()
             .map(|e| {
                 let domain = Some(&e.domain).filter(|domain| !domain.is_empty());
-                json!({"domain": domain, "state": e.state.as_str(), "default": e.default,
-                       "path": e.path.display().to_string(), "message": message(e)})
+                let mut row = json!({"domain": domain, "state": e.state.as_str(), "default": e.default,
+                                     "path": e.path.display().to_string(), "message": message(e)});
+                for field in ["token", "sending_token", "godaddy_token"].into_iter().filter(|_| split) {
+                    row[field] = json!(e.tokens.iter().find(|(name, _)| *name == field).map(|(_, token)| token));
+                }
+                row
             })
             .collect();
         ui.print(&envelope("domains list", json!({ "domains": rows })));
     } else if ui.options.out.styled {
-        ui.print(&render(&ui.options.out, &entries, &std::env::var("HOME").unwrap_or_default()));
+        ui.print(&render(&ui.options.out, &entries, split, &std::env::var("HOME").unwrap_or_default()));
     } else if !entries.is_empty() {
         let rows: Vec<String> = entries
             .iter()
             .map(|e| {
                 let kind = if e.default { "default" } else { "own" };
-                record(&[&e.domain, e.state.as_str(), kind, &e.path.display().to_string(), &message(e)])
+                let (path, message, tokens) = (e.path.display().to_string(), message(e), tokens(e));
+                let fields = [&e.domain, e.state.as_str(), kind, &path, &message, &tokens];
+                record(&fields[..if split { 6 } else { 5 }])
             })
             .collect();
         ui.print(&rows.join("\n"));
@@ -67,12 +135,27 @@ fn list(ui: &Ui, default: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What is wrong with a file; empty when it is ready.
+/// What is wrong with a domain; empty when it is ready.
 fn message(entry: &Entry) -> String {
-    entry.problem.as_ref().map(|problem| problem.sentence(&Commands(&"cmail".into()))).unwrap_or_default()
+    entry.problem.as_ref().map(sentence).unwrap_or_default()
 }
 
-fn render(mode: &Mode, entries: &[Entry], home: &str) -> String {
+fn sentence(problem: &Problem) -> String {
+    problem.sentence(&Commands(&"cmail".into()))
+}
+
+/// Which tokens a domain uses, in the split layout. A name has no space, so it is never taken for the rest.
+fn tokens(entry: &Entry) -> String {
+    let named: Vec<String> = entry.tokens.iter().map(|(field, name)| format!("{field}={name}")).collect();
+    match entry.is_record() {
+        false => "own tokens".into(),
+        true if named.is_empty() => "shared tokens".into(),
+        true => named.join(" "),
+    }
+}
+
+/// `split` adds which tokens each domain uses.
+fn render(mode: &Mode, entries: &[Entry], split: bool, home: &str) -> String {
     let room = style::room(mode);
     let level = |state| match state {
         State::Ready => Level::Ok,
@@ -88,11 +171,17 @@ fn render(mode: &Mode, entries: &[Entry], home: &str) -> String {
             if e.default {
                 fields.push(("use".into(), Role::Dim, "default, when no domain is given".into()));
             }
+            if split {
+                fields.push(("tokens".into(), Role::Dim, tokens(e)));
+            }
             if e.problem.is_some() {
                 fields.push(("why".into(), Role::Text, clean(&message(e), false)));
             }
             Record {
-                head: vec![vec![span(Role::Text, domain)], status(mode, level(e.state), e.state.as_str())],
+                head: vec![
+                    vec![span(Role::Text, clean(domain, false))],
+                    status(mode, level(e.state), e.state.as_str()),
+                ],
                 fields,
             }
         })
@@ -103,7 +192,11 @@ fn render(mode: &Mode, entries: &[Entry], home: &str) -> String {
         sections[0].push(vec![span(Role::Dim, "no domains; add one: cmail domains add DOMAIN")]);
     }
     sections.extend(stack(&records, room));
-    let footer = style::count(entries.len(), "configuration file", "configuration files");
+    let footer = if split {
+        style::count(entries.iter().filter(|e| e.state != State::Unused).count(), "domain", "domains")
+    } else {
+        style::count(entries.len(), "configuration file", "configuration files")
+    };
     boxed(mode, "cmail domains", Some(&footer), &sections)
 }
 
@@ -113,6 +206,17 @@ fn add(ui: &Ui, default: &Path, domain: &str) -> Result<()> {
     if ui.options.json {
         let data = json!({"domain": added.domain, "path": path, "created": added.created});
         ui.print(&envelope("domains add", data));
+    } else if added.record && added.created {
+        let env = quoted(&default.display().to_string());
+        // A file chosen by the environment goes before the default one, but not before --config.
+        let cmail = if config::chosen_by().is_some() { format!("cmail --config {env}") } else { "cmail".into() };
+        ui.print(&format!("Added {} to {path}. It uses the shared tokens in {}.", added.domain, default.display()));
+        if let Some(new) = &added.new_default {
+            ui.print(&format!("The default domain is {new}."));
+        }
+        ui.print(&format!("Next: {cmail} setup --domain {}", added.domain));
+    } else if added.record {
+        ui.print(&format!("{} is already in {path}", added.domain));
     } else if added.created {
         // A file chosen by the environment goes before --domain, but not before --config. The domain is named
         // while another one is exported.
@@ -168,9 +272,11 @@ mod tests {
         let entry = |domain: &str, default, state, problem: Option<&str>| Entry {
             domain: domain.into(),
             path: format!("/home/me/.config/cmail/domains/{domain}.env").into(),
+            place: Place::File("x".into()),
             default,
             state,
             problem: problem.map(Into::into),
+            tokens: Vec::new(),
         };
         let entries = [
             entry("example.com", true, State::Ready, None),
@@ -180,7 +286,7 @@ mod tests {
         ];
         for width_now in [80, 40, 24] {
             let mode = Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: width_now };
-            let out = render(&mode, &entries, "/home/me");
+            let out = render(&mode, &entries, false, "/home/me");
             assert!(out.lines().all(|line| width(line) <= width_now), "{width_now}\n{out}");
             let all: String = out.chars().filter(|c| !c.is_whitespace() && !"│".contains(*c)).collect();
             for field in [
@@ -197,7 +303,31 @@ mod tests {
                 assert!(all.contains(field), "{width_now} {field}\n{out}");
             }
         }
+        // In the split layout, each domain with its tokens. The name of a record can be any text.
+        let split = Place::Split { env: "/home/me/.config/cmail/.env".into(), domain: None };
+        let record = |domain: &str, tokens: &[(&'static str, &str)]| Entry {
+            place: split.clone(),
+            tokens: tokens.iter().map(|(field, name)| (*field, name.to_string())).collect(),
+            ..entry(domain, false, State::Ready, None)
+        };
+        let entries = [
+            record("example.com", &[]),
+            record("example.org", &[("token", "client"), ("godaddy_token", "client")]),
+            record("a\n\u{1b}[31mb", &[]),
+            entry("example.org", false, State::Unused, Some("domains.json has this domain")),
+            entry("example.net", false, State::Ready, None),
+        ];
+        for width_now in [80, 40, 24] {
+            let mode = Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: width_now };
+            let out = render(&mode, &entries, true, "/home/me");
+            assert!(out.lines().all(|line| width(line) <= width_now), "{width_now}\n{out}");
+            assert!(!out.contains('\u{1b}'), "{out:?}");
+            let all: String = out.chars().filter(|c| !c.is_whitespace() && !"│".contains(*c)).collect();
+            for field in ["sharedtokens", "token=clientgodaddy_token=client", "owntokens", "4domains"] {
+                assert!(all.contains(field), "{width_now} {field}\n{out}");
+            }
+        }
         let mode = Mode { styled: true, tier: Tier::None, glyphs: Glyphs::Unicode, width: 80 };
-        assert!(render(&mode, &[], "").contains("cmail domains add DOMAIN"));
+        assert!(render(&mode, &[], false, "").contains("cmail domains add DOMAIN"));
     }
 }

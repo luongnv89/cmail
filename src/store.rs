@@ -9,13 +9,26 @@ use crate::config::{
     address_list, domain_valid, field_valid, format_saved, local_valid, parse_saved, read_regular, replace_file,
     token_name_byte,
 };
-use crate::error::{config_error, die, Input, Problem, Result};
+use crate::error::{config_error, die, Input, Problem, Result, Step};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::path::Path;
 
 /// The largest file cmail reads or writes: 1 MiB.
 const MAX_BYTES: usize = 1 << 20;
+
+/// Each field that names a token, with the key of the shared token that the domain then does not use.
+const TOKEN_FIELDS: [(&str, &str); 3] =
+    [("token", "CLOUDFLARE_API_TOKEN"), ("sending_token", "CF_SENDING_TOKEN"), ("godaddy_token", "GDDY_PAT")];
+
+/// The key in `.env` of the token `name` that a domain uses instead of the `shared` one.
+fn named_key(shared: &str, name: &str) -> String {
+    format!("{shared}__{}", name.to_ascii_uppercase())
+}
+
+fn token_name_valid(name: &str) -> bool {
+    name.bytes().all(token_name_byte)
+}
 
 /// The settings of one domain. `None` is a field the file does not have; an empty value is kept as it
 /// is and means the same, as in `.env`.
@@ -174,6 +187,64 @@ impl Store {
         Ok(())
     }
 
+    /// Add `domain` without settings, so that it uses the shared tokens. When the file names no default domain,
+    /// the one that commands use until now becomes it, or `domain` if it is the first: with two domains and no
+    /// default, commands would stop to ask which one. Returns the default domain that this wrote, if any.
+    pub fn add(&mut self, domain: &str) -> Result<Option<String>> {
+        let used = match self.default_domain() {
+            Ok(None) => self.implied_domain().unwrap_or(None).or((self.domains().count() == 0).then(|| domain.into())),
+            _ => None,
+        };
+        self.put(domain, &Record::default())?;
+        match used.filter(|used| domain_valid(used)) {
+            Some(used) => self.set_default(&used).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete the record of `domain`, even one that [`Store::record`] refuses; false when there is none. The
+    /// default domain is none afterwards if it was this one.
+    pub fn remove(&mut self, domain: &str) -> bool {
+        let is_default = matches!(self.default_domain(), Ok(Some(default)) if default.eq_ignore_ascii_case(domain));
+        let Some(Value::Object(domains)) = self.root.get_mut("domains") else { return false };
+        // Not remove, which would move the last domain here.
+        let removed = domains.shift_remove(&domain.to_ascii_lowercase()).is_some();
+        if removed && is_default {
+            self.root.shift_remove("default");
+        }
+        removed
+    }
+
+    /// Make a configured domain the one to use when none is given, whatever the file names now. Returns it in
+    /// lowercase.
+    pub fn set_default(&mut self, domain: &str) -> Result<String> {
+        let domain = domain.to_ascii_lowercase();
+        if !self.has(&domain) {
+            return config_error(format!("{domain} is not in domains.json"));
+        }
+        self.root.insert("default".to_string(), domain.as_str().into());
+        Ok(domain)
+    }
+
+    /// Each field of `domain` that names a token, with that name, also in a record that [`Store::record`]
+    /// refuses. A name that is not valid is left out: it can be a token pasted in the wrong place.
+    pub fn token_names(&self, domain: &str) -> Vec<(&'static str, &str)> {
+        let record = self.records().and_then(|records| records.get(&domain.to_ascii_lowercase()));
+        let name = |field| record?.get(field)?.as_str().filter(|name| !name.is_empty() && token_name_valid(name));
+        TOKEN_FIELDS.iter().filter_map(|(field, _)| Some((*field, name(field)?))).collect()
+    }
+
+    /// The keys in `.env` of the named tokens that `domain` uses and no other domain does.
+    pub fn tokens_only_for(&self, domain: &str) -> Vec<String> {
+        let keys = |domain: &str| -> Vec<String> {
+            let shared = |field| TOKEN_FIELDS.iter().find(|(name, _)| *name == field).map_or("", |(_, shared)| shared);
+            self.token_names(domain).into_iter().map(|(field, name)| named_key(shared(field), name)).collect()
+        };
+        let others: HashSet<String> =
+            self.domains().filter(|other| !other.eq_ignore_ascii_case(domain)).flat_map(keys).collect();
+        keys(domain).into_iter().filter(|key| !others.contains(key)).collect()
+    }
+
     /// The domain to use when none is given, in lowercase, if the file names one.
     pub fn default_domain(&self) -> Result<Option<String>> {
         let domain = match self.root.get("default") {
@@ -185,7 +256,8 @@ impl Store {
         if !self.has(&domain) {
             return config_error(
                 Problem::new("domains.json: \"default\" is not one of its domains")
-                    .next("; ", "set it to a domain in the file"),
+                    .next("; ", "to correct it, ")
+                    .step(Step::DefaultDomain),
             );
         }
         Ok(Some(domain))
@@ -205,10 +277,7 @@ impl Store {
         let shown = |domain: &&str| if domain_valid(domain) { domain.to_string() } else { format!("{domain:?}") };
         let names = domains.iter().map(shown).collect::<Vec<_>>().join(", ");
         let message = format!("is required, because domains.json has several domains and no default ({names})");
-        config_error(
-            Problem::with(Input::Domain, message)
-                .next("; ", "to do without it, set \"default\" in the file to one of them"),
-        )
+        config_error(Problem::with(Input::Domain, message).next("; ", "to do without it, ").step(Step::DefaultDomain))
     }
 
     fn records(&self) -> Option<&Map<String, Value>> {
@@ -254,14 +323,10 @@ impl Record {
     /// The key of each shared token that the domain does not use, with the key in `.env` of the one it
     /// uses instead.
     pub fn named_tokens(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
-        let names = [
-            ("CLOUDFLARE_API_TOKEN", &self.token),
-            ("CF_SENDING_TOKEN", &self.sending_token),
-            ("GDDY_PAT", &self.godaddy_token),
-        ];
-        names.into_iter().filter_map(|(shared, name)| {
+        let names = [&self.token, &self.sending_token, &self.godaddy_token];
+        TOKEN_FIELDS.iter().zip(names).filter_map(|((_, shared), name)| {
             let name = name.as_deref().filter(|name| !name.is_empty())?;
-            Some((shared, format!("{shared}__{}", name.to_ascii_uppercase())))
+            Some((*shared, named_key(shared, name)))
         })
     }
 
@@ -314,7 +379,7 @@ impl Record {
     /// Accept what `.env` accepts in the same settings, empty ones included.
     fn check(&self, domain: &str) -> Result<()> {
         let text = |key, value: &Option<String>| value.as_ref().is_none_or(|v| v.is_empty() || field_valid(key, v));
-        let name = |value: &Option<String>| value.as_ref().is_none_or(|v| v.bytes().all(token_name_byte));
+        let name = |value: &Option<String>| value.as_ref().is_none_or(|v| token_name_valid(v));
         let checks = [
             ("destination", text("DEST_EMAIL", &self.destination)),
             ("addresses", self.addresses.as_ref().is_none_or(|list| addresses_valid(list))),
@@ -817,6 +882,42 @@ mod tests {
         // Never the only domain in place of a default that is wrong.
         let wrong = implied(r#""default": "example.net","#, r#""example.com": {}"#);
         assert_eq!(refused(wrong), "domains.json: \"default\" is not one of its domains");
+    }
+
+    #[test]
+    fn a_removed_domain_leaves_the_others_and_their_order() {
+        let text = r#"{"default": "b.example", "version": 1, "domains": {"a.example": 7, "b.example": {}, "c.example": {"x": 1}}, "z": 1}"#;
+        let mut store = parse(text);
+        assert!(!store.remove("d.example"));
+        assert_eq!(written(&store), written(&parse(text)));
+        assert!(store.remove("A.example"));
+        assert_eq!(store.default_domain().unwrap().as_deref(), Some("b.example"));
+        assert_eq!(store.set_default("C.example").unwrap(), "c.example");
+        assert_eq!(refused(store.set_default("a.example")), "a.example is not in domains.json");
+        let left =
+            r#"{"default": "c.example", "version": 1, "domains": {"b.example": {}, "c.example": {"x": 1}}, "z": 1}"#;
+        assert_eq!(written(&store), written(&parse(left)));
+        // A default that is gone would stop every command.
+        assert!(store.remove("c.example"));
+        assert_eq!(written(&store), written(&parse(r#"{"version": 1, "domains": {"b.example": {}}, "z": 1}"#)));
+    }
+
+    #[test]
+    fn a_token_is_only_for_one_domain_when_no_other_record_names_it() {
+        let store = parse(
+            r#"{"version": 1, "domains": {
+                "a.example": {"token": "one", "sending_token": "two", "godaddy_token": "one"},
+                "b.example": {"token": "two", "sending_token": "two", "zone_id": 7},
+                "c.example": {"token": "Pasted-Secret", "sending_token": 7},
+                "d.example": "one"
+            }}"#,
+        );
+        assert_eq!(store.tokens_only_for("A.example"), ["CLOUDFLARE_API_TOKEN__ONE", "GDDY_PAT__ONE"]);
+        assert_eq!(store.tokens_only_for("b.example"), ["CLOUDFLARE_API_TOKEN__TWO"]);
+        assert_eq!(store.token_names("b.example"), [("token", "two"), ("sending_token", "two")]);
+        for domain in ["c.example", "d.example", "e.example"] {
+            assert_eq!(store.token_names(domain), [], "{domain}");
+        }
     }
 
     #[test]

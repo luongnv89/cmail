@@ -6,16 +6,16 @@
 //! `cmail status`. A domain whose Cloudflare data cannot be read shows why in its own row, and the
 //! others still show. The screen only reads.
 
-use crate::runner::{describe, describe_with, with_hints, AppWords, FileWords};
+use crate::runner::{describe_for, sentence_for, with_hints};
 use crate::theme::{toned, Tone};
 use cmail::cloudflare::{nonempty_str, Cf};
-use cmail::config::Config;
+use cmail::config::{Config, Place};
 use cmail::context::Context;
 use cmail::domains::{self, Entry, State as Setup};
 use cmail::error::{die, Error, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// What one Cloudflare read gave.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,9 +115,10 @@ pub struct Overview {
 }
 
 impl Overview {
-    /// Show `fresh` rows in place of the rows of the same files, without loading the others again.
+    /// Show `fresh` rows in place of the rows of the same domains, without loading the others again. A file that
+    /// is not used keeps its row: it can have the name of the domain that is used instead.
     pub fn merge(&mut self, fresh: &[Row]) {
-        for row in &mut self.rows {
+        for row in self.rows.iter_mut().filter(|row| row.setup != Setup::Unused) {
             if let Some(new) = fresh.iter().find(|new| new.name() == row.name()) {
                 row.clone_from(new);
             }
@@ -143,34 +144,17 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Overview> {
     Ok(Overview { rows: entries.iter().map(|entry| row(ctx, entry)).collect() })
 }
 
-/// Each file `wanted` picks among those that [`load`] would read Cloudflare for, read as it reads
-/// them, with its path. The other files are not read.
-pub fn reread(ctx: &Context<'_>, path: PathBuf, wanted: impl Fn(&Path) -> bool) -> Result<Vec<(PathBuf, Row)>> {
+/// Each domain `wanted` picks among those that [`load`] would read Cloudflare for, read as it reads
+/// them, with where it is configured. The others are not read.
+pub fn reread(ctx: &Context<'_>, path: PathBuf, wanted: impl Fn(&Place) -> bool) -> Result<Vec<(Place, Row)>> {
     let entries = domains::list(&path)?;
     let readable = |entry: &&Entry| matches!(entry.state, Setup::Ready | Setup::Incomplete) && !entry.domain.is_empty();
     Ok(entries
         .iter()
         .filter(readable)
-        .filter(|entry| wanted(&entry.path))
-        .map(|entry| (entry.path.clone(), row(ctx, entry)))
+        .filter(|entry| wanted(&entry.place))
+        .map(|entry| (entry.place.clone(), row(ctx, entry)))
         .collect())
-}
-
-/// A problem in the words of the file that can fix it: Settings edits only the default file.
-fn sentence_for(entry: &Entry, problem: &Problem) -> String {
-    if entry.default {
-        problem.sentence(&AppWords)
-    } else {
-        problem.sentence(&FileWords::new(&entry.path))
-    }
-}
-
-fn describe_for(entry: &Entry, error: &Error) -> String {
-    if entry.default {
-        describe(error)
-    } else {
-        describe_with(error, &FileWords::new(&entry.path))
-    }
 }
 
 fn row(ctx: &Context<'_>, entry: &Entry) -> Row {
@@ -193,7 +177,7 @@ fn read(ctx: &Context<'_>, entry: &Entry) -> (Lookup<String>, Lookup<Routing>) {
     if !matches!(entry.state, Setup::Ready | Setup::Incomplete) {
         return (Lookup::Skipped, Lookup::Skipped);
     }
-    let config = match Config::saved(entry.path.clone()) {
+    let config = match entry.config() {
         Ok(config) => config,
         Err(error) => return (Lookup::Failed(describe_for(entry, &error)), Lookup::Skipped),
     };
@@ -293,6 +277,7 @@ pub fn view(ui: &mut egui::Ui, overview: &Overview) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::describe;
     use crate::runner::tests::{cloudflare, serving, Reply};
     use crate::tests::{environment, Silent, TempDir};
     use serde_json::json;
@@ -471,6 +456,73 @@ mod tests {
         for zone in [id('c'), id('d')] {
             assert!(!requests.contains(&format!("GET /zones/{zone}/email/routing")), "{requests:?}");
         }
+    }
+
+    /// Each domain in domains.json is a row with its own zone, although they share one file; a problem names the
+    /// file that can fix it, the .env for a token. The recheck reads one again without the other.
+    #[test]
+    fn domains_in_domains_json_are_read_one_by_one() {
+        let _environment = environment();
+        let id = |c: char| c.to_string().repeat(32);
+        let zone = |name: &str| json!({"id": "z", "name": name, "status": "active"});
+        let (url, requests) = cloudflare(HashMap::from([
+            (format!("GET /zones/{}", id('a')), zone("example.com")),
+            (format!("GET /zones/{}/email/routing", id('a')), json!({"enabled": true, "status": "ready"})),
+            (format!("GET /zones/{}", id('b')), zone("other.example")),
+        ]));
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let private = |name: &str, text: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = directory.0.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        let env = private(".env", "CLOUDFLARE_API_TOKEN=shared\nCLOUDFLARE_API_TOKEN__CLIENT=client\n");
+        let record = |zone: char| json!({"destination": "me@example.net", "addresses": ["hello"], "zone_id": id(zone)});
+        let mut named = record('b');
+        named["token"] = "client".into();
+        let store = json!({"version": 1, "default": "example.com", "domains":
+            {"example.com": record('a'), "example.org": named, "example.net": {"token": "lost"}}});
+        let store = private("domains.json", &store.to_string());
+        std::fs::create_dir(directory.0.join("domains")).unwrap();
+        private("domains/example.org.env", "DOMAIN=example.org\n");
+        let mut overview = load(&Context::new(&Silent), env.clone()).unwrap();
+        let mismatch = format!(
+            "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
+            store.display()
+        );
+        let lost = "CLOUDFLARE_API_TOKEN__LOST is not set in .env, and domains.json names it for example.net; add the token there, or correct its name in domains.json";
+        let expected = [
+            ["example.com (default)", "ready", "active", "enabled (ready)", "nothing"],
+            ["example.org", "ready", "could not read", "not read", &mismatch],
+            ["example.net", "invalid", "not read", "not read", lost],
+            [
+                "example.org",
+                "unused",
+                "not read",
+                "not read",
+                "nothing (domains.json has this domain and is used instead)",
+            ],
+        ];
+        assert_eq!(shown(&overview), expected.map(|row| row.map(String::from)));
+        let entries = domains::list(&env).unwrap();
+        let token = |entry: &Entry| entry.config().unwrap().get("CLOUDFLARE_API_TOKEN").to_string();
+        assert_eq!((token(&entries[0]), token(&entries[1])), ("shared".into(), "client".into()));
+        let rejected = Problem::new("rejected").next("; ", "replace ").step(Step::Set("CLOUDFLARE_API_TOKEN"));
+        let words = format!("rejected; replace CLOUDFLARE_API_TOKEN in the configuration file {}", env.display());
+        assert_eq!([&entries[0], &entries[1]].map(|entry| sentence_for(entry, &rejected)), [words.clone(), words]);
+
+        requests.lock().unwrap().clear();
+        let read = reread(&Context::new(&Silent), env, |place| *place != entries[1].place).unwrap();
+        assert_eq!(read.iter().map(|(_, row)| row.domain.as_str()).collect::<Vec<_>>(), ["example.com"]);
+        assert!(requests.lock().unwrap().iter().all(|request| !request.contains(&id('b'))));
+
+        // A fresh row takes the place of the one for the domain, never of the file that is not used.
+        let fresh = Row { zone: Lookup::Found("active".into()), ..overview.rows[1].clone() };
+        overview.merge(&[fresh]);
+        assert_eq!((overview.rows[1].zone_text(), overview.rows[3].setup), ("active".into(), Setup::Unused));
     }
 
     /// A domain whose Cloudflare read is refused shows the token-permission hint the CLI prints

@@ -17,12 +17,13 @@
 use crate::domains::{self, Lookup, Overview, Routing, Row};
 use crate::runner::{Message, Operation, Workers};
 use crate::{setup::Wizard, Screen};
+use cmail::config::Place;
 use cmail::domains::State as Setup;
 use cmail::setup::Activation;
 use eframe::egui;
 use egui::accesskit::Live;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How often the pending domains are read again.
@@ -40,9 +41,9 @@ pub struct Notice {
 pub struct Recheck {
     /// When the next read starts; never once stopped.
     next: Option<Instant>,
-    /// The last zone status read for each file, by its path.
-    seen: HashMap<PathBuf, String>,
-    running: Option<Operation<Vec<(PathBuf, Row)>>>,
+    /// The last zone status read for each domain, by where it is configured.
+    seen: HashMap<Place, String>,
+    running: Option<Operation<Vec<(Place, Row)>>>,
     /// Shown until dismissed, oldest first.
     notices: Vec<Notice>,
     /// Domains whose setup finished in the app: the setup announced their activation itself, so
@@ -121,24 +122,24 @@ impl Recheck {
             return;
         }
         self.next = Some(now + INTERVAL);
-        let settled: HashSet<PathBuf> = self.settled().cloned().collect();
+        let settled: HashSet<Place> = self.settled().cloned().collect();
         let path = config.to_path_buf();
         self.running = Some(Operation::start(workers, window, move |ctx| {
-            domains::reread(ctx, path, |file| !settled.contains(file))
+            domains::reread(ctx, path, |place| !settled.contains(place))
         }));
     }
 
-    /// The files whose zone is not read again: active, or needing attention.
-    fn settled(&self) -> impl Iterator<Item = &PathBuf> {
-        self.seen.iter().filter(|(_, status)| Activation::of(status) != Activation::Waiting).map(|(path, _)| path)
+    /// The domains whose zone is not read again: active, or needing attention.
+    fn settled(&self) -> impl Iterator<Item = &Place> {
+        self.seen.iter().filter(|(_, status)| Activation::of(status) != Activation::Waiting).map(|(place, _)| place)
     }
 
     /// Note what a read found, with a notice for each zone that went from waiting to active; the rows.
     /// A zone that could not be read keeps what was seen before, and is read again next time.
-    fn settle(&mut self, read: Vec<(PathBuf, Row)>) -> Vec<Row> {
-        for (path, row) in &read {
+    fn settle(&mut self, read: Vec<(Place, Row)>) -> Vec<Row> {
+        for (place, row) in &read {
             let Lookup::Found(status) = &row.zone else { continue };
-            let before = self.seen.insert(path.clone(), status.clone());
+            let before = self.seen.insert(place.clone(), status.clone());
             let waited = before.is_some_and(|before| Activation::of(&before) == Activation::Waiting);
             let active = Activation::of(status) == Activation::Active;
             // A domain set up in the app was announced by that setup itself: the first read that
@@ -256,6 +257,7 @@ mod tests {
         Harness,
     };
     use serde_json::{json, Value};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     fn row(domain: &str, setup: Setup, zone: Lookup<String>, routing: bool) -> Row {
@@ -267,12 +269,12 @@ mod tests {
         Lookup::Found(status.into())
     }
 
-    fn read(rows: &[(&str, Row)]) -> Vec<(PathBuf, Row)> {
-        rows.iter().map(|(path, row)| (PathBuf::from(path), row.clone())).collect()
+    fn read(rows: &[(&str, Row)]) -> Vec<(Place, Row)> {
+        rows.iter().map(|(path, row)| (Place::File(path.into()), row.clone())).collect()
     }
 
     fn settled(recheck: &Recheck) -> Vec<String> {
-        let mut settled: Vec<_> = recheck.settled().map(|path| path.display().to_string()).collect();
+        let mut settled: Vec<_> = recheck.settled().map(|place| place.path().display().to_string()).collect();
         settled.sort();
         settled
     }
@@ -322,7 +324,7 @@ mod tests {
         let ready = |domain, status| row(domain, Setup::Ready, found(status), true);
         recheck.settle(read(&[("a", ready("a.example", "active")), ("b", ready("b.example", "pending"))]));
         recheck.due();
-        let seen: Vec<_> = recheck.seen.keys().map(|path| path.display().to_string()).collect();
+        let seen: Vec<_> = recheck.seen.keys().map(|place| place.path().display().to_string()).collect();
         assert_eq!(seen, ["b"], "only the waiting zone is remembered");
         assert_eq!(settled(&recheck), Vec::<String>::new());
         recheck.settle(read(&[("a", ready("a.example", "active")), ("b", ready("b.example", "active"))]));

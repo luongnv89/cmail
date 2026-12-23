@@ -153,6 +153,11 @@ impl Program {
         Program { env: Some(env), ..name.into() }
     }
 
+    /// Whether `cmail domains` works on the files of this run: it takes no other file than the default one.
+    pub fn is_managed(&self) -> bool {
+        self.env.as_ref().is_none_or(|env| *env == default_path())
+    }
+
     /// Why `config set` cannot save `key` for this run until setup has created the file for it, if so.
     pub fn missing_file(&self, key: &str) -> Option<String> {
         let missing = |path: &Path| (!exists_or_link(path)).then(|| format!("{} does not exist", path.display()));

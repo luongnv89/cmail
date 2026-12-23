@@ -1,25 +1,53 @@
 //! `cmail domains`: the configuration files on this computer, the default one and one for each further
-//! domain in `domains/` beside it. In the split layout a domain in `domains.json` goes before a file for
-//! it in `domains/`. Nothing here contacts a provider or reads the environment.
+//! domain in `domains/` beside it. In the split layout, the domains in `domains.json`: each goes before a
+//! file for it in `domains/`, and a file for another domain is still used. Nothing here contacts a provider
+//! or reads the environment.
 
 use crate::config::{self, Config, Place};
 use crate::context::Context;
-use crate::error::{config_error, die, usage, Error, Problem, Result};
+use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
+use crate::store::Store;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// One configuration file.
+/// One domain: a configuration file, or a record in `domains.json`.
 #[derive(Clone, Debug)]
 pub struct Entry {
-    /// Lowercase; empty when the default file has no valid `DOMAIN`.
+    /// Lowercase; empty when the default file has no valid `DOMAIN`. The name of a record that is not a domain
+    /// name is as the file has it.
     pub domain: String,
+    /// The file with the settings: `domains.json` for each of its records.
     pub path: PathBuf,
-    /// The default file, which commands use without a domain.
+    /// Where the settings and tokens are read from.
+    pub place: Place,
+    /// Commands use it without a domain.
     pub default: bool,
     pub state: State,
     /// Why the state is not [`State::Ready`].
     pub problem: Option<Problem>,
+    /// Each field of the record that names a token, with that name. The domain uses the shared token for the
+    /// others. Always empty for a file, which has its own tokens.
+    pub tokens: Vec<(&'static str, String)>,
+}
+
+impl Entry {
+    fn file(path: PathBuf, default: bool, (domain, state, problem): (String, State, Option<Problem>)) -> Entry {
+        Entry { domain, place: Place::File(path.clone()), path, default, state, problem, tokens: Vec::new() }
+    }
+
+    /// Whether it is in `domains.json`, rather than a file of its own.
+    pub fn is_record(&self) -> bool {
+        matches!(self.place, Place::Split { .. })
+    }
+
+    /// What is saved for it, with defaults but without the environment.
+    pub fn config(&self) -> Result<Config> {
+        match &self.place {
+            Place::File(path) => Config::saved(path.clone()),
+            Place::Split { env, .. } => Config::saved_in_split(env.clone(), &self.domain),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +56,7 @@ pub enum State {
     Ready,
     /// A required setting is empty.
     Incomplete,
-    /// Commands would refuse it, or it is for another domain than its name says.
+    /// Commands would refuse it, or it is a file for another domain than its name says.
     Invalid,
     /// The default file or `domains.json` has the same domain and goes first.
     Unused,
@@ -45,14 +73,17 @@ impl State {
     }
 }
 
-/// The default file, if it exists, then every domain's own file by name. A file that cannot be used
-/// is listed with the reason.
+/// The default file, if it exists, or in the split layout every record in file order; then every domain's
+/// own file by name. One that cannot be used is listed with the reason.
 pub fn list(default: &Path) -> Result<Vec<Entry>> {
     let store = config::store_beside(default)?;
     let mut entries = Vec::new();
-    if config::exists_or_link(default) {
-        let (domain, state, problem) = state_of(default, None);
-        entries.push(Entry { domain, path: default.to_path_buf(), default: true, state, problem });
+    if let Some(store) = &store {
+        // No default when the file has several domains and names none, or names one that it does not have.
+        let used = store.implied_domain().unwrap_or_default();
+        entries.extend(store.domains().map(|domain| of_record(default, store, domain, used.as_deref())));
+    } else if config::exists_or_link(default) {
+        entries.push(Entry::file(default.to_path_buf(), true, state_of(default, None)));
     }
     let directory = default.with_file_name("domains");
     let names: BTreeSet<String> = match fs::read_dir(&directory) {
@@ -65,28 +96,58 @@ pub fn list(default: &Path) -> Result<Vec<Entry>> {
                 .next(" — ", "check the directory permissions"))
         }
     };
-    let main = entries.first().map(|entry| entry.domain.clone()).unwrap_or_default();
+    let main = entries.first().filter(|_| store.is_none()).map(|entry| entry.domain.clone()).unwrap_or_default();
     for name in names {
         // Commands look for the lowercase name only, so another spelling may not exist for them.
         let Some(path) = config::domain_path(default, &name).filter(|path| config::exists_or_link(path)) else {
             continue;
         };
-        let (domain, state, problem) = if store.as_ref().is_some_and(|store| store.has(&name)) {
+        let found = if store.as_ref().is_some_and(|store| store.has(&name)) {
             (name, State::Unused, Some("domains.json has this domain and is used instead".into()))
         } else if name == main {
             (name, State::Unused, Some("the default file is for this domain and is used instead".into()))
         } else {
             state_of(&path, Some(&name))
         };
-        entries.push(Entry { domain, path, default: false, state, problem });
+        entries.push(Entry::file(path, false, found));
     }
     Ok(entries)
+}
+
+/// The entry of one record of `store`, beside the default file. `used` is the domain that commands use
+/// without one.
+fn of_record(default: &Path, store: &Store, domain: &str, used: Option<&str>) -> Entry {
+    let place = Place::Split { env: default.to_path_buf(), domain: Some(domain.to_string()) };
+    let tokens = store.token_names(domain).into_iter().map(|(field, name)| (field, name.to_string())).collect();
+    let mut entry = Entry {
+        domain: domain.to_string(),
+        path: place.settings_path(),
+        place,
+        default: used == Some(domain),
+        state: State::Ready,
+        problem: None,
+        tokens,
+    };
+    // Without a name, the settings would be those of no domain.
+    let config = store.record(domain).and_then(|_| entry.config());
+    let checked = config.and_then(|config| config.validate().map(|()| config));
+    let (state, result) = match checked {
+        Ok(config) => (State::Incomplete, config.ready()),
+        Err(error) => (State::Invalid, Err(error)),
+    };
+    if let Err(error) = result {
+        (entry.state, entry.problem) = (state, Some(reason(error)));
+    }
+    entry
+}
+
+fn reason(error: Error) -> Problem {
+    error.problem().cloned().unwrap_or_else(|| "unreadable".into())
 }
 
 /// The domain, state and problem of one file. `named` is the domain in its file name.
 fn state_of(path: &Path, named: Option<&str>) -> (String, State, Option<Problem>) {
     let invalid = |domain: &str, problem| (named.unwrap_or(domain).to_string(), State::Invalid, Some(problem));
-    let reason = |error: Error| error.problem().cloned().unwrap_or_else(|| "unreadable".into());
     let config = match Config::saved(path.to_path_buf()) {
         Ok(config) => config,
         Err(error) => return invalid("", reason(error)),
@@ -150,27 +211,41 @@ fn named(default: &Path, domain: &str) -> Result<(String, PathBuf)> {
     }
 }
 
-/// The file of a domain that [`add`] was asked for.
+/// The settings of a domain that [`add`] was asked for.
 #[derive(Clone, Debug)]
 pub struct Added {
     pub domain: String,
+    /// The domain's own file, or `domains.json`.
     pub path: PathBuf,
-    /// False when the domain already had this file, which is then left as it was.
+    /// False when the domain was already configured there, which is then left as it was.
     pub created: bool,
+    /// Whether it is in `domains.json`, so that it uses the shared tokens.
+    pub record: bool,
+    /// The domain that is the default one because of this: `domains.json` named none before.
+    pub new_default: Option<String>,
 }
 
-/// Give a domain a file of its own from the template, with only its `DOMAIN` set.
+/// Give a domain a file of its own from the template, with only its `DOMAIN` set. In the split layout, give it
+/// a record without settings.
 pub fn add(default: &Path, domain: &str) -> Result<Added> {
     let (domain, path) = named(default, domain)?;
     if let Some(place) = configured(default, &domain)? {
         if let Place::File(path) = &place {
             config::read_file(path).map_err(|error| about(error, path.display()))?;
         }
-        return Ok(Added { domain, path: place.settings_path(), created: false });
+        let record = matches!(place, Place::Split { .. });
+        return Ok(Added { domain, path: place.settings_path(), created: false, record, new_default: None });
+    }
+    if config::store_beside(default)?.is_some() {
+        let (created, new_default) = config::change_store(default, "nothing was saved", |store| {
+            // Another program may have added it.
+            Ok(if store.has(&domain) { (false, None) } else { (true, store.add(&domain)?) })
+        })?;
+        return Ok(Added { domain, path: default.with_file_name("domains.json"), created, record: true, new_default });
     }
     let body = config::with_settings(config::TEMPLATE.as_bytes(), &[("DOMAIN", &domain)]);
     config::create_files(&[(path.clone(), body)])?;
-    Ok(Added { domain, path, created: true })
+    Ok(Added { domain, path, created: true, record: false, new_default: None })
 }
 
 /// One file that [`import`] copied.
@@ -222,11 +297,41 @@ fn checked(default: &Path, source: &Path, imported: &[Imported]) -> Result<(Impo
     Ok((Imported { source: source.to_path_buf(), domain, path, mode }, bytes))
 }
 
-/// Delete the domain's own file, never the default one, and return its path. Unless the user has
-/// `approved` it, they are asked first.
-pub fn remove(ctx: &Context<'_>, default: &Path, domain: &str, approved: bool) -> Result<PathBuf> {
+/// What [`remove`] deleted.
+#[derive(Clone, Debug)]
+pub struct Removed {
+    pub domain: String,
+    /// The file that is gone, or `domains.json`, which no longer has the domain.
+    pub path: PathBuf,
+    /// What else changed in the split layout, when the domain was in `domains.json`.
+    pub record: Option<RemovedRecord>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemovedRecord {
+    /// The default domain from now on, when it was the removed one and others are left.
+    pub new_default: Option<String>,
+    /// The keys of the named tokens in `.env` that no domain uses any more. They are still there.
+    pub unused_tokens: Vec<String>,
+    /// The domain's own file in `domains/`. `domains.json` went before it, and commands use it from now on.
+    pub file: Option<PathBuf>,
+}
+
+/// Delete the domain's own file, never the default one. In the split layout, delete its record in
+/// `domains.json` if it has one, and never a token. Unless the user has `approved` it, they are asked first,
+/// and for a new default domain if it is that one.
+pub fn remove(ctx: &Context<'_>, default: &Path, domain: &str, approved: bool) -> Result<Removed> {
     let (domain, path) = named(default, domain)?;
+    let store = config::store_beside(default)?;
+    if let Some(store) = store.as_ref().filter(|store| store.has(&domain)) {
+        let file = Some(path).filter(|path| config::exists_or_link(path));
+        let record = Some(remove_record(ctx, default, store, &domain, file, approved)?);
+        return Ok(Removed { domain, path: default.with_file_name("domains.json"), record });
+    }
     if !config::exists_or_link(&path) {
+        if store.is_some() {
+            return usage(format!("{domain} is not in domains.json"));
+        }
         if config::saved_for(default, &domain) {
             return die(Problem::new(format!("{domain} is configured in the default file, which was not deleted"))
                 .next(" — ", format!("to remove it, delete {} yourself", default.display())));
@@ -241,7 +346,108 @@ pub fn remove(ctx: &Context<'_>, default: &Path, domain: &str, approved: bool) -
         return die("cancelled — nothing was deleted");
     }
     config::delete_file(&path)?;
-    Ok(path)
+    Ok(Removed { domain, path, record: None })
+}
+
+/// [`remove`] for a domain in `store`. The lock is not held during the questions, so what they were about is
+/// checked again before the file is written.
+fn remove_record(
+    ctx: &Context<'_>,
+    default: &Path,
+    store: &Store,
+    domain: &str,
+    file: Option<PathBuf>,
+    approved: bool,
+) -> Result<RemovedRecord> {
+    let is_default = |store: &Store| matches!(store.default_domain(), Ok(Some(default)) if default == domain);
+    let others = |store: &Store| -> Vec<String> {
+        store.domains().filter(|other| *other != domain && config::domain_valid(other)).map(String::from).collect()
+    };
+    let choices = if is_default(store) { others(store) } else { Vec::new() };
+    let first = || {
+        let problem = Problem::new(format!("{domain} is the default domain; nothing was removed"));
+        problem.next(" — ", "to choose another one first, ").step(Step::DefaultDomain)
+    };
+    let new_default = if choices.is_empty() {
+        None
+    } else if approved {
+        return die(first());
+    } else {
+        let question = format!("{domain} is the default domain. Which one is the default from now on?");
+        match ctx.prompts.choose(&question, &choices).and_then(|index| choices.get(index)) {
+            Some(chosen) => Some(chosen.clone()),
+            None => return die(first()),
+        }
+    };
+    let mut question =
+        format!("Remove {domain} and its settings from {}?", default.with_file_name("domains.json").display());
+    if let Some(new) = &new_default {
+        question += &format!(" {new} becomes the default domain.");
+    }
+    if let Some(file) = &file {
+        question += &format!(" Commands for {domain} then use the settings and tokens in {}.", file.display());
+    }
+    question += &format!(" No token is deleted. Nothing changes at Cloudflare: {domain} keeps forwarding mail.");
+    if !approved && !ctx.prompts.confirm(&question) {
+        return die("cancelled — nothing was removed");
+    }
+    let (new_default, unused) = config::change_store(default, "nothing was removed", |store| {
+        let unused = store.tokens_only_for(domain);
+        // A default that another program has changed since is not changed again.
+        let new_default = new_default.filter(|_| is_default(store));
+        if new_default.is_none() && is_default(store) && !others(store).is_empty() {
+            return die(first());
+        }
+        if let Some(new) = &new_default {
+            store.set_default(new)?;
+        }
+        if !store.remove(domain) {
+            return die(format!("another program has removed {domain} from domains.json already"));
+        }
+        Ok((new_default, unused))
+    })?;
+    // Say nothing about a token that is not there. One in a file that cannot be read may be.
+    let saved = config::read_file(default).ok();
+    let is_there = |key: &String| saved.as_ref().is_none_or(|saved| !config::value_of(saved, key).is_empty());
+    let unused_tokens = unused.into_iter().filter(is_there).collect();
+    Ok(RemovedRecord { new_default, unused_tokens, file })
+}
+
+/// The domain that commands use without one, in the split layout: the default one, else the only one. `None`
+/// when `domains.json` has no domain.
+pub fn default_domain(default: &Path) -> Result<Option<String>> {
+    split(default)?.implied_domain()
+}
+
+/// Make a domain in `domains.json` the default one, and return it in lowercase; false when it was already.
+pub fn set_default(default: &Path, domain: &str) -> Result<(String, bool)> {
+    let (domain, path) = named(default, domain)?;
+    let store = split(default)?;
+    if !store.has(&domain) {
+        return config_error(if config::exists_or_link(&path) {
+            Problem::new(format!("{domain} is configured in {}, not in domains.json", path.display()))
+                .next("; ", "only a domain in domains.json can be the default")
+        } else {
+            Problem::new(format!("{domain} is not in domains.json")).next("; ", "add it first")
+        });
+    }
+    if matches!(store.default_domain(), Ok(Some(default)) if default == domain) {
+        return Ok((domain, false));
+    }
+    let domain = config::change_store(default, "nothing was saved", |store| store.set_default(&domain))?;
+    Ok((domain, true))
+}
+
+/// The content of `domains.json`, for a command that only the split layout has.
+fn split(default: &Path) -> Result<Store> {
+    match config::store_beside(default)? {
+        Some(store) => Ok(store),
+        None => config_error(
+            Problem::new("there is no domains.json, so the default domain is the one in the default file")
+                .next("; ", "to choose another one, first run ")
+                .step(Step::Migrate),
+        ),
+    }
 }
 
 #[cfg(test)]

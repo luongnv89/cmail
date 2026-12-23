@@ -34,6 +34,8 @@ impl Words for Window {
             Step::Forward(rerun) => format!("Change {}", rerun.address),
             Step::ForwardEach => "Change each address".into(),
             Step::VerifyInbox => "Inboxes".into(),
+            Step::Migrate => "the Migrate button".into(),
+            Step::DefaultDomain => "choose a default".into(),
             Step::Give(input) => format!("fill in {}", self.input(*input)),
         }
     }
