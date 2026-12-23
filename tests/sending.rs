@@ -132,7 +132,7 @@ const LIST: &str = "GET /zones/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/email/sending/su
 const OWN: &str = "CF_SENDING_TOKEN__EXAMPLE_COM";
 const ONBOARD: &str = "confirm: Onboard example.com to Cloudflare Email Sending (Cloudflare adds v=DMARC1; p=reject;)?";
 const PASTE: &str = "ask secret: paste Cloudflare sending token";
-const CHOICE: &str = "choose: Cloudflare refused CF_SENDING_TOKEN for example.com. What do you want to do? [Check again, after giving the token access to example.com | Use another token for example.com only]";
+const CHOICE: &str = "choose: Cloudflare refused CF_SENDING_TOKEN for example.com. What do you want to do? [Check again, once the token has access to example.com | Use another token for example.com only]";
 const REPLACE: &str = "confirm: replace CF_SENDING_TOKEN with the new token? 2 domains use it: other.example, example.com. The new token needs access to each of them. No keeps that token and saves the new one for example.com only";
 
 fn listed(entries: Value) -> Value {
@@ -178,7 +178,9 @@ fn a_refused_token_is_checked_again_once_it_has_access() {
     result.unwrap();
     assert_eq!(questions(&said), [CHOICE, CHOICE]);
     let how = "warn: to give CF_SENDING_TOKEN access to example.com, edit the token at https://dash.cloudflare.com/profile/api-tokens; the token itself stays the same";
-    assert!(said.contains(&how.to_string()), "{said:?}");
+    // Only the 403 is about access: a token that Cloudflare rejects (401) needs more than that.
+    assert_eq!(said.iter().filter(|line| *line == how).count(), 1, "{said:?}");
+    assert!(said.iter().position(|line| line == how) < said.iter().position(|line| line == CHOICE), "{said:?}");
     assert_eq!(said.last().unwrap(), "result: sending already enabled for example.com");
     assert_eq!((fixture.tokens(), fixture.files()), (vec!["shared-token".to_string(); 3], before));
 }
@@ -270,7 +272,7 @@ fn no_answer_after_a_refusal_changes_nothing_and_says_how_to_go_on() {
         let (result, _) = told(&fixture, Dmarc::Auto, Scripted::new(answers));
         assert_eq!(
             failure(result),
-            format!("{what}, so nothing was changed at Cloudflare — run cmail sending enable in an interactive terminal and choose: check again after giving the token access to example.com, or use another token for example.com only")
+            format!("{what}, so nothing was changed at Cloudflare — run cmail sending enable in an interactive terminal and choose: check again once the token has access to example.com, or use another token for example.com only")
         );
         assert_eq!((fixture.requests(), fixture.files()), (requests, before));
     }

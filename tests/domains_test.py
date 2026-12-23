@@ -2306,7 +2306,7 @@ class Domains(unittest.TestCase):
         before = self.configured()
         # Without an answer nothing changes.
         _, err = self.typed(*self.ENABLE, code=1)
-        for text in ('1) Check again, after giving the token access to example.org\n', '2) Use another token for example.org only\n',
+        for text in ('1) Check again, once the token has access to example.org\n', '2) Use another token for example.org only\n',
                      'Cloudflare refused CF_SENDING_TOKEN for example.org. What do you want to do? [1-2]',
                      'to give CF_SENDING_TOKEN access to example.org, edit the token at https://dash.cloudflare.com/profile/api-tokens',
                      'nothing was changed at Cloudflare — run cmail --domain example.org sending enable in an interactive terminal'):

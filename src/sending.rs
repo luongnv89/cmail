@@ -345,13 +345,14 @@ fn after_refusal(ctx: &Context<'_>, config: &mut Config, cf: &Cf, zone: &str, re
         ));
         return stop(method, &path, error);
     }
-    ctx.warn(format!(
-        "to give {key} access to {domain}, edit the token at https://dash.cloudflare.com/profile/api-tokens; the token itself stays the same"
-    ));
-    let options = [
-        format!("Check again, after giving the token access to {domain}"),
-        format!("Use another token for {domain} only"),
-    ];
+    // More access does not help a token that Cloudflare rejects (401): the hint above says what to do then.
+    if error.status == 403 {
+        ctx.warn(format!(
+            "to give {key} access to {domain}, edit the token at https://dash.cloudflare.com/profile/api-tokens; the token itself stays the same"
+        ));
+    }
+    let options =
+        [format!("Check again, once the token has access to {domain}"), format!("Use another token for {domain} only")];
     let question = format!("Cloudflare refused {key} for {domain}. What do you want to do?");
     let chosen = ctx.prompts.choose(&question, &options);
     ctx.check()?;
@@ -366,9 +367,12 @@ fn after_refusal(ctx: &Context<'_>, config: &mut Config, cf: &Cf, zone: &str, re
 /// the one that other domains use.
 fn unanswered<T>(ctx: &Context<'_>, what: &str, domain: &str) -> Result<T> {
     ctx.check()?;
-    die(Problem::new(format!("{what}, so nothing was changed at Cloudflare")).next(" — ", "run ").step(Step::AnswerSending).and(
-        format!(" and choose: check again after giving the token access to {domain}, or use another token for {domain} only"),
-    ))
+    die(Problem::new(format!("{what}, so nothing was changed at Cloudflare"))
+        .next(" — ", "run ")
+        .step(Step::AnswerSending)
+        .and(format!(
+            " and choose: check again once the token has access to {domain}, or use another token for {domain} only"
+        )))
 }
 
 /// POST once, then trust only the read-back: an error counts as success only when
