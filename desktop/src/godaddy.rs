@@ -492,6 +492,35 @@ esac
     }
 
     #[test]
+    fn a_typed_cloudflare_token_replaces_the_shared_one_only_after_a_yes() {
+        for (button, shared, own) in [("Yes", "synthetic-token", ""), ("No", "shared-token", "synthetic-token")] {
+            let directory = TempDir::new();
+            let env = with_token(&directory, true, "chosen-pat");
+            std::fs::write(&env, "CLOUDFLARE_API_TOKEN=shared-token\nGDDY_PAT=chosen-pat\n").unwrap();
+            let (mut window, _) = chosen(&directory, &env);
+            press(&mut window, START);
+            reply(&mut window, "Yes");
+            let Kind::Confirm(question) = asked(&window) else { panic!("{:?}", asked(&window)) };
+            assert!(
+                question.starts_with(
+                    "replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: other.example, example.com."
+                ),
+                "{question}"
+            );
+            assert!(!shown(&window, "synthetic-token"), "the token is never shown");
+            reply(&mut window, button);
+            assert_eq!(asked(&window), Kind::Confirm("apply nameserver change".into()));
+            reply(&mut window, "Yes");
+            window.get_by_label("Receiving is set up");
+            let saved = Config::saved(env.clone()).unwrap();
+            assert_eq!(saved.get("CLOUDFLARE_API_TOKEN"), shared);
+            assert_eq!(saved.get("CLOUDFLARE_API_TOKEN__EXAMPLE_COM"), own);
+            let used = Config::saved_in_split(env, "example.com").unwrap();
+            assert_eq!(used.get("CLOUDFLARE_API_TOKEN"), "synthetic-token");
+        }
+    }
+
+    #[test]
     fn a_rerun_after_a_stop_uses_the_token_that_was_replaced_since() {
         let directory = TempDir::new();
         let env = with_token(&directory, true, "expired-pat");
