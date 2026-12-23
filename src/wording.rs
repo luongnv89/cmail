@@ -24,7 +24,8 @@ impl Commands<'_> {
 
 impl Words for Commands<'_> {
     fn step(&self, step: &Step) -> String {
-        let (cmail, set) = (self.0, self.0.for_set());
+        let cmail = self.0;
+        let set = |key: &str| format!("{} config set {key}", cmail.for_set(key));
         // A command that names a file or a domain is whole; the words for the default file stay as they are.
         let address = if cmail.is_unbroken() { " ADDRESS" } else { "" };
         match step {
@@ -35,12 +36,12 @@ impl Words for Commands<'_> {
             Step::StartSending => format!("{cmail} sending enable in a terminal"),
             Step::Settings => format!("{cmail} config"),
             Step::CreateSettings => format!("{cmail} config init"),
-            Step::Set(key) if is_secret(key) => format!("{set} config set {key} --stdin"),
+            Step::Set(key) if is_secret(key) => format!("{} --stdin", set(key)),
             Step::Set(key) => {
-                format!("{set} config set {key} {}", if *key == "DEST_EMAIL" { "EMAIL" } else { "VALUE" })
+                format!("{} {}", set(key), if *key == "DEST_EMAIL" { "EMAIL" } else { "VALUE" })
             }
-            Step::SetValue(key, _) if is_secret(key) => format!("{set} config set {key} --stdin"),
-            Step::SetValue(key, value) => format!("{set} config set {key} {value}"),
+            Step::SetValue(key, _) if is_secret(key) => format!("{} --stdin", set(key)),
+            Step::SetValue(key, value) => format!("{} {value}", set(key)),
             Step::Forward(rerun) if rerun.domain.is_some() => rerun.command(cmail.without_domain()),
             Step::Forward(rerun) => rerun.command(&cmail.to_string()),
             Step::ForwardEach => format!("{cmail} forward{address}"),

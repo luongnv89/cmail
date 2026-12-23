@@ -186,7 +186,7 @@ impl Enable {
                 Some(_) => format!("Run {cmail} setup first."),
                 None => format!(
                     "Run {cmail} sending enable in a terminal to create one, or {} config set CF_SENDING_TOKEN --stdin.",
-                    cmail.for_set()
+                    cmail.for_set("CF_SENDING_TOKEN")
                 ),
             };
             act("token", "blocked", "CF_SENDING_TOKEN is not set.", &next);

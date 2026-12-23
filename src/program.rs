@@ -1,6 +1,8 @@
 //! How commands to run next name this program, so that each one is for the file and domain of this run.
 
-use crate::config::{default_path, domain_valid, exists_or_link, is_secret, parse, read_file, read_owned, value_of};
+use crate::config::{
+    default_path, domain_valid, exists_or_link, is_secret, parse, read_file, read_owned, store_beside, value_of,
+};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -12,8 +14,7 @@ pub struct Program {
     /// Without a domain that is still to be added.
     name: String,
     file: Option<SingleFile>,
-    /// The file for the tokens, in the split layout.
-    env: Option<PathBuf>,
+    split: Option<Split>,
     /// The run is on the default file, whose messages stay as they are, line breaks included.
     default_file: bool,
 }
@@ -28,10 +29,21 @@ struct SingleFile {
     own: Option<PathBuf>,
 }
 
+/// The run in the split layout.
+#[derive(Clone, Debug)]
+struct Split {
+    /// The file for the tokens.
+    env: PathBuf,
+    /// The domain of the run, if it has one that is valid.
+    domain: Option<String>,
+    /// The name for a command that is for no domain.
+    shared: String,
+}
+
 impl<T: Into<String>> From<T> for Program {
     /// Always this name.
     fn from(name: T) -> Program {
-        Program { name: name.into(), file: None, env: None, default_file: false }
+        Program { name: name.into(), file: None, split: None, default_file: false }
     }
 }
 
@@ -51,6 +63,14 @@ impl fmt::Display for Program {
             },
             None => Ok(()),
         }
+    }
+}
+
+impl Split {
+    /// Whether the domain uses a token of its own for the shared one `key`.
+    fn names_token(&self, key: &str) -> bool {
+        let store = store_beside(&self.env).ok().flatten();
+        store.zip(self.domain.as_ref()).is_some_and(|(store, domain)| store.token_key(domain, key).is_some())
     }
 }
 
@@ -133,13 +153,22 @@ impl Program {
         &self.name
     }
 
-    /// The name for `config set`, which refuses --domain on a file that is for another domain. The setting
-    /// belongs in the file all the same: the run used what is in it. An exported DOMAIN is not saved with it.
-    pub fn for_set(&self) -> String {
+    /// The name for `config set` of `key`, which refuses --domain on a file that is for another domain. The setting
+    /// belongs in the file all the same: the run used what is in it. An exported DOMAIN is not saved with it. In the
+    /// split layout it refuses --domain for the shared token too, so only a domain with its own token is named.
+    pub fn for_set(&self, key: &str) -> String {
+        if let Some(split) = self.split.as_ref().filter(|split| is_secret(key) && !split.names_token(key)) {
+            return split.shared.clone();
+        }
         match &self.file {
             Some(file) if file.domain.is_none() || saved_domain(&file.path) != Some(String::new()) => self.name.clone(),
             _ => self.to_string(),
         }
+    }
+
+    /// The name for a command that is for no domain, in the split layout.
+    pub fn for_no_domain(&self) -> String {
+        self.split.as_ref().map_or_else(|| self.name.clone(), |split| split.shared.clone())
     }
 
     /// Whether `config set` could change DOMAIN in a file that is for another domain than the one given,
@@ -148,21 +177,22 @@ impl Program {
         self.file.as_ref().is_some_and(|file| file.domain.is_some() && saved_domain(&file.path).is_none())
     }
 
-    /// The name for a run in the split layout, with the tokens in `env`.
-    pub fn for_split(name: String, env: PathBuf) -> Program {
-        Program { env: Some(env), ..name.into() }
+    /// The name for a run in the split layout for `domain`, if any, with the tokens in `env`. `shared` is the name
+    /// for a command that is for no domain.
+    pub fn for_split(name: String, shared: String, env: PathBuf, domain: Option<String>) -> Program {
+        Program { split: Some(Split { env, domain, shared }), ..name.into() }
     }
 
     /// Whether `cmail domains` works on the files of this run: it takes no other file than the default one.
     pub fn is_managed(&self) -> bool {
-        self.env.as_ref().is_none_or(|env| *env == default_path())
+        self.split.as_ref().is_none_or(|split| split.env == default_path())
     }
 
     /// Why `config set` cannot save `key` for this run until setup has created the file for it, if so.
     pub fn missing_file(&self, key: &str) -> Option<String> {
         let missing = |path: &Path| (!exists_or_link(path)).then(|| format!("{} does not exist", path.display()));
-        if let Some(env) = &self.env {
-            return missing(env).filter(|_| is_secret(key));
+        if let Some(split) = &self.split {
+            return missing(&split.env).filter(|_| is_secret(key));
         }
         match self.file.as_ref()? {
             SingleFile { own: Some(own), domain: Some(domain), .. } => {
@@ -200,12 +230,15 @@ mod tests {
         init(&path, Some("example.org")).unwrap();
         for program in [&plain, &org] {
             assert_eq!((program.to_string(), program.missing_file("DEST_EMAIL")), ("cmail --config F".into(), None));
-            assert_eq!((program.for_set(), program.without_domain()), ("cmail --config F".into(), "cmail --config F"));
+            assert_eq!(
+                (program.for_set("DEST_EMAIL"), program.without_domain()),
+                ("cmail --config F".into(), "cmail --config F")
+            );
         }
         // In a file for another domain, only config set must leave the domain out.
         let com = named(Some("example.com"), None);
         assert_eq!(
-            (com.to_string(), com.for_set()),
+            (com.to_string(), com.for_set("DEST_EMAIL")),
             ("cmail --config F --domain example.com".into(), "cmail --config F".into())
         );
         let standing_in = named(Some("example.com"), Some(dir.path().join("own.env")));
@@ -213,8 +246,28 @@ mod tests {
         assert_eq!(Program::from("cmail").to_string(), "cmail");
 
         // In the split layout only a token needs .env.
-        let split = Program::for_split("cmail --domain example.org".into(), dir.path().join(".env"));
-        assert!(split.missing_file("CF_SENDING_TOKEN").is_some_and(|why| why.ends_with("/.env does not exist")));
-        assert_eq!(split.missing_file("CF_ACCOUNT_ID"), None);
+        let env = dir.path().join(".env");
+        let split = |domain: &str| {
+            let name = format!("cmail --domain {domain}");
+            Program::for_split(name, "cmail".into(), env.clone(), Some(domain.into()))
+        };
+        let org = split("example.org");
+        assert!(org.missing_file("CF_SENDING_TOKEN").is_some_and(|why| why.ends_with("/.env does not exist")));
+        assert_eq!(org.missing_file("CF_ACCOUNT_ID"), None);
+
+        // config set refuses --domain for the shared token, so only a domain that names its own one is named.
+        let store = r#"{"version": 1, "domains": {"example.com": {}, "example.org": {"sending_token": "client"}}}"#;
+        std::fs::write(dir.path().join("domains.json"), store).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(dir.path().join("domains.json"), mode).unwrap();
+        for (domain, key, name) in [
+            ("example.org", "CF_SENDING_TOKEN", "cmail --domain example.org"),
+            ("example.org", "CLOUDFLARE_API_TOKEN", "cmail"),
+            ("example.org", "DEST_EMAIL", "cmail --domain example.org"),
+            ("example.com", "CF_SENDING_TOKEN", "cmail"),
+            ("example.net", "CF_SENDING_TOKEN", "cmail"),
+        ] {
+            assert_eq!(split(domain).for_set(key), name, "{key} for {domain}");
+        }
     }
 }

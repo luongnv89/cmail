@@ -1,17 +1,18 @@
 //! Command tree, option rules, help text, and usage errors (exit 2).
 //! Parsing happens before configuration, dependency checks, or provider access.
 
-use crate::config::KEYS;
+use crate::config::{is_secret, KEYS};
 use crate::style::{Mode, Tier};
 use clap::builder::styling::{Ansi256Color, AnsiColor, Color, RgbColor, Style, Styles};
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
 use clap::{Args, ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use cmail::store::token_name_valid;
 
 const START_HERE: &str = "\
 Start here:
   cmail config init
   cmail doctor --offline
-  cmail setup
+  cmail setup --domain DOMAIN
 
 With no command, cmail lists the configured domain's addresses (cmail list).
 
@@ -81,6 +82,30 @@ const DOMAINS_DEFAULT_ABOUT: &str = "\
 Print the domain that commands use without --domain, or make DOMAIN that one.
 Only with domains.json: without it, the default domain is the one in the default
 configuration file.";
+
+const CONFIG_INIT_ABOUT: &str = "\
+Create private configuration with mode 600; an existing one is kept. On a fresh
+start in the default location that is two files: .env for the tokens and
+domains.json beside it for the settings of each domain. With --config, it is one
+file with every setting of one domain.";
+
+const CONFIG_SHOW_ABOUT: &str = "\
+Show the settings in use for a domain, and whether each token is set, never its
+value. With domains.json, also which token the domain uses: the shared one, the
+named one, or one that is exported.";
+
+const CONFIG_SET_ABOUT: &str = "\
+Update one documented setting atomically; secret keys require --stdin.
+
+With domains.json, a setting is changed for one domain, but a token is the shared
+one, for every domain without a token of its own. --name changes a named token
+instead, and with --domain that domain uses it from then on:
+
+  cmail config set CF_SENDING_TOKEN --stdin
+  cmail --domain example.org config set CF_SENDING_TOKEN --name client --stdin
+
+With --domain and no --name, the token that the domain names is changed. If it
+uses the shared one, nothing is saved.";
 
 const APP_ABOUT: &str = "\
 Open the desktop app, cmail-app, installed next to cmail or on PATH. It needs a
@@ -327,13 +352,16 @@ pub struct NotifyArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
-    /// Create a private mode-600 template; preserve an existing configuration
+    /// Create private mode-600 configuration; preserve an existing one
+    #[command(long_about = CONFIG_INIT_ABOUT)]
     Init,
     /// Show effective public settings and secret presence, never secret values
+    #[command(long_about = CONFIG_SHOW_ABOUT)]
     Show,
     /// Check required settings and readiness; incomplete/invalid input exits 3
     Check,
     /// Update one documented setting atomically; secret keys require --stdin
+    #[command(long_about = CONFIG_SET_ABOUT)]
     Set {
         /// Setting to update
         #[arg(value_name = "KEY", value_parser = PossibleValuesParser::new(KEYS))]
@@ -344,8 +372,12 @@ pub enum ConfigCommand {
         /// Read one value from standard input without echoing it
         #[arg(long)]
         stdin: bool,
+        /// Change the token with this name, such as client, instead of the shared one; with
+        /// --domain, that domain uses it from then on. Only with domains.json
+        #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+        name: Option<String>,
     },
-    /// Print the selected configuration path without creating it
+    /// Print the selected configuration path without creating it; JSON adds that of domains.json
     Path,
 }
 
@@ -557,9 +589,16 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
     {
         return fail(&format!("{command_path} does not accept --domain"));
     }
-    if let Some(Command::Config { command: Some(ConfigCommand::Set { value, stdin, .. }) }) = command {
+    if let Some(Command::Config { command: Some(ConfigCommand::Set { key, value, stdin, name }) }) = command {
         if !stdin && value.is_none() {
             return fail("config set needs KEY and VALUE, or KEY --stdin");
+        }
+        if name.is_some() && !is_secret(key) {
+            return fail("--name is only for a token: CLOUDFLARE_API_TOKEN, CF_SENDING_TOKEN or GDDY_PAT");
+        }
+        // The name is not repeated: it can be a token pasted in the wrong place.
+        if name.as_ref().is_some_and(|name| !token_name_valid(name)) {
+            return fail("--name takes lowercase letters, digits and _, such as client");
         }
     }
     if let Some(Command::Notify(args)) = command {
@@ -578,12 +617,14 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
                     | Command::Setup(_)
                     | Command::Sending { command: Some(SendingCommand::Enable(_)) }
                     | Command::Notify(_)
-                    | Command::Config { command: Some(ConfigCommand::Show | ConfigCommand::Check) }
+                    | Command::Config {
+                        command: Some(ConfigCommand::Show | ConfigCommand::Check | ConfigCommand::Path)
+                    }
                     | Command::Domains { .. }
             )
         );
         if !allowed {
-            return fail("JSON is available for status, list, doctor, notify, domains, config show/check, setup --dry-run, and sending enable --dry-run");
+            return fail("JSON is available for status, list, doctor, notify, domains, config show/check/path, setup --dry-run, and sending enable --dry-run");
         }
     }
     Parsed::Run(Box::new(Invocation { cli, json, timeout, verbose, quiet, command_path }))

@@ -22,11 +22,18 @@ pub const TOKEN_FIELDS: [(&str, &str); 3] =
     [("token", "CLOUDFLARE_API_TOKEN"), ("sending_token", "CF_SENDING_TOKEN"), ("godaddy_token", "GDDY_PAT")];
 
 /// The key in `.env` of the token `name` that a domain uses instead of the `shared` one.
-fn named_key(shared: &str, name: &str) -> String {
+pub(crate) fn named_key(shared: &str, name: &str) -> String {
     format!("{shared}__{}", name.to_ascii_uppercase())
 }
 
-fn token_name_valid(name: &str) -> bool {
+/// Names for a token of `domain`, the first choice first.
+fn names_for(domain: &str) -> impl Iterator<Item = String> {
+    let base = domain.replace(['.', '-'], "_");
+    std::iter::once(base.clone()).chain((2..).map(move |number| format!("{base}_{number}")))
+}
+
+/// Whether every byte of `name` can be in the name of a token, as `domains.json` has it.
+pub fn token_name_valid(name: &str) -> bool {
     name.bytes().all(token_name_byte)
 }
 
@@ -128,13 +135,11 @@ pub fn match_tokens(saved: &[(String, String)], named: &HashSet<String>, files: 
                 same if same == token => return TokenUse::SharedSame,
                 _ => {}
             }
-            let base = file.domain.replace(['.', '-'], "_");
-            let names = std::iter::once(base.clone()).chain((2..).map(|number| format!("{base}_{number}")));
             let usable = |name: &String| {
                 let key = named_key(shared, name);
                 now.get(&key).map_or(!named.contains(&key), |there| there == token)
             };
-            let name = names.into_iter().find(usable).expect("there are more numbers than names");
+            let name = names_for(&file.domain).find(usable).expect("there are more numbers than names");
             let key = named_key(shared, &name);
             let added = !saved.iter().any(|(there, _)| *there == key);
             if !now.contains_key(&key) {
@@ -173,7 +178,7 @@ pub struct Record {
 }
 
 /// The content of `domains.json`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Store {
     root: Map<String, Value>,
 }
@@ -364,6 +369,26 @@ impl Store {
         self.token_names(domain).into_iter().map(|(field, name)| named_key(shared(field), name)).collect()
     }
 
+    /// The key in `.env` of the token that `domain` uses instead of the `shared` one; `None` when it uses that.
+    pub fn token_key(&self, domain: &str, shared: &str) -> Option<String> {
+        let (field, _) = TOKEN_FIELDS.iter().find(|(_, key)| *key == shared)?;
+        let (_, name) = self.token_names(domain).into_iter().find(|(named, _)| named == field)?;
+        Some(named_key(shared, name))
+    }
+
+    /// The domains that use the token with this `key` in `.env`, where `shared` is the key without a name.
+    pub fn users_of(&self, shared: &str, key: &str) -> Vec<String> {
+        let used = |domain: &&str| self.token_key(domain, shared).as_deref().unwrap_or(shared) == key;
+        self.domains().filter(used).map(str::to_string).collect()
+    }
+
+    /// A name for a token of `domain` that neither a record nor `saved`, the assignments in `.env`, has yet.
+    pub(crate) fn free_token_name(&self, saved: &[(String, String)], shared: &str, domain: &str) -> String {
+        let named = self.all_token_keys();
+        let taken = |key: String| named.contains(&key) || saved.iter().any(|(there, _)| *there == key);
+        names_for(domain).find(|name| !taken(named_key(shared, name))).expect("there are more numbers than names")
+    }
+
     /// The keys in `.env` of the named tokens that any domain uses, whether they are there or not.
     pub fn all_token_keys(&self) -> HashSet<String> {
         self.domains().flat_map(|domain| self.token_keys(domain)).collect()
@@ -404,9 +429,7 @@ impl Store {
         if domains.len() < 2 {
             return Ok(domains.first().map(|domain| domain.to_string()));
         }
-        // A name that is not a domain can hold anything, so it is quoted.
-        let shown = |domain: &&str| if domain_valid(domain) { domain.to_string() } else { format!("{domain:?}") };
-        let names = domains.iter().map(shown).collect::<Vec<_>>().join(", ");
+        let names = shown(&domains);
         let message = format!("is required, because domains.json has several domains and no default ({names})");
         config_error(Problem::with(Input::Domain, message).next("; ", "to do without it, ").step(Step::DefaultDomain))
     }
@@ -414,6 +437,12 @@ impl Store {
     fn records(&self) -> Option<&Map<String, Value>> {
         self.root.get("domains").and_then(Value::as_object)
     }
+}
+
+/// The names of these domains for a message. One that is not a domain name can hold anything, so it is quoted.
+pub fn shown(domains: &[impl AsRef<str>]) -> String {
+    let shown = |domain: &str| if domain_valid(domain) { domain.to_string() } else { format!("{domain:?}") };
+    domains.iter().map(|domain| shown(domain.as_ref())).collect::<Vec<_>>().join(", ")
 }
 
 impl Record {
@@ -462,6 +491,17 @@ impl Record {
             _ => return false,
         }
         true
+    }
+
+    /// Use the token `name` instead of the `shared` one.
+    pub(crate) fn use_token(&mut self, shared: &str, name: &str) {
+        let field = match shared {
+            "CLOUDFLARE_API_TOKEN" => &mut self.token,
+            "CF_SENDING_TOKEN" => &mut self.sending_token,
+            "GDDY_PAT" => &mut self.godaddy_token,
+            _ => unreachable!("not a shared token"),
+        };
+        *field = Some(name.to_string());
     }
 
     /// The key of each shared token that the domain does not use, with the key in `.env` of the one it
