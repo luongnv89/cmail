@@ -22,25 +22,84 @@ use std::path::{Path, PathBuf};
 /// they suggest is for the same file and domain. In the split layout they name the domain with --domain. For
 /// single files they name the file with --config, unless the command finds it without, and the domain only
 /// if the file is not for it.
-pub fn select(cli: &cli::Cli) -> (Source, Program) {
+pub struct Selected {
+    pub source: Source,
+    pub program: Program,
+    /// Why the command has no domain although it needs one.
+    pub domain: Result<()>,
+}
+
+pub fn select(cli: &cli::Cli) -> Selected {
+    let selected = |source, program| Selected { source, program, domain: Ok(()) };
     let Global { config: chosen, domain, .. } = &cli.global;
     if let Some(Command::Domains { .. }) = &cli.command {
-        return (config::default_path().into(), "cmail".into()); // it manages the files there, whatever file is chosen
+        return selected(config::default_path().into(), "cmail".into()); // it manages the files there, whatever file is chosen
     }
     let chosen = chosen.as_deref();
     let path = match domain {
         Some(domain) if !config::is_chosen(chosen) => domain_file(cli.command.as_ref(), domain),
         _ => config::resolve_path(chosen),
     };
-    let source = Source { path, domain: domain.clone() };
+    let mut source = Source { path, domain: domain.clone() };
     if let Ok(place @ Place::Split { .. }) = source.place() {
+        let implied = if source.domain.is_none() { implied_domain(&place) } else { Ok(None) };
         // Without a valid domain, `DOMAIN` is for the user to fill in.
-        let domain = split_domain(cli.command.as_ref(), &source, &place).unwrap_or_else(|| "DOMAIN".into());
-        let name = format!("{} --domain {domain}", split_name(chosen, Some(&domain), &place));
-        return (source, Program::for_split(name, place.path().into()));
+        let named = split_domain(cli.command.as_ref(), &source, &place)
+            .or_else(|| implied.as_ref().ok()?.clone().filter(|domain| config::domain_valid(domain)))
+            .unwrap_or_else(|| "DOMAIN".into());
+        let name = format!("{} --domain {named}", split_name(chosen, Some(&named), &place));
+        let program = Program::for_split(name, place.path().into());
+        let domain = match implied {
+            _ if !needs_domain(cli.command.as_ref()) => Ok(()),
+            Ok(None) => Ok(()), // one is given, or the command says that there is none
+            Ok(implied) => {
+                source.domain = implied;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        return Selected { source, program, domain };
     }
     let program = single_file(cli.command.as_ref(), chosen, &source);
-    (source, program)
+    selected(source, program)
+}
+
+/// The domain of a run in the split layout without --domain when no `DOMAIN` is exported either: the one that
+/// the path is for, else the default or the only one in domains.json. `None` when a `DOMAIN` is exported,
+/// whatever it is, and when there is no domain.
+fn implied_domain(place: &Place) -> Result<Option<String>> {
+    let Place::Split { env, domain: of_path } = place else { return Ok(None) };
+    if std::env::var_os("DOMAIN").is_some_and(|domain| !domain.is_empty()) {
+        return Ok(None);
+    }
+    if of_path.is_some() {
+        return Ok(of_path.clone());
+    }
+    match config::store_beside(env) {
+        Ok(Some(store)) => store.implied_domain(),
+        _ => Ok(None), // the command reports a file that it cannot read
+    }
+}
+
+/// Whether the command is for one domain in the split layout. A token that `config set` saves without a domain
+/// is the shared one, never one that the default domain names; and no command changes `DOMAIN` there.
+fn needs_domain(command: Option<&Command>) -> bool {
+    match command {
+        Some(Command::Config { command: Some(ConfigCommand::Set { key, .. }) }) => {
+            !config::is_secret(key) && key != "DOMAIN"
+        }
+        Some(Command::Config { command: Some(ConfigCommand::Init | ConfigCommand::Path) }) => false,
+        Some(Command::Domains { .. } | Command::Completion { .. } | Command::App { .. }) => false,
+        _ => true,
+    }
+}
+
+/// The domain of this run, if it is valid, in the split layout when domains.json does not have it.
+fn unconfigured(source: &Source) -> Option<String> {
+    let place = source.place().ok()?;
+    let domain = place.domain(source.domain.as_deref()).filter(|domain| config::domain_valid(domain))?;
+    let store = config::store_beside(place.path()).ok()??;
+    (!store.has(&domain)).then_some(domain)
 }
 
 /// How messages name this program for a run on a single file. `option` is the file given with --config.
@@ -148,6 +207,38 @@ fn require_file(ui: &Ui, command: &Command, source: &Source, chosen: bool) -> Re
     }
 }
 
+/// Refuse a command that needs the settings of a domain that is not in domains.json. The commands that only
+/// need a token that can read the domain work without them, setup adds the domain, and `config set` says
+/// itself that nothing was saved.
+fn require_record(command: Option<&Command>, source: &Source) -> Result<()> {
+    let needed = matches!(
+        command,
+        Some(
+            Command::SendAs
+                | Command::Sending { .. }
+                | Command::Notify(_)
+                | Command::Doctor { .. }
+                | Command::Config { command: Some(ConfigCommand::Show | ConfigCommand::Check) }
+        )
+    );
+    match unconfigured(source).filter(|_| needed) {
+        None => Ok(()),
+        Some(domain) => {
+            let problem = Problem::new(format!("{domain} is not in domains.json"));
+            config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"))
+        }
+    }
+}
+
+/// What setup says when the domain of this run is not in domains.json yet.
+fn record_note(source: &Source) -> Option<String> {
+    let store = source.place().ok()?.settings_path();
+    let store = store.display();
+    unconfigured(source).map(|domain| {
+        format!("{domain} is not in {store} yet; setup adds it, and does not change the other domains there")
+    })
+}
+
 /// What setup says when `domain` has no file yet: the file it creates, or the one a preview uses instead.
 fn file_note(path: &Path, domain: &str) -> Option<String> {
     let (home, default) = (config::home_path(domain), config::default_path());
@@ -163,32 +254,59 @@ fn file_note(path: &Path, domain: &str) -> Option<String> {
     })
 }
 
-/// Name the exported variables that go before a domain's file: with several domains, one that is meant
-/// for another domain is easy to miss.
+/// Name the exported variables that go before a domain's file, or in the split layout before what is saved for
+/// the domain: with several domains, one that is meant for another domain is easy to miss.
 fn warn_exported(ui: &Ui, command: Option<&Command>, source: &Source) {
+    let Ok(place) = source.place() else { return }; // the command reports it
+    let split = matches!(place, Place::Split { .. });
     let overrides = match command {
         Some(Command::Setup(args)) => setup::overrides(source.domain.clone(), args),
         Some(Command::Domains { .. } | Command::Completion { .. } | Command::App { .. }) => return,
         Some(Command::Config {
             command: Some(ConfigCommand::Init | ConfigCommand::Set { .. } | ConfigCommand::Path),
         }) => return,
-        _ if !config::exists_or_link(&source.path) => return,
+        _ if !split && !config::exists_or_link(&source.path) => return,
         _ => source.overrides(),
     };
     let default_for =
         |domain: &String| source.path == config::default_path() && config::saved_for(&source.path, domain);
-    if !config::is_own_file(&source.path) && !source.domain.as_ref().is_some_and(default_for) {
+    if !split && !config::is_own_file(&source.path) && !source.domain.as_ref().is_some_and(default_for) {
         return;
     }
-    let names = config::exported(&source.path, &overrides);
-    if !names.is_empty() {
-        let (are, them) = if names.len() == 1 { ("is", "it") } else { ("are", "them") };
+    if let Some((used, saved)) = replaced_domain(source, &place) {
         ui.warn(&format!(
-            "{} {are} exported and used instead of the value in {}; unset {them} to use that file alone",
-            names.join(", "),
-            source.path.display()
+            "DOMAIN is exported, so {used} is used instead of {saved}; unset it, or choose with --domain"
         ));
     }
+    let names = config::exported(&source.path, &overrides);
+    if names.is_empty() {
+        return;
+    }
+    let (tokens, settings) = (place.path().to_path_buf(), place.settings_path());
+    let mut files: Vec<String> = names
+        .iter()
+        .map(|name| if config::is_secret(name) { &tokens } else { &settings })
+        .map(|p| p.display().to_string())
+        .collect();
+    files.sort();
+    files.dedup();
+    let (are, them) = if names.len() == 1 { ("is", "it") } else { ("are", "them") };
+    let those = if files.len() == 1 { "that file" } else { "those files" };
+    ui.warn(&format!(
+        "{} {are} exported and used instead of the value in {}; unset {them} to use {those} alone",
+        names.join(", "),
+        files.join(" and ")
+    ));
+}
+
+/// The exported `DOMAIN` of a run in the split layout, and the domain that it replaces: the one that the path is
+/// for, or the default one.
+fn replaced_domain(source: &Source, place: &Place) -> Option<(String, String)> {
+    let Place::Split { env, domain: of_path } = place else { return None };
+    let used = place.domain(None).filter(|domain| source.domain.is_none() && config::domain_valid(domain))?;
+    let default = || config::store_beside(env).ok()??.default_domain().ok()?;
+    let saved = of_path.clone().or_else(default)?;
+    (used != saved).then_some((used, saved))
 }
 
 /// Name the settings that cmail ignores in a split `.env`, whatever the command does with the others.
@@ -208,27 +326,36 @@ fn warn_ignored(ui: &Ui, command: Option<&Command>, source: &Source) {
     }
 }
 
-pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source) -> Result<()> {
+/// `domain` is why the command has no domain although it needs one, from [`select`].
+pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source, domain: Result<()>) -> Result<()> {
     let command = invocation.cli.command.as_ref();
     let chosen = config::is_chosen(invocation.cli.global.config.as_deref());
     command.map_or(Ok(()), |command| require_file(ui, command, &path, chosen))?;
     warn_exported(ui, command, &path);
     warn_ignored(ui, command, &path);
+    let mut domain = domain.and_then(|()| require_record(command, &path));
+    // These two show the reason among their checks.
+    if !matches!(command, Some(Command::Doctor { .. } | Command::Config { command: Some(ConfigCommand::Check) })) {
+        std::mem::replace(&mut domain, Ok(()))?;
+    }
     let Some(command) = command else { return status::default_list(ctx, ui, path) };
     match command {
         Command::Setup(args) => {
             let file_note = path.domain.as_deref().filter(|_| !chosen).and_then(|domain| file_note(&path.path, domain));
+            let file_note = file_note.or_else(|| record_note(&path));
             setup::setup(ctx, ui, path, invocation.cli.global.config.is_some(), file_note, args)
         }
         Command::Status => status::status(ctx, ui, path),
         Command::List => status::list(ctx, ui, path),
         Command::Forward(args) => forward::forward(ctx, path, args, &ui.options.program),
-        Command::Doctor { offline } => doctor::doctor(ctx, ui, path, invocation.cli.global.config.as_deref(), *offline),
+        Command::Doctor { offline } => {
+            doctor::doctor(ctx, ui, path, domain, invocation.cli.global.config.as_deref(), *offline)
+        }
         Command::SendAs => setup::send_as(path).and_then(|guide| setup::guide(ctx, ui, guide)),
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),
         Command::Notify(args) => notify::notify(ctx, ui, path, args),
-        Command::Config { command: Some(sub) } => config_cmd::run(ui, sub, path),
+        Command::Config { command: Some(sub) } => config_cmd::run(ui, sub, path, domain),
         Command::Config { command: None } => Ok(()),
         Command::Domains { command: Some(sub) } => domains::run(ctx, ui, sub, &path.path),
         Command::Domains { command: None } => Ok(()),

@@ -9,7 +9,7 @@ use crate::config::{
     address_list, domain_valid, field_valid, format_saved, local_valid, parse_saved, read_regular, replace_file,
     token_name_byte,
 };
-use crate::error::{config_error, die, Problem, Result};
+use crate::error::{config_error, die, Input, Problem, Result};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::path::Path;
@@ -189,6 +189,26 @@ impl Store {
             );
         }
         Ok(Some(domain))
+    }
+
+    /// The domain to use when none is given: the default one, else the only one. `None` when the file has no
+    /// domain; an error that lists them when it has several and no default.
+    pub fn implied_domain(&self) -> Result<Option<String>> {
+        if let Some(domain) = self.default_domain()? {
+            return Ok(Some(domain));
+        }
+        let domains: Vec<&str> = self.domains().collect();
+        if domains.len() < 2 {
+            return Ok(domains.first().map(|domain| domain.to_string()));
+        }
+        // A name that is not a domain can hold anything, so it is quoted.
+        let shown = |domain: &&str| if domain_valid(domain) { domain.to_string() } else { format!("{domain:?}") };
+        let names = domains.iter().map(shown).collect::<Vec<_>>().join(", ");
+        let message = format!("is required, because domains.json has several domains and no default ({names})");
+        config_error(
+            Problem::with(Input::Domain, message)
+                .next("; ", "to do without it, set \"default\" in the file to one of them"),
+        )
     }
 
     fn records(&self) -> Option<&Map<String, Value>> {
@@ -773,6 +793,30 @@ mod tests {
             assert_eq!(refused(store.default_domain()), message);
             assert_eq!(store.record("example.com").unwrap(), Some(Record::default()));
         }
+    }
+
+    #[test]
+    fn the_only_domain_stands_in_for_a_default_and_several_are_listed() {
+        let implied = |default: &str, domains: &str| {
+            parse(&format!(r#"{{"version": 1, {default} "domains": {{{domains}}}}}"#)).implied_domain()
+        };
+        let two = r#""example.com": {}, "Example.org": {}"#;
+        for (default, domains, expected) in [
+            ("", "", None),
+            ("", r#""Example.com": {}"#, Some("example.com")),
+            (r#""default": "","#, r#""example.com": {}"#, Some("example.com")),
+            (r#""default": "Example.org","#, two, Some("example.org")),
+        ] {
+            assert_eq!(implied(default, domains).unwrap().as_deref(), expected, "{default} {domains}");
+        }
+        assert_eq!(parse(r#"{"version": 1}"#).implied_domain().unwrap(), None);
+        let several =
+            |names: &str| format!("is required, because domains.json has several domains and no default ({names})");
+        assert_eq!(refused(implied("", two)), several("example.com, example.org"));
+        assert_eq!(refused(implied("", r#""example.com": {}, "a\nb": {}"#)), several(r#"example.com, "a\nb""#));
+        // Never the only domain in place of a default that is wrong.
+        let wrong = implied(r#""default": "example.net","#, r#""example.com": {}"#);
+        assert_eq!(refused(wrong), "domains.json: \"default\" is not one of its domains");
     }
 
     #[test]

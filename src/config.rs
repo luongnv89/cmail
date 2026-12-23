@@ -259,14 +259,21 @@ impl Source {
     }
 }
 
-/// The environment variables that change what a file says in a run with these overrides, by name.
+/// The environment variables that change what a file says in a run with these overrides, by name. In the
+/// split layout, those that replace a value that is saved for the domain of the run: not a default, and not
+/// `DRY_RUN`, which is never saved there.
 pub fn exported(path: &Path, overrides: &Overrides) -> Vec<&'static str> {
-    match (Config::read(path.into(), overrides), Config::merge(path.into(), unset(), overrides)) {
-        (Ok(used), Ok(saved)) => {
-            KEYS.into_iter().filter(|key| std::env::var_os(key).is_some() && used.get(key) != saved.get(key)).collect()
-        }
-        _ => Vec::new(),
-    }
+    let Ok(used) = Config::read(path.into(), overrides) else { return Vec::new() };
+    let stored = used.chosen.as_ref().map(|_| used.reread().ok().flatten().unwrap_or_default());
+    let domain = used.chosen.as_ref().map(|chosen| chosen.name.clone()).or(overrides.domain.clone());
+    let Ok(saved) = Config::merge(path.into(), unset(), &Overrides { domain, ..overrides.clone() }) else {
+        return Vec::new();
+    };
+    let replaced = |key: &str| {
+        used.get(key) != saved.get(key)
+            && stored.as_ref().is_none_or(|stored: &Settings| !value_of(stored, key).is_empty())
+    };
+    KEYS.into_iter().filter(|key| std::env::var_os(key).is_some() && replaced(key)).collect()
 }
 
 /// The value of `key` among a file's assignments; empty when it has none.
@@ -682,14 +689,14 @@ impl Config {
         if let Place::Split { domain: Some(domain), .. } = place {
             values.entry("DOMAIN".into()).or_default().get_or_insert(domain);
         }
+        let current = values.get("DOMAIN").cloned().flatten().unwrap_or_default();
+        let domain = overrides.domain.clone().filter(|domain| !domain.is_empty()).unwrap_or(current.clone());
+        if !current.is_empty() && !domain.eq_ignore_ascii_case(&current) {
+            values.insert("CF_ZONE_ID".into(), None); // an exported one is not for the domain in the options
+        }
         let mut file_domain = String::new();
         let mut chosen = None;
         let saved = if let Some(store) = store_beside(&path)? {
-            let current = values.get("DOMAIN").cloned().flatten().unwrap_or_default();
-            let domain = overrides.domain.clone().filter(|domain| !domain.is_empty()).unwrap_or(current.clone());
-            if !current.is_empty() && !domain.eq_ignore_ascii_case(&current) {
-                values.insert("CF_ZONE_ID".into(), None); // an exported one is not for the domain in the options
-            }
             let (saved, domain) = read_split(&path, &store, &domain)?;
             file_domain = domain.name.clone();
             chosen = Some(domain);

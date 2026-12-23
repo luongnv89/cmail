@@ -4,11 +4,12 @@
 #[allow(dead_code)] // this file needs only part of it
 mod support;
 
+use cmail::config::Source;
 use cmail::context::Context;
 use cmail::error::{Error, Result};
 use cmail::notify::{Notify, Options, Sent};
 use serde_json::{json, Value};
-use support::{Fixture, Layout, Scripted, LAYOUTS};
+use support::{Commands, Fixture, Layout, Scripted, LAYOUTS};
 
 const CONFIG: &str = "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=main-token\n\
 CF_SENDING_TOKEN=sending-token\nCF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nCF_ACCOUNT_ID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
@@ -83,5 +84,29 @@ fn options_are_refused_before_anything_is_read() {
     ] {
         let result = Options::new(subject, to, from);
         assert!(matches!(result, Err(Error::Usage(_))), "{result:?}");
+    }
+}
+
+/// The command line refuses such a domain before this; another program may not.
+#[test]
+fn a_domain_that_is_not_configured_says_to_run_setup_first() {
+    let new = |fixture: &Fixture| Source { domain: Some("new.example".into()), ..fixture.source() };
+    let token = "CF_SENDING_TOKEN=sending-token\n";
+    for (config, problem) in [
+        (CONFIG.replace(token, ""), "CF_SENDING_TOKEN is not set"),
+        (
+            CONFIG.replace(token, "CF_SENDING_TOKEN=main-token\n"),
+            "CF_SENDING_TOKEN must be a separate sending-only token, not CLOUDFLARE_API_TOKEN",
+        ),
+        (CONFIG.into(), "no recipient"),
+    ] {
+        let fixture = Fixture::with(Layout::Split, &config);
+        let options = Options::new(None, None, None).unwrap();
+        let error = Notify::load(new(&fixture), options, "backup done".into())
+            .and_then(|message| message.run_in(&Context::new(&Scripted::new([]))))
+            .unwrap_err();
+        let expected = format!("{problem}, and new.example is not in domains.json — run cmail setup first");
+        assert_eq!(error.problem().unwrap().sentence(&Commands), expected);
+        assert_eq!(fixture.requests(), 0);
     }
 }

@@ -104,7 +104,8 @@ pub struct Global {
     /// Select private configuration (default: CMAIL_CONFIG, ENV_FILE, then ~/.config/cmail/.env)
     #[arg(short = 'c', long, global = true, value_name = "PATH", value_parser = NonEmptyStringValueParser::new())]
     pub config: Option<String>,
-    /// Domain to use, with its own configuration file if it has one (default: DOMAIN setting)
+    /// Domain to use, with its own configuration file if it has one (default: DOMAIN
+    /// setting; with domains.json, its default or only domain)
     #[arg(long, global = true, value_name = "DOMAIN", value_parser = NonEmptyStringValueParser::new())]
     pub domain: Option<String>,
     /// Report format (default: CMAIL_FORMAT or text)
