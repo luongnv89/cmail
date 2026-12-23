@@ -2,34 +2,62 @@
 
 use super::unconfigured;
 use crate::cli::ConfigCommand;
-use crate::config::{self, Config, Place, Source, KEYS};
-use crate::error::{config_error, usage, Error, Result};
+use crate::config::{self, Config, Place, Source, TokenSet, KEYS};
+use crate::error::{config_error, usage, Error, Problem, Result};
 use crate::output::{check, envelope, record};
 use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mode, Role};
 use crate::term;
 use crate::ui::Ui;
+use cmail::domains;
 use cmail::forward::quoted;
 use cmail::program::Program;
-use serde_json::{Map, Value};
+use cmail::store::shown;
+use serde_json::{json, Map, Value};
+use std::path::Path;
 
 /// `domain` is why the configuration cannot be used for a domain, if so, for the command that checks it.
-pub fn run(ui: &Ui, command: &ConfigCommand, source: Source, domain: Result<()>) -> Result<()> {
+/// `chosen` is whether --config gave the file.
+pub fn run(ui: &Ui, command: &ConfigCommand, source: Source, domain: Result<()>, chosen: bool) -> Result<()> {
     if source.domain.as_ref().is_some_and(|domain| !config::domain_valid(domain)) {
         return config_error("DOMAIN has an invalid value"); // before it can name the wrong file
     }
     match command {
-        ConfigCommand::Init => init(ui, &source),
+        ConfigCommand::Init => init(ui, &source, chosen),
         ConfigCommand::Show => show(ui, source),
         ConfigCommand::Check => check_ready(ui, source, domain),
-        ConfigCommand::Set { key, value, stdin } => set(ui, source, key, value.as_deref(), *stdin),
+        ConfigCommand::Set { key, value, stdin, name } => {
+            set(ui, source, key, value.as_deref(), *stdin, name.as_deref())
+        }
         ConfigCommand::Path => {
-            ui.print(&source.place()?.path().display().to_string());
+            let place = source.place()?;
+            let path = place.path().display().to_string();
+            if ui.options.json {
+                ui.print(&envelope("config path", json!({"path": path, "domains_path": domains_path(&place)})));
+            } else {
+                ui.print(&path);
+            }
             Ok(())
         }
     }
 }
 
-fn init(ui: &Ui, source: &Source) -> Result<()> {
+/// The path of `domains.json`; `None` for a single file.
+fn domains_path(place: &Place) -> Option<String> {
+    matches!(place, Place::Split { .. }).then(|| place.settings_path().display().to_string())
+}
+
+/// Create both files on a fresh start in the default location, unless --config names it; else one file.
+fn init(ui: &Ui, source: &Source, chosen: bool) -> Result<()> {
+    if !chosen && source.path == config::default_path() {
+        if let Some(created) = domains::init(&source.path, source.domain.as_deref())? {
+            let created: Vec<String> = created.iter().map(|path| path.display().to_string()).collect();
+            // cmail setup needs a domain here, so the command has one, or a place for it.
+            let domain = source.domain.as_ref().map_or("DOMAIN".into(), |domain| domain.to_ascii_lowercase());
+            let created = created.join(" and ");
+            ui.print(&format!("Created private configuration: {created}\nNext: cmail setup --domain {domain}"));
+            return Ok(());
+        }
+    }
     let place = source.place()?;
     let path = place.path().display().to_string();
     if !config::init(place.path(), source.domain.as_deref())? {
@@ -63,7 +91,10 @@ fn show(ui: &Ui, source: Source) -> Result<()> {
     let mut settings = Map::new();
     let mut secrets = Map::new();
     let mut rows: Vec<Vec<Line>> = Vec::new();
+    let domains_path = domains_path(&Place::at(&config.path)?);
     let mut plain = vec![record(&["path", &config.path.display().to_string()])];
+    plain.extend(domains_path.iter().map(|path| record(&["domains_path", path])));
+    let mut tokens = Map::new();
     for key in KEYS {
         let (value, secret) = if config::is_secret(key) {
             let state = if config.get(key).is_empty() { "empty" } else { "set" };
@@ -74,22 +105,75 @@ fn show(ui: &Ui, source: Source) -> Result<()> {
             settings.insert(key.into(), Value::from(value.clone()));
             (value, false)
         };
-        plain.push(record(&[key, &value]));
         // Secrets carry only "set" or "empty", never the value.
         let state = if secret && value == "empty" { "" } else { value.as_str() };
-        rows.push(vec![vec![span(Role::Title, key)], setting_cell(&c.out, key, state, secret)]);
+        let mut cell = setting_cell(&c.out, key, state, secret);
+        if let Some(used) = config.token_key(key).filter(|_| secret) {
+            let used = TokenUsed::of(key, used);
+            plain.push(record(&[key, &value, used.shown()]));
+            cell.push(span(Role::Dim, format!(", {}", used.shown())));
+            tokens.insert(key.into(), used.json());
+        } else {
+            plain.push(record(&[key, &value]));
+        }
+        rows.push(vec![vec![span(Role::Title, key)], cell]);
     }
     if c.json {
-        let data =
-            serde_json::json!({"path": config.path.display().to_string(), "settings": settings, "secrets": secrets});
+        let mut data = json!({"path": config.path.display().to_string(), "settings": settings, "secrets": secrets});
+        if let Some(path) = domains_path {
+            data["domains_path"] = path.into();
+            data["tokens"] = tokens.into();
+        }
         ui.print(&envelope("config show", data));
     } else if c.out.styled {
         let home = std::env::var("HOME").unwrap_or_default();
-        ui.print(&render_show(&c.out, &rows, &shown_path(&config.path.display().to_string(), &home)));
+        let mut path = shown_path(&config.path.display().to_string(), &home);
+        if domains_path.is_some() {
+            path += " and domains.json";
+        }
+        ui.print(&render_show(&c.out, &rows, &path));
     } else {
         ui.print(&plain.join("\n"));
     }
     Ok(())
+}
+
+/// Which token a domain uses for one of the shared ones, in the split layout.
+enum TokenUsed {
+    Shared,
+    /// The one with this key in `.env`.
+    Named(String),
+    /// One in the environment, which goes before those in `.env`.
+    Exported,
+}
+
+impl TokenUsed {
+    /// For the shared token `key`, when the domain uses the one saved as `used`.
+    fn of(key: &str, used: String) -> TokenUsed {
+        match used {
+            _ if std::env::var_os(key).is_some() => TokenUsed::Exported,
+            used if used == key => TokenUsed::Shared,
+            used => TokenUsed::Named(used),
+        }
+    }
+
+    fn shown(&self) -> &str {
+        match self {
+            TokenUsed::Shared => "shared",
+            TokenUsed::Named(key) => key,
+            TokenUsed::Exported => "exported",
+        }
+    }
+
+    /// The name is as in `domains.json`.
+    fn json(&self) -> Value {
+        let name = match self {
+            TokenUsed::Named(key) => key.split_once("__").map(|(_, name)| name.to_ascii_lowercase()),
+            _ => None,
+        };
+        let source = if name.is_some() { "named" } else { self.shown() };
+        json!({"source": source, "name": name})
+    }
 }
 
 /// Keys `cmail config check` requires.
@@ -123,6 +207,27 @@ pub(super) fn shown_path(path: &str, home: &str) -> String {
     }
 }
 
+/// [`style::wrap`] without leading spaces, for a line whose spans keep their roles.
+fn wrap_line(line: &Line, max: usize) -> Vec<Line> {
+    let text: String = line.iter().map(|s| s.text.as_str()).collect();
+    // Wrapping only leaves out spaces, so each character it keeps is the next such one of the line.
+    let mut chars = line.iter().flat_map(|s| s.text.chars().map(|ch| (s.role, ch)));
+    let mut role_of = |kept: char| chars.find(|(_, ch)| *ch == kept).map_or(Role::Text, |(role, _)| role);
+    let mut lines = Vec::new();
+    for part in style::wrap(text.trim_start(), max) {
+        let mut spans = Line::new();
+        for ch in part.chars() {
+            let role = role_of(ch);
+            match spans.last_mut() {
+                Some(last) if last.role == role => last.text.push(ch),
+                _ => spans.push(span(role, ch)),
+            }
+        }
+        lines.push(spans);
+    }
+    lines
+}
+
 fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
     let room = style::room(mode);
     // Too narrow for two columns: each key on its own line, its value indented below.
@@ -136,10 +241,10 @@ fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
                 line.extend(value.iter().cloned());
                 lines.push(line);
             } else {
-                let text: String = value.iter().map(|s| s.text.as_str()).collect();
-                let role = value.last().map_or(Role::Text, |s| s.role);
-                for part in style::wrap(text.trim_start(), room.saturating_sub(2)) {
-                    lines.push(vec![span(Role::Text, "  "), span(role, part)]);
+                for part in wrap_line(value, room.saturating_sub(2)) {
+                    let mut line = vec![span(Role::Text, "  ")];
+                    line.extend(part);
+                    lines.push(line);
                 }
             }
         }
@@ -174,7 +279,17 @@ fn check_ready(ui: &Ui, source: Source, domain: Result<()>) -> Result<()> {
     ready.map_err(|_| Error::Exit(3))
 }
 
-fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool) -> Result<()> {
+fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool, name: Option<&str>) -> Result<()> {
+    let place = source.place()?;
+    match &place {
+        Place::Split { .. } => refuse_unsaved(ui, key)?,
+        Place::File(path) if name.is_some() => {
+            let message =
+                format!("{} is for one domain, so its tokens have no names; nothing was saved", path.display());
+            return config_error(Problem::new(message).next(" — ", "leave out --name to change the token in it"));
+        }
+        Place::File(_) => {}
+    }
     if config::is_secret(key) && !stdin {
         return usage("secret settings require --stdin; pipe from a private source, never pass a token as an argument");
     }
@@ -197,16 +312,82 @@ fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool) -> 
     } else {
         value.unwrap_or_default().to_string()
     };
-    let read = || Config::read(source.path.clone(), &source.overrides());
-    let of_path = match source.place()? {
-        Place::Split { domain, .. } => domain,
+    let of_path = match &place {
+        Place::Split { domain, .. } => domain.as_deref(),
         Place::File(_) => None,
     };
     // An exported DOMAIN must not send the change to another domain than the one whose path was given.
-    let domain = source.domain.as_deref().or(of_path.as_deref());
+    let domain = source.domain.as_deref().or(of_path);
+    if matches!(place, Place::Split { .. }) && config::is_secret(key) {
+        return set_token(ui, place.path(), key, name, domain, &value);
+    }
+    let read = || Config::read(source.path.clone(), &source.overrides());
     config::set_checked(read, domain, key, &value)?;
     ui.print(&format!("Updated {key} (value hidden)."));
     Ok(())
+}
+
+/// Refuse the settings that the split layout does not save, and say what to use instead.
+fn refuse_unsaved(ui: &Ui, key: &str) -> Result<()> {
+    let cmail = &ui.options.program;
+    let (message, next) = match key {
+        "DOMAIN" => {
+            let (add, default) = if cmail.is_managed() {
+                ("cmail domains add DOMAIN".into(), format!("run {}", ui.whole("cmail domains default DOMAIN")))
+            } else {
+                // cmail domains works on the default location only.
+                let add = format!("{} --domain DOMAIN setup", cmail.for_no_domain());
+                (add, "set \"default\" in domains.json".into())
+            };
+            (
+                "DOMAIN cannot be changed: domains.json has the settings of each domain; nothing was saved",
+                format!("to add a domain, run {}; to choose the default one, {default}", ui.whole(&add)),
+            )
+        }
+        "DRY_RUN" => (
+            "DRY_RUN is not saved in domains.json; nothing was saved",
+            format!(
+                "for a preview, add --dry-run to a command, such as {}",
+                ui.whole(&format!("{cmail} setup --dry-run"))
+            ),
+        ),
+        _ => return Ok(()),
+    };
+    config_error(Problem::new(message).next(" — ", next))
+}
+
+/// Change a token in the split layout, and say which domains that affects. `domain` is only one that was given:
+/// an exported DOMAIN does not make the shared token the one of that domain.
+fn set_token(ui: &Ui, env: &Path, key: &str, name: Option<&str>, domain: Option<&str>, value: &str) -> Result<()> {
+    match config::set_token(env, key, name, domain, value)? {
+        TokenSet::Saved { key: saved, users } => {
+            let which = if saved == key { "the shared token" } else { "a named token" };
+            let used = match users.len() {
+                0 => "no domain uses it yet".into(),
+                1 => format!("1 domain uses it: {}", shown(&users)),
+                count => format!("{count} domains use it: {}", shown(&users)),
+            };
+            ui.print(&format!("Updated {saved} (value hidden).\nIt is {which}; {used}."));
+            Ok(())
+        }
+        TokenSet::Shared { others, free } => {
+            let cmail = &ui.options.program;
+            let domain = domain.unwrap_or_default().to_ascii_lowercase();
+            let too = match others {
+                0 => String::new(),
+                1 => ", as 1 other domain does".into(),
+                count => format!(", as {count} other domains do"),
+            };
+            let all = ui.whole(&format!("{} config set {key} --stdin", cmail.for_no_domain()));
+            let own = ui.whole(&format!("{cmail} config set {key} --name {free} --stdin"));
+            config_error(
+                Problem::new(format!("{domain} uses the shared {key}{too}; nothing was saved")).next(
+                    " — ",
+                    format!("to change it for every domain that uses it, run {all}; to give only {domain} a token of its own, run {own}"),
+                ),
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +428,20 @@ mod tests {
                 assert!(out.contains(key), "{w} {key}\n{out}");
             }
         }
+    }
+
+    #[test]
+    fn a_wrapped_value_keeps_the_role_of_each_part() {
+        let shown = |tier| {
+            let m = Mode { styled: true, tier, glyphs: Glyphs::Unicode, width: 24 };
+            let mut cell = setting_cell(&m, "CF_SENDING_TOKEN", "set", true);
+            cell.push(span(Role::Dim, ", CF_SENDING_TOKEN__CLIENT"));
+            render_show(&m, &[vec![vec![span(Role::Title, "CF_SENDING_TOKEN")], cell]], "c.env")
+        };
+        let plain = "  ● set,\n  CF_SENDING_TOKEN__CLIE\n  NT\n";
+        assert!(shown(Tier::None).contains(plain), "{}", shown(Tier::None));
+        let dim = |text: &str| format!("  \x1b[2m{text}\x1b[0m\n");
+        let colored = format!("  \x1b[92m●\x1b[0m set\x1b[2m,\x1b[0m\n{}{}", dim("CF_SENDING_TOKEN__CLIE"), dim("NT"));
+        assert!(shown(Tier::C16).contains(&colored), "{:?}", shown(Tier::C16));
     }
 }

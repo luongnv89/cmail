@@ -343,7 +343,8 @@ esac''')
                  ('sending','enable','--destination','a@example.net'), ('--format','json','sending','enable'),
                  ('notify',), ('notify','hi','--stdin'), ('notify',''), ('notify','hi','extra'), ('notify','--to'),
                  ('notify','hi','--dry-run'), ('notify','hi','--to','not-an-email'), ('notify','hi','--from','a@b.com'),
-                 ('notify','hi','--subject','a\nb')]
+                 ('notify','hi','--subject','a\nb'), ('config','set','DEST_EMAIL','a@example.net','--name','client'),
+                 ('config','set','CF_SENDING_TOKEN','--stdin','--name','Client'), ('config','set','CF_SENDING_TOKEN','--stdin','--name','')]
         for args in cases:
             with self.subTest(args=args):
                 # Bare forward is a usage error only when stdin is not a terminal.

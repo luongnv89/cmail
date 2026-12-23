@@ -111,7 +111,7 @@ fn documented_sending_hint(
             ),
             None => format!(
                 "sending token rejected — replace CF_SENDING_TOKEN ({} config set CF_SENDING_TOKEN --stdin) with an active token",
-                cmail.for_set()
+                cmail.for_set("CF_SENDING_TOKEN")
             ),
         }),
         (401, 10103) => Some(
@@ -212,7 +212,7 @@ pub fn account_recovery(ctx: &Context<'_>, domain: &str, cmail: &Program, first:
         None => format!(
             "Copy its Account ID (not Zone ID) from the dashboard and add it to your config:
        {} config set CF_ACCOUNT_ID <32-character account ID>",
-            cmail.for_set()
+            cmail.for_set("CF_ACCOUNT_ID")
         ),
     };
     ctx.text(&format!(

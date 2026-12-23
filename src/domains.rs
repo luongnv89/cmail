@@ -179,6 +179,25 @@ pub fn is_fresh(default: &Path) -> bool {
     no_settings && no_files && matches!(config::store_beside(default), Ok(None))
 }
 
+/// On a fresh start, create `domains.json` and the `.env` beside it, which is kept if it is there with tokens. A
+/// `domain` becomes the first one. Returns the files that this created; `None` when the start is not fresh.
+pub fn init(default: &Path, domain: Option<&str>) -> Result<Option<Vec<PathBuf>>> {
+    if !is_fresh(default) {
+        return Ok(None);
+    }
+    let mut store = Store::new();
+    if let Some(domain) = domain {
+        store.add(&domain.to_ascii_lowercase(), &Record::default())?;
+    }
+    // .env is first: without domains.json the start is still fresh.
+    let mut files = vec![(default.with_file_name("domains.json"), store.body()?)];
+    if !config::exists_or_link(default) {
+        files.insert(0, (default.to_path_buf(), config::SECRETS_TEMPLATE.into()));
+    }
+    let created = config::create_files_if(&files, || is_fresh(default))?;
+    Ok(created.then(|| files.into_iter().map(|(path, _)| path).collect()))
+}
+
 /// The place that commands use for this domain, if it has one. A default file or a `domains.json` that
 /// cannot be read may be for this domain, so it is an error.
 fn configured(default: &Path, domain: &str) -> Result<Option<Place>> {
@@ -386,8 +405,7 @@ fn import_records(default: &Path, mut files: Vec<Imported>, settings: &[Vec<(Str
             let default = store.add(&file.domain, &Record::from_file(saved, uses))?;
             new_default = new_default.or(default);
         }
-        let uses = matched.uses().to_vec();
-        Ok((matched, (uses, new_default)))
+        Ok((matched.changes().to_vec(), (matched.uses().to_vec(), new_default)))
     })?;
     for ((file, saved), tokens) in files.iter_mut().zip(settings).zip(uses) {
         let named = saved.iter().filter(|(key, token)| config::is_named_token(key) && !token.is_empty());

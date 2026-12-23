@@ -12,7 +12,7 @@
 
 use crate::context::Context;
 use crate::error::{about, config_error, die, Error, Input, Problem, Result, Step};
-use crate::store::{Matched, Record, Store};
+use crate::store::{named_key, shown, Record, Store};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -381,6 +381,15 @@ fn read_saved(place: &Place, domain: Option<&str>) -> Result<(Settings, Option<L
 fn no_domain<T>() -> Result<T> {
     let message = "is required, because domains.json has the settings of each domain; nothing was saved";
     config_error(Problem::with(Input::Domain, message))
+}
+
+fn no_record<T>(domain: &str) -> Result<T> {
+    config_error(
+        Problem::new(format!("{domain} is not in domains.json; nothing was saved"))
+            .next("; ", "to add it, run ")
+            .step(Step::Setup)
+            .and(" for that domain"),
+    )
 }
 
 fn domain_is_fixed<T>() -> Result<T> {
@@ -913,6 +922,12 @@ impl Config {
         }
     }
 
+    /// The key in `.env` of the token that the domain uses for the shared one `key`: `key` itself when it uses
+    /// that. `None` in a single file, which has its own tokens.
+    pub fn token_key(&self, key: &str) -> Option<String> {
+        self.chosen.as_ref().map(|chosen| chosen.token_key(key))
+    }
+
     /// Whether this is for a domain that `domains.json` did not have when it was read, and that this has not
     /// added since, so that no setting can be saved for it. Never in a single file or without a domain.
     pub fn is_unconfigured(&self) -> bool {
@@ -1035,6 +1050,59 @@ pub fn set_checked(read: impl FnOnce() -> Result<Config>, domain: Option<&str>, 
     config.set(key, value)
 }
 
+/// What [`set_token`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenSet {
+    /// The token is saved in `.env` under this key.
+    Saved {
+        key: String,
+        /// The domains that use it, as [`Store::users_of`] has them.
+        users: Vec<String>,
+    },
+    /// Nothing is saved: the domain uses the shared token, as `others` do.
+    Shared {
+        others: usize,
+        /// A name for a token of its own, which neither file has yet.
+        free: String,
+    },
+}
+
+/// Change a token in the split layout as `cmail config set` does: `shared` is its key without a name. With a
+/// `name`, change the token of that name, and with a `domain` too make the domain use it. With only a `domain`,
+/// change the token that it names, but never the shared one. An empty `token` clears the shared one, or a named one
+/// that no domain uses. Both files are changed, or neither.
+pub fn set_token(env: &Path, shared: &str, name: Option<&str>, domain: Option<&str>, token: &str) -> Result<TokenSet> {
+    check_value(shared, token)?;
+    change_split(env, "nothing was saved", |saved, store| {
+        let domain = domain.map(str::to_ascii_lowercase);
+        if let Some(domain) = &domain {
+            let Some(mut record) = store.record(domain)? else { return no_record(domain) };
+            if let Some(name) = name {
+                record.use_token(shared, name);
+                store.put(domain, &record)?;
+            }
+        }
+        let key = match (name, &domain) {
+            (Some(name), _) => named_key(shared, name),
+            (None, None) => shared.to_string(),
+            (None, Some(domain)) => match store.token_key(domain, shared) {
+                Some(key) => key,
+                None => {
+                    let others = store.users_of(shared, shared).iter().filter(|user| *user != domain).count();
+                    let free = store.free_token_name(saved, shared, domain);
+                    return Ok((Vec::new(), TokenSet::Shared { others, free }));
+                }
+            },
+        };
+        let users = store.users_of(shared, &key);
+        if token.is_empty() && key != shared && !users.is_empty() {
+            let domains = shown(&users);
+            return config_error(format!("the token for {domains} must not be empty; nothing was saved"));
+        }
+        Ok((vec![(key.clone(), token.to_string())], TokenSet::Saved { key, users }))
+    })
+}
+
 /// Whether `cmail config set` would take `value` for `key`; empty clears a setting.
 pub fn check_value(key: &str, value: &str) -> Result<()> {
     if value.len() > 4096 {
@@ -1098,12 +1166,7 @@ impl LockedSplit {
             return if changes.is_empty() { Ok(None) } else { no_domain() };
         }
         let Some(mut record) = self.chosen.record.clone().or(new_domain.map(|_| Record::default())) else {
-            return config_error(
-                Problem::new(format!("{domain} is not in domains.json; nothing was saved"))
-                    .next("; ", "to add it, run ")
-                    .step(Step::Setup)
-                    .and(" for that domain"),
-            );
+            return no_record(domain);
         };
         if changes.is_empty() {
             return Ok(None);
@@ -1185,23 +1248,23 @@ fn lock_store(env: &Path, unchanged: &str) -> Result<(Option<fs::File>, Store)> 
     }
 }
 
-/// [`change_store`] for domains that bring tokens: `change` also gets what is in `env`, and the tokens it matched
+/// [`change_store`] for a change with tokens: `change` also gets what is in `env`, and the tokens it returns by key
 /// are saved there. Both files are changed, or neither. `env` is first, so that a record never names a token that
-/// is not there yet.
+/// is not there yet. A file without a change is not written.
 pub(crate) fn change_split<T>(
     env: &Path,
     unchanged: &str,
-    change: impl FnOnce(&[(String, String)], &mut Store) -> Result<(Matched, T)>,
+    change: impl FnOnce(&[(String, String)], &mut Store) -> Result<(Settings, T)>,
 ) -> Result<T> {
     let (_lock, mut store) = lock_store(env, unchanged)?;
     let in_env = |error| about(error, format!("{unchanged} — {}", env.display()));
     let old = exists_or_link(env).then(|| read_private(env)).transpose().map_err(in_env)?;
     let saved = parse(old.as_deref().unwrap_or_default()).map_err(in_env)?;
-    let (matched, result) = change(&saved, &mut store)?;
-    let tokens: Vec<(&str, &str)> =
-        matched.changes().iter().map(|(key, token)| (key.as_str(), token.as_str())).collect();
+    let before = store.clone();
+    let (tokens, result) = change(&saved, &mut store)?;
+    let tokens: Vec<(&str, &str)> = tokens.iter().map(|(key, token)| (key.as_str(), token.as_str())).collect();
     // Check both files before the first write.
-    let store_body = store.body()?;
+    let store_body = (store != before).then(|| store.body()).transpose()?;
     let env_body = with_settings(old.as_deref().unwrap_or(SECRETS_TEMPLATE.as_bytes()), &tokens);
     parse(&env_body).map_err(|error| about(error, format!("{unchanged} — {} with the new tokens", env.display())))?;
 
@@ -1212,7 +1275,7 @@ pub(crate) fn change_split<T>(
             return failed(format!("could not save .env; {unchanged}"));
         }
     }
-    if replace_file(&env.with_file_name(STORE_NAME), &store_body).is_err() {
+    if store_body.is_some_and(|body| replace_file(&env.with_file_name(STORE_NAME), &body).is_err()) {
         return failed(undo_tokens(env, old.as_deref(), &tokens, unchanged));
     }
     Ok(result)
@@ -1353,7 +1416,12 @@ fn write_new(path: &Path, body: &[u8]) -> std::io::Result<()> {
 
 /// Create private files that are all in the directory of the first, or none of them. No file is replaced.
 pub fn create_files(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
-    let Some((first, _)) = files.first() else { return Ok(()) };
+    create_files_if(files, || true).map(|_| ())
+}
+
+/// [`create_files`] if `allowed` still says so once no other cmail program can write there; else false.
+pub(crate) fn create_files_if(files: &[(PathBuf, Vec<u8>)], allowed: impl FnOnce() -> bool) -> Result<bool> {
+    let Some((first, _)) = files.first() else { return Ok(true) };
     let parent = first.parent().unwrap_or(Path::new("/"));
     if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
         return config_error("configuration parent must not be a symlink");
@@ -1362,6 +1430,9 @@ pub fn create_files(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
         return die(Problem::new("could not create configuration directory").next("; ", "check permissions"));
     }
     let created = lock_directory(first, LOCK_WAIT).and_then(|_lock| {
+        if !allowed() {
+            return Ok(false);
+        }
         for (done, (path, body)) in files.iter().enumerate() {
             write_new(path, body).inspect_err(|_| {
                 for (path, _) in &files[..done] {
@@ -1369,13 +1440,12 @@ pub fn create_files(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
                 }
             })?;
         }
-        Ok(())
+        Ok(true)
     });
-    if created.is_err() {
-        return die(Problem::new("could not create configuration")
-            .next("; ", "check the selected path and directory permissions"));
-    }
-    Ok(())
+    created.or_else(|_| {
+        die(Problem::new("could not create configuration")
+            .next("; ", "check the selected path and directory permissions"))
+    })
 }
 
 /// Delete a configuration file whatever it contains; a symlink goes, not what it points to.
@@ -2378,7 +2448,7 @@ mod tests {
             let file = [("CLOUDFLARE_API_TOKEN".to_string(), token.to_string())];
             let matched = match_tokens(saved, &store.all_token_keys(), &[FileTokens::new("example.net", &file)]);
             store.add("example.net", &Record::from_file(&file, &matched.uses()[0]))?;
-            Ok((matched, ()))
+            Ok((matched.changes().to_vec(), ()))
         })
     }
 
@@ -2458,6 +2528,19 @@ mod tests {
             let files = 2 + usize::from(exists);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), files, "no temporary file is left");
         }
+    }
+
+    #[test]
+    fn files_that_are_no_longer_allowed_under_the_lock_are_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [".env", "domains.json"].map(|name| (dir.path().join(name), b"new".to_vec()));
+        assert!(!create_files_if(&files, || false).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(create_files_if(&files, || true).unwrap());
+        // One that is there already is kept, and the other is not left behind.
+        fs::remove_file(&files[0].0).unwrap();
+        assert!(create_files_if(&files, || true).is_err());
+        assert_eq!((files[0].0.exists(), files[1].0.exists()), (false, true));
     }
 
     #[test]

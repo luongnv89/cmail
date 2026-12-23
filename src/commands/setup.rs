@@ -31,7 +31,7 @@ fn named_recovery(trail: &Trail, cmail: &Program, split: bool) -> String {
     {
         found.next = format!("Next: give the inbox and addresses with {cmail} setup --destination EMAIL --addresses LIST (local parts only, e.g. hello,contact), and correct what the error above names.");
     }
-    found.next = found.next.replace("cmail config set", &format!("{} config set", cmail.for_set()));
+    found.next = found.next.replace("cmail config set", &format!("{} config set", cmail.for_set("DEST_EMAIL")));
     recovery_text(trail, found, &cmail.to_string())
 }
 

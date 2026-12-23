@@ -46,10 +46,10 @@ pub fn select(cli: &cli::Cli) -> Selected {
         let implied = if source.domain.is_none() { implied_domain(&place) } else { Ok(None) };
         // Without a valid domain, `DOMAIN` is for the user to fill in.
         let named = split_domain(cli.command.as_ref(), &source, &place)
-            .or_else(|| implied.as_ref().ok()?.clone().filter(|domain| config::domain_valid(domain)))
-            .unwrap_or_else(|| "DOMAIN".into());
-        let name = format!("{} --domain {named}", split_name(chosen, Some(&named), &place));
-        let program = Program::for_split(name, place.path().into());
+            .or_else(|| implied.as_ref().ok()?.clone().filter(|domain| config::domain_valid(domain)));
+        let shown = named.as_deref().unwrap_or("DOMAIN");
+        let name = format!("{} --domain {shown}", split_name(chosen, Some(shown), &place));
+        let program = Program::for_split(name, shared_name(chosen, &place), place.path().into(), named);
         let domain = match implied {
             _ if !needs_domain(cli.command.as_ref()) => Ok(()),
             Ok(None) => Ok(()), // one is given, or the command says that there is none
@@ -83,11 +83,11 @@ fn implied_domain(place: &Place) -> Result<Option<String>> {
 }
 
 /// Whether the command is for one domain in the split layout. A token that `config set` saves without a domain
-/// is the shared one, never one that the default domain names; and no command changes `DOMAIN` there.
+/// is the shared one, never one that the default domain names; and no command saves `DOMAIN` or `DRY_RUN` there.
 fn needs_domain(command: Option<&Command>) -> bool {
     match command {
         Some(Command::Config { command: Some(ConfigCommand::Set { key, .. }) }) => {
-            !config::is_secret(key) && key != "DOMAIN"
+            !config::is_secret(key) && !matches!(key.as_str(), "DOMAIN" | "DRY_RUN")
         }
         Some(Command::Config { command: Some(ConfigCommand::Init | ConfigCommand::Path) }) => false,
         Some(Command::Domains { .. } | Command::Completion { .. } | Command::App { .. }) => false,
@@ -139,6 +139,18 @@ fn split_name(option: Option<&str>, domain: Option<&str>, place: &Place) -> Stri
     }
     let path = config::chosen_path(option).unwrap_or_else(|| place.path().display().to_string());
     without_domain(Some(&path))
+}
+
+/// How messages name this program in the split layout for a command that is for no domain. The path of a domain's
+/// file means that domain, so the `.env` is named instead. `option` is the file given with --config.
+fn shared_name(option: Option<&str>, place: &Place) -> String {
+    let env = place.path();
+    if option.is_none() && env == config::default_path() && env == config::resolve_path(None) {
+        return without_domain(None);
+    }
+    let of_domain = matches!(place, Place::Split { domain: Some(_), .. });
+    let chosen = config::chosen_path(option).filter(|_| !of_domain);
+    without_domain(Some(&chosen.unwrap_or_else(|| env.display().to_string())))
 }
 
 /// How messages name this program with the file `chosen`, if any, and no domain.
@@ -356,7 +368,9 @@ pub fn dispatch(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Sourc
         Command::Sending { command: Some(SendingCommand::Enable(args)) } => sending::enable(ctx, ui, path, args),
         Command::Sending { command: None } => Ok(()),
         Command::Notify(args) => notify::notify(ctx, ui, path, args),
-        Command::Config { command: Some(sub) } => config_cmd::run(ui, sub, path, domain),
+        Command::Config { command: Some(sub) } => {
+            config_cmd::run(ui, sub, path, domain, invocation.cli.global.config.is_some())
+        }
         Command::Config { command: None } => Ok(()),
         Command::Domains { command: Some(sub) } => domains::run(ctx, ui, sub, &path.path),
         Command::Domains { command: None } => Ok(()),
