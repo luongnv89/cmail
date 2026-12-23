@@ -49,7 +49,7 @@ fn run() -> i32 {
             return code;
         }
     };
-    let (path, program) = commands::select(&invocation.cli);
+    let commands::Selected { source, program, domain } = commands::select(&invocation.cli);
     let ui = Arc::new(ui::Ui::new(ui::Options {
         json: invocation.json,
         verbose: invocation.verbose,
@@ -70,7 +70,7 @@ fn run() -> i32 {
         }
         _ => {}
     }
-    match commands::dispatch(&ctx, &ui, &invocation, path) {
+    match commands::dispatch(&ctx, &ui, &invocation, source, domain) {
         Ok(()) => 0,
         Err(error) => ui.report(&error),
     }

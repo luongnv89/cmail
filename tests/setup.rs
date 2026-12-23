@@ -454,6 +454,17 @@ fn a_setup_stopped_before_its_token_was_saved_asks_for_it_when_run_again() {
 }
 
 #[test]
+fn a_setup_that_stops_early_keeps_the_zone_id_of_its_domain() {
+    for layout in LAYOUTS {
+        let fixture = account(layout, &format!("{CONFIG}CF_ZONE_ID={ZONE}\n"));
+        let prompts = Scripted::new([]).stop_after("step: Cloudflare API token");
+        let result = setup(&fixture, &Context::new(&prompts));
+        assert!(matches!(result, Err(Stopped::Failed(Error::Cancelled(_)))), "{result:?}");
+        assert_eq!(fixture.saved("CF_ZONE_ID"), ZONE, "{layout:?}");
+    }
+}
+
+#[test]
 fn a_new_domain_is_set_up_from_given_values_alone() {
     let fixture = empty_account("");
     fixture.route_each(&format!("GET /zones/{ZONE}"), ["pending", "pending", "pending", "active"].map(zone));

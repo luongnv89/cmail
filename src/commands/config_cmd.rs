@@ -1,5 +1,6 @@
 //! `cmail config init|show|check|set|path`.
 
+use super::unconfigured;
 use crate::cli::ConfigCommand;
 use crate::config::{self, Config, Place, Source, KEYS};
 use crate::error::{config_error, usage, Error, Result};
@@ -11,14 +12,15 @@ use cmail::forward::quoted;
 use cmail::program::Program;
 use serde_json::{Map, Value};
 
-pub fn run(ui: &Ui, command: &ConfigCommand, source: Source) -> Result<()> {
+/// `domain` is why the configuration cannot be used for a domain, if so, for the command that checks it.
+pub fn run(ui: &Ui, command: &ConfigCommand, source: Source, domain: Result<()>) -> Result<()> {
     if source.domain.as_ref().is_some_and(|domain| !config::domain_valid(domain)) {
         return config_error("DOMAIN has an invalid value"); // before it can name the wrong file
     }
     match command {
         ConfigCommand::Init => init(ui, &source),
         ConfigCommand::Show => show(ui, source),
-        ConfigCommand::Check => check_ready(ui, source),
+        ConfigCommand::Check => check_ready(ui, source, domain),
         ConfigCommand::Set { key, value, stdin } => set(ui, source, key, value.as_deref(), *stdin),
         ConfigCommand::Path => {
             ui.print(&source.place()?.path().display().to_string());
@@ -31,7 +33,9 @@ fn init(ui: &Ui, source: &Source) -> Result<()> {
     let place = source.place()?;
     let path = place.path().display().to_string();
     if !config::init(place.path(), source.domain.as_deref())? {
-        ui.print(&format!("Configuration already exists: {path}"));
+        // Nothing is created for a domain in the split layout, so say what adds it.
+        let next = unconfigured(source).map(|_| format!("\nNext: {} setup", ui.options.program)).unwrap_or_default();
+        ui.print(&format!("Configuration already exists: {path}{next}"));
         return Ok(());
     }
     let setup = match &source.domain {
@@ -145,9 +149,10 @@ fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
     boxed(mode, "cmail config", Some(&footer), &[body])
 }
 
-fn check_ready(ui: &Ui, source: Source) -> Result<()> {
+fn check_ready(ui: &Ui, source: Source, domain: Result<()>) -> Result<()> {
     let cmail = &ui.options.program;
-    let ready = Config::load(source.path.clone(), &source.overrides()).and_then(|config| config.ready());
+    let load = || Config::load(source.path.clone(), &source.overrides());
+    let ready = domain.and_then(|()| load()).and_then(|config| config.ready());
     let checks = match &ready {
         Ok(()) => {
             let next = format!("Use {cmail} setup --dry-run to inspect provider state.");

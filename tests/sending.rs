@@ -4,11 +4,12 @@
 #[allow(dead_code)] // this file needs only part of it
 mod support;
 
+use cmail::config::Source;
 use cmail::context::Context;
 use cmail::error::{Error, Result};
 use cmail::sending::{Dmarc, DmarcState, Enable};
 use serde_json::{json, Value};
-use support::{Answer, Fixture, Layout, Scripted, LAYOUTS};
+use support::{Answer, Commands, Fixture, Layout, Scripted, LAYOUTS};
 
 const CONFIG: &str =
     "DOMAIN=example.com\nCF_ZONE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nCLOUDFLARE_API_TOKEN=main-token\n";
@@ -124,4 +125,32 @@ fn the_plan_asks_nothing_and_changes_nothing() {
         assert!(matches!(result, Err(Error::Usage(_))), "{result:?}");
         assert_eq!((fixture.requests(), fixture.writes(), fixture.files()), (read, vec![], before));
     }
+}
+
+/// The command line refuses such a domain before this; another program may not.
+#[test]
+fn a_domain_that_is_not_configured_says_to_run_setup_first() {
+    let load = |fixture: &Fixture| {
+        let source = Source { domain: Some("new.example".into()), ..fixture.source() };
+        std::env::set_var("CF_ZONE_ID", "c".repeat(32)); // the next fixture removes it
+        Enable::load(source, Dmarc::Auto)
+    };
+    for (token, problem) in [
+        ("", "no token input"),
+        (
+            "CF_SENDING_TOKEN=main-token\n",
+            "CF_SENDING_TOKEN must be a separate sending-only token, not CLOUDFLARE_API_TOKEN",
+        ),
+    ] {
+        let fixture = Fixture::with(Layout::Split, &format!("{CONFIG}{token}"));
+        let error = load(&fixture).and_then(|enable| enable.run_in(&Context::new(&Scripted::new([])))).unwrap_err();
+        let said = error.problem().unwrap().sentence(&Commands);
+        assert!(said.starts_with(problem), "{said}");
+        assert!(said.ends_with(", and new.example is not in domains.json — run cmail setup first"), "{said}");
+    }
+    let fixture = Fixture::with(Layout::Split, CONFIG);
+    fixture.route_raw("GET /dns-query?name=_dmarc.new.example&type=TXT", [missing()]);
+    let plan = load(&fixture).unwrap().plan(&Context::new(&Scripted::new([]))).unwrap();
+    let token = plan.actions.iter().find(|action| action.name == "token").unwrap();
+    assert_eq!((token.state.as_str(), token.next.as_str()), ("blocked", "Run cmail setup first."));
 }

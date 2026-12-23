@@ -8,12 +8,20 @@ use crate::output::{check, Check};
 use crate::ui::Ui;
 use cmail::doctor::{checks, Next};
 
-/// `chosen` is the file given with --config, if any.
-pub fn doctor(ctx: &Context<'_>, ui: &Ui, source: Source, chosen: Option<&str>, offline: bool) -> Result<()> {
+/// `domain` is why the configuration cannot be used for a domain, if so. `chosen` is the file given with
+/// --config, if any.
+pub fn doctor(
+    ctx: &Context<'_>,
+    ui: &Ui,
+    source: Source,
+    domain: Result<()>,
+    chosen: Option<&str>,
+    offline: bool,
+) -> Result<()> {
     let registrar = std::env::var("REGISTRAR").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| "manual".into());
     let place = source.place();
     let exists = place.as_ref().map_or(true, |place| config::exists_or_link(place.path()));
-    let config = exists.then(|| Config::read(source.path.clone(), &source.overrides()));
+    let config = exists.then(|| domain.and_then(|()| Config::read(source.path.clone(), &source.overrides())));
     let report = checks(ctx, config, &registrar, offline)?;
     let mut rows: Vec<Check> = Vec::new();
     for row in &report.rows {
