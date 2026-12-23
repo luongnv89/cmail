@@ -97,7 +97,10 @@ impl Setup {
         config.ensure_domain()?;
         if let Some(domain) = &self.overrides.domain {
             config.set("DOMAIN", &domain.to_ascii_lowercase())?;
-            config.set("CF_ZONE_ID", "")?;
+            // The zone ID in domains.json is for this domain. One in a single file may be for another.
+            if config.settings_path() == config.path {
+                config.set("CF_ZONE_ID", "")?;
+            }
         }
         if let Some(registrar) = &self.overrides.registrar {
             config.set("REGISTRAR", registrar)?;

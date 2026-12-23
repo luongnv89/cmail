@@ -832,7 +832,7 @@ mod tests {
         assert_eq!(describe_targets(&json!([{"type": "forward", "value": []}]), false), "forward (no destination)");
     }
 
-    /// The hints for a configured domain; tests/domains_test.py covers one that is not.
+    /// The hints for a configured domain.
     fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &str) -> String {
         super::sending_hint(status, codes, domain, &cmail.into(), None)
     }
@@ -868,6 +868,18 @@ mod tests {
             send_hint(401, &[10101], "", "x", "me@example.net", "cmail --config 'a b'").as_deref(),
             Some("sending token rejected — replace CF_SENDING_TOKEN (cmail --config 'a b' config set CF_SENDING_TOKEN --stdin) with an active token")
         );
+    }
+
+    #[test]
+    fn the_rejected_token_hint_says_to_run_setup_first_when_no_token_can_be_saved_yet() {
+        let first = Some("new.example is not in domains.json");
+        let hint = super::sending_hint(401, &[10101], "new.example", &"cmail --domain new.example".into(), first);
+        assert_eq!(
+            hint,
+            "sending token rejected, and new.example is not in domains.json — run cmail --domain new.example setup first, then replace CF_SENDING_TOKEN with an active token"
+        );
+        let send = super::send_hint(401, &[10101], "", "new.example", "me@example.net", &"cmail".into(), first);
+        assert!(send.is_some_and(|hint| hint.contains("run cmail setup first")));
     }
 
     #[test]
