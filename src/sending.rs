@@ -12,7 +12,7 @@
 use crate::cloudflare::{
     codes_text, nonempty_str, sending_hint, setup_first, stop, warn_transport, ApiError, Cf, Failure, ListError,
 };
-use crate::config::{Config, Source, TokenChoice};
+use crate::config::{value_of, Config, Source, TokenChoice};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::output::{check, Check};
@@ -357,7 +357,15 @@ fn after_refusal(ctx: &Context<'_>, config: &mut Config, cf: &Cf, zone: &str, re
     let chosen = ctx.prompts.choose(&question, &options);
     ctx.check()?;
     match chosen {
-        Some(0) => Ok(()),
+        Some(0) => {
+            // The user may have replaced the token meanwhile. If none is saved now, the refused one is tried again.
+            let saved = config.reread()?.unwrap_or_default();
+            let token = value_of(&saved, "CF_SENDING_TOKEN");
+            if !token.is_empty() {
+                config.put("CF_SENDING_TOKEN", token);
+            }
+            require_sending_token(config)
+        }
         Some(1) => ensure_token(ctx, config, &domain, zone, cf.cmail(), TokenChoice::Own),
         _ => unanswered(ctx, "no choice was made", &domain),
     }

@@ -186,6 +186,30 @@ fn a_refused_token_is_checked_again_once_it_has_access() {
 }
 
 #[test]
+fn a_token_replaced_in_env_while_the_choice_is_open_is_the_one_checked_again() {
+    // One that was removed leaves the refused one to try, and CLOUDFLARE_API_TOKEN is never sent.
+    for (saved, sent) in [
+        ("own-token", vec!["shared-token", "own-token"]),
+        ("", vec!["shared-token", "shared-token"]),
+        ("main-token", vec!["shared-token"]),
+    ] {
+        let fixture = with_token(Layout::Split, [refused(401, 10101), enabled()]);
+        let env = format!("CLOUDFLARE_API_TOKEN=main-token\nCF_SENDING_TOKEN={saved}\n");
+        let mut files = fixture.files();
+        files.insert(".env".into(), env.clone());
+        let path = fixture.env_path();
+        let prompts = Scripted::new([Answer::Pick(0)]).before(CHOICE, move || write_private(&path, env.as_bytes()));
+        let (result, said) = told(&fixture, Dmarc::Auto, prompts);
+        match saved {
+            "main-token" => assert!(matches!(result, Err(Error::Config(_))), "{result:?}"),
+            _ => result.unwrap(),
+        }
+        assert_eq!(questions(&said), [CHOICE]);
+        assert_eq!((fixture.tokens(), fixture.files()), (sent.into_iter().map(String::from).collect(), files));
+    }
+}
+
+#[test]
 fn another_token_after_a_refusal_is_only_for_this_domain() {
     let empty = || listed(json!([]));
     let lists = [refused(403, 10102), refused(403, 10102), empty(), empty(), enabled()];
@@ -242,6 +266,18 @@ fn a_refused_onboarding_offers_the_choice_and_asks_nothing_twice() {
     let (result, said) = told(&fixture, Dmarc::Reject, Scripted::new([Answer::Yes]));
     result.unwrap();
     assert_eq!((questions(&said), fixture.writes().len()), (vec![ONBOARD], 1));
+}
+
+#[test]
+fn a_yes_to_onboarding_is_not_a_yes_to_a_reject_policy() {
+    let fixture = with_token(Layout::Split, [listed(json!([]))]);
+    fixture.route_raw(&format!("POST {SUBDOMAINS}"), [refused(403, 10102)]);
+    fixture.route_raw(DMARC, [monitoring(), missing()]); // the record is gone at the second try
+    let (result, said) = told(&fixture, Dmarc::Reject, Scripted::new([Answer::Yes, Answer::Pick(0)]));
+    let error = failure(result);
+    assert!(error.starts_with("cancelled — nothing was changed"), "{error}");
+    assert_eq!(questions(&said), ["confirm: Onboard example.com to Cloudflare Email Sending?", CHOICE, ONBOARD]);
+    assert_eq!(fixture.writes().len(), 1);
 }
 
 #[test]
