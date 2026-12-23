@@ -446,9 +446,23 @@ esac
         }
     }
 
+    const CHANGED: &str = "The GoDaddy token or environment changed after example.com was chosen. Press Choose GoDaddy domain to choose it again.";
+
+    #[test]
+    fn a_changed_environment_stops_only_the_domain_chosen_before_it() {
+        let directory = TempDir::new();
+        let config = with_token(&directory, false, "chosen-pat");
+        let (mut window, _) = chosen(&directory, &config);
+        std::fs::write(&config, "GDDY_ENV=ote\nGDDY_PAT=chosen-pat\n").unwrap();
+        press(&mut window, START);
+        window.get_by_label(CHANGED);
+        window.state_mut().wizard.prefill("other.example", false);
+        press(&mut window, START);
+        window.get_by_label(&format!("Set up other.example with {}?", config.display()));
+    }
+
     #[test]
     fn a_domain_is_chosen_again_when_the_account_changed_since() {
-        const CHANGED: &str = "The GoDaddy token or environment changed after example.com was chosen. Press Choose GoDaddy domain to choose it again.";
         for split in [false, true] {
             let directory = TempDir::new();
             let config = with_token(&directory, split, "chosen-pat");
@@ -459,6 +473,7 @@ esac
                 press(&mut window, button);
                 window.get_by_label(CHANGED);
                 assert!(window.state().dialog.is_empty(), "nothing is asked");
+                assert!(!shown(&window, "GoDaddy domain chosen") && !shown(&window, "Start setup sets it up"));
             }
             assert_eq!(calls(&gddy).len(), before, "and nothing is sent");
             assert_eq!(std::fs::read_to_string(&config).unwrap(), "GDDY_PAT=replaced-pat\n", "{split}");

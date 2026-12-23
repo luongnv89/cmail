@@ -592,6 +592,8 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
         }
         Err(problem) => {
             wizard.problem = Some(problem);
+            // It says that Start setup goes on with the chosen domain, which it just did not.
+            wizard.outcome.take_if(|outcome| matches!(outcome, Outcome::Chosen(_)));
             None
         }
     }
