@@ -282,18 +282,18 @@ impl Plan {
         let saved = self.main.as_ref().map_or(&none, |main| &main.saved);
         let without_domain = self.main.as_ref().filter(|main| main.domain.is_empty());
         let sources = self.sources();
-        let mut tokens: Vec<FileTokens> =
-            without_domain.iter().map(|main| FileTokens::without_domain(&main.saved)).collect();
-        tokens.extend(sources.iter().map(|(_, old)| FileTokens::new(&old.domain, &old.saved)));
-        let matched = match_all_tokens(saved, &tokens);
-        let mut uses = matched.uses().iter().cloned();
-        let of_none = without_domain.and_then(|_| uses.next());
+        // The file without a domain is last, so that a token it has in common gets its name from a domain.
+        let tokens = sources.iter().map(|(_, old)| FileTokens::new(&old.domain, &old.saved));
+        let tokens = tokens.chain(without_domain.map(|main| FileTokens::without_domain(&main.saved)));
+        let matched = match_all_tokens(saved, &tokens.collect::<Vec<_>>());
+        let uses = matched.uses();
+        let of_none = uses.get(sources.len()).cloned();
 
         let mut store = Store::new();
         let mut domains = Vec::new();
         for ((index, old), uses) in sources.iter().zip(uses) {
-            store.put(&old.domain, &Record::from_file(&old.saved, &uses))?;
-            domains.push((old.domain.clone(), *index, uses));
+            store.put(&old.domain, &Record::from_file(&old.saved, uses))?;
+            domains.push((old.domain.clone(), *index, uses.clone()));
         }
         if let Some(main) = self.main.as_ref().filter(|main| !main.domain.is_empty()) {
             store.set_default(&main.domain)?;
@@ -394,13 +394,15 @@ impl Plan {
         for (kind, (_, shared)) in TOKEN_FIELDS.into_iter().enumerate() {
             let without = switch.domains.iter().filter(|(_, _, uses)| uses[kind] == TokenUse::NotSet);
             let without: Vec<&str> = without.map(|(domain, _, _)| domain.as_str()).collect();
-            let unused = switch.of_none.iter().find_map(|uses| uses[kind].name());
-            if !without.is_empty() && (unused.is_some() || without.len() < switch.domains.len()) {
+            let named = switch.of_none.iter().find_map(|uses| uses[kind].name());
+            if !without.is_empty() && (named.is_some() || without.len() < switch.domains.len()) {
                 lines
                     .push(format!("There is no shared {shared}, because these domains have none: {}", shown(&without)));
             }
-            if let Some(name) = unused {
-                lines.push(format!("{shared} in .env becomes {}, which no domain uses", named_key(shared, name)));
+            if let Some(name) = named {
+                let is_used = switch.domains.iter().any(|(_, _, uses)| uses[kind].name() == Some(name));
+                let unused = if is_used { "" } else { ", which no domain uses" };
+                lines.push(format!("{shared} in .env becomes {}{unused}", named_key(shared, name)));
             }
         }
         lines.push(match switch.store.default_domain() {
@@ -518,7 +520,7 @@ impl Plan {
     }
 
     /// The four steps, for the holder of the locks. `after` is called after each change of a file, and an error from
-    /// it stops there.
+    /// it stops there: the tests need that to stop a run where a kill would.
     fn change_files(&self, default_domain: Option<&str>, after: &mut dyn FnMut() -> Result<()>) -> Result<Done> {
         let backup = self.backup.clone().map_or_else(|| self.copy_files(), Ok)?;
         after()?;
@@ -607,15 +609,14 @@ impl Plan {
             }
             config::create_private_dir(&partial.join("domains"))?;
             for old in self.files() {
-                // v0.8.0 refuses a file with named tokens, so the copy that replaces .env has none.
-                let body = match old.path == self.env {
-                    true => config::without_settings(&old.bytes, config::is_named_token),
-                    false => old.bytes.clone(),
-                };
-                config::replace_file(&self.copy_path(&partial, old), &body)?;
-                if old.saved.iter().any(|(key, _)| config::is_named_token(key)) && old.path == self.env {
-                    config::replace_file(&partial.join(WITH_NAMES), &old.bytes)?;
+                let copy = self.copy_path(&partial, old);
+                if old.path != self.env || !old.saved.iter().any(|(key, _)| config::is_named_token(key)) {
+                    config::replace_file(&copy, &old.bytes)?;
+                    continue;
                 }
+                // v0.8.0 refuses a file with named tokens, so the copy that replaces .env has none.
+                config::replace_file(&copy, &config::without_settings(&old.bytes, config::is_named_token))?;
+                config::replace_file(&partial.join(WITH_NAMES), &old.bytes)?;
             }
             let name = format!("backup-{}{}", timestamp(), if self.is_switch() { "" } else { REST });
             let names = std::iter::once(name.clone()).chain((2..).map(|number| format!("{name}-{number}")));
@@ -1105,10 +1106,15 @@ mod tests {
         assert!(shown.contains("GDDY_PAT in .env becomes GDDY_PAT__DEFAULT, which no domain uses"), "{shown}");
         assert!(shown.contains("There is no shared GDDY_PAT, because these domains have none: b.org"), "{shown}");
         assert!(shown.contains("DEST_EMAIL, ADDRESSES in .env, which is for no domain"), "{shown}");
+        // A domain that has the same one gives it its name.
+        write(&config::domain_path(&env, "c.net").unwrap(), &file("c.net", ["one", "send", "pat"]));
+        let shown = plan(&env).unwrap().lines("", "").join("\n");
+        assert!(shown.contains("\nGDDY_PAT in .env becomes GDDY_PAT__C_NET\n"), "{shown}");
+        fs::remove_file(config::domain_path(&env, "c.net").unwrap()).unwrap();
         migrate(&env);
         assert_eq!(
             fs::read_to_string(&env).unwrap(),
-            "# mine\nCLOUDFLARE_API_TOKEN=one\nGDDY_PAT__DEFAULT='pat'\nCF_SENDING_TOKEN='send'\n"
+            "# mine\nCLOUDFLARE_API_TOKEN=one\nCF_SENDING_TOKEN='send'\nGDDY_PAT__DEFAULT='pat'\n"
         );
     }
 
