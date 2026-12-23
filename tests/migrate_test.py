@@ -297,6 +297,13 @@ class Migrate(unittest.TestCase):
                 self.assertEqual(self.tree(backup), old)
                 self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1])
                 self.assertEqual(self.tree(), old)
+        # domains/ can be a link to another directory.
+        (self.directory / 'domains').rename(self.home / 'elsewhere')
+        (self.directory / 'domains').symlink_to(self.home / 'elsewhere')
+        out, _ = self.migrate('--yes')
+        self.assertFalse(self.own('example.org').exists())
+        self.shell(re.search(r'^To go back to cmail 0\.8\.0, run: (.*)$', out, re.M)[1])
+        self.assertEqual((self.own('example.org').read_text(), self.store.exists()), (self.ORG, False))
 
     def stderr_terminal(self, *args, code=0):
         """What a command prints on stderr when that is a terminal."""

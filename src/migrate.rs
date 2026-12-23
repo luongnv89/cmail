@@ -19,6 +19,9 @@ const UNCHANGED: &str = "nothing was changed";
 /// The name of the backup until it is complete.
 const PARTIAL: &str = "backup-partial";
 
+/// In the name of a backup that has only what an earlier run left, not all of the old layout.
+const REST: &str = "-rest";
+
 type Settings = Vec<(String, String)>;
 
 /// A file as it is now. It has no `Debug`, so that no message can hold a token.
@@ -309,17 +312,15 @@ impl Plan {
     }
 
     /// The shared tokens that no domain is to use: they are saved under a name too, and each domain that would use
-    /// one has a file here without a token of that kind.
+    /// one has a file here without a token of that kind. A file that cannot be read may have one.
     fn shared_twice(&self, saved: &Settings, store: &Store) -> Vec<&'static str> {
         let twice = |shared: &&'static str| {
             let token = config::value_of(saved, shared);
             let named = format!("{shared}__");
             let users = store.users_of(shared, shared);
-            let has_none = |domain: &String| {
-                self.sources()
-                    .iter()
-                    .any(|(_, old)| old.domain == *domain && config::value_of(&old.saved, shared).is_empty())
-            };
+            let lacks =
+                |old: &Old| config::parse(&old.bytes).is_ok_and(|saved| config::value_of(&saved, shared).is_empty());
+            let has_none = |domain: &String| self.sources().iter().any(|(_, old)| old.domain == *domain && lacks(old));
             !token.is_empty()
                 && saved.iter().any(|(key, other)| key.starts_with(&named) && other == token)
                 && !users.is_empty()
@@ -501,7 +502,6 @@ impl Plan {
     /// The four steps, for the holder of the locks. `after` is called after each change of a file, and an error from
     /// it stops there.
     fn change_files(&self, default_domain: Option<&str>, after: &mut dyn FnMut() -> Result<()>) -> Result<Done> {
-        let new_backup = self.backup.is_none();
         let backup = self.backup.clone().map_or_else(|| self.copy_files(), Ok)?;
         after()?;
         let failed = |problem: String| -> Result<()> {
@@ -542,7 +542,7 @@ impl Plan {
             after()?;
         }
         let store = Store::read(&path)?;
-        let restore = (!new_backup || self.is_switch()).then(|| {
+        let restore = is_whole(&backup).then(|| {
             let had_env = config::exists_or_link(&backup.join(".env"));
             [path].into_iter().chain((!had_env).then(|| self.env.clone())).collect()
         });
@@ -596,8 +596,8 @@ impl Plan {
                 };
                 config::replace_file(&self.copy_path(&partial, old), &body)?;
             }
-            let time = timestamp();
-            let names = std::iter::once(format!("backup-{time}")).chain((2..).map(|n| format!("backup-{time}-{n}")));
+            let name = format!("backup-{}{}", timestamp(), if self.is_switch() { "" } else { REST });
+            let names = std::iter::once(name.clone()).chain((2..).map(|number| format!("{name}-{number}")));
             let mut free = names.map(|name| directory.join(name)).filter(|path| !config::exists_or_link(path));
             let backup = free.next().expect("there are more numbers than directories");
             fs::rename(&partial, &backup).map(|()| backup)
@@ -612,21 +612,22 @@ impl Plan {
         })
     }
 
-    /// The newest backup of a run that stopped, if it has all that this removes.
+    /// The newest backup of a run that stopped, if it has all that this removes. One with all of the old layout goes
+    /// first, and before the switch only such a one will do.
     fn existing_backup(&self) -> Option<PathBuf> {
         let is_backup = |path: &PathBuf| {
             path.file_name().is_some_and(|name| name != PARTIAL && name.to_string_lossy().starts_with("backup-"))
         };
         let files = fs::read_dir(self.env.parent()?).ok()?;
         let mut backups: Vec<PathBuf> = files.filter_map(|file| Some(file.ok()?.path())).filter(is_backup).collect();
-        backups.sort();
-        backups.into_iter().rev().find(|backup| !self.is_empty() && self.is_in(backup))
+        backups.sort_by_key(|backup| (is_whole(backup), backup.clone()));
+        let fits = |backup: &PathBuf| (is_whole(backup) || !self.is_switch()) && self.is_in(backup);
+        backups.into_iter().rev().find(|backup| !self.is_empty() && fits(backup))
     }
 
     /// Whether `backup` has every file in `domains/` as it is now, and what is in `.env`.
     fn is_in(&self, backup: &Path) -> bool {
-        let same =
-            |own: &Old| config::read_owned(&self.copy_path(backup, own)).is_ok_and(|(bytes, _)| bytes == own.bytes);
+        let same = |own: &Old| config::read_private(&self.copy_path(backup, own)).is_ok_and(|bytes| bytes == own.bytes);
         if !self.own.iter().all(same) {
             return false;
         }
@@ -650,6 +651,11 @@ impl Plan {
             && (self.main.is_none() || without_tokens(rest) == without_tokens(&now.bytes))
             && TOKEN_FIELDS.iter().all(|(_, shared)| is_same(shared) || is_added(shared))
     }
+}
+
+/// Whether this backup has all of the old layout, by its name.
+fn is_whole(backup: &Path) -> bool {
+    backup.file_name().is_some_and(|name| !name.to_string_lossy().contains(REST))
 }
 
 /// Add lines below a title, if there are any.
@@ -895,6 +901,44 @@ mod tests {
         assert_eq!(fs::read_to_string(done.backup.join("domains/a.com.env")).unwrap(), "not a configuration");
         assert_eq!(tree(directory.path()).into_keys().collect::<Vec<_>>(), [".env", "domains.json"].map(PathBuf::from));
         assert_eq!(used(&env, "a.com")[5], "CLOUDFLARE_API_TOKEN=one");
+    }
+
+    #[test]
+    fn a_backup_of_leftovers_is_never_offered_to_restore_the_old_layout() {
+        let (_directory, env) = old_layout(&mixed());
+        let first = migrate(&env);
+        assert!(first.restore.is_some());
+        // An old cmail saves a setting in .env, again after it was cleaned.
+        let leave = || write(&env, &format!("{}DEST_EMAIL=new@example.net\n", fs::read_to_string(&env).unwrap()));
+        leave();
+        let second = migrate(&env);
+        leave();
+        let third = migrate(&env);
+        assert_eq!((second.restore, third.restore), (None, None));
+        assert_eq!(second.backup, third.backup);
+        assert_ne!(first.backup, second.backup);
+        // A run that stops once it has made such a backup.
+        write(&config::domain_path(&env, "b.org").unwrap(), "DEST_EMAIL=old@example.net\n");
+        assert!(plan(&env).unwrap().apply(None, &mut || die("stopped")).is_err());
+        assert_eq!(backups(&env).len(), 3);
+        assert_eq!(migrate(&env).restore, None);
+        assert_eq!(backups(&env).len(), 3);
+        // Nor is it one for the old layout.
+        fs::remove_file(env.with_file_name("domains.json")).unwrap();
+        write(&env, "DEST_EMAIL=new@example.net\n");
+        assert_eq!(plan(&env).unwrap().backup, None);
+    }
+
+    #[test]
+    fn a_shared_token_stays_when_a_leftover_file_cannot_be_read() {
+        let store = r#"{"version": 1, "domains": {"a.com": {"token": "a_com"}, "b.org": {}}}"#;
+        let tokens = "CLOUDFLARE_API_TOKEN=one\nCLOUDFLARE_API_TOKEN__A_COM=one\n";
+        for (body, left) in [("DOMAIN=b.org\n", "CLOUDFLARE_API_TOKEN__A_COM=one\n"), ("not valid", tokens)] {
+            let main = format!("DOMAIN=a.com\n{tokens}");
+            let (_directory, env) = layout(&[(".env", &main), ("domains.json", store), ("domains/b.org.env", body)]);
+            migrate(&env);
+            assert_eq!(fs::read_to_string(&env).unwrap(), left);
+        }
     }
 
     #[test]

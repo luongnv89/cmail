@@ -83,9 +83,16 @@ pub fn migrate(ctx: &Context<'_>, ui: &Ui, default: &Path, dry_run: bool, yes: b
     if let Some(files) = &done.restore {
         let path = |path: &Path| quoted(&path.display().to_string());
         let files: Vec<String> = files.iter().map(|file| path(file)).collect();
-        let directory = path(default.parent().unwrap_or(Path::new("/")));
-        let copies = path(&done.backup.join("."));
-        ui.print(&format!("To go back to cmail 0.8.0, run: rm {} && cp -R {copies} {directory}", files.join(" ")));
+        let mut command = format!("rm {}", files.join(" "));
+        // One by one, because cp -R refuses to copy to a domains/ that is a link.
+        if done.backup.join(".env").exists() {
+            command += &format!(" && cp {} {env}", path(&done.backup.join(".env")), env = path(default));
+        }
+        let own = done.backup.join("domains");
+        if std::fs::read_dir(&own).is_ok_and(|mut files| files.next().is_some()) {
+            command += &format!(" && cp {}/*.env {}", path(&own), path(&default.with_file_name("domains")));
+        }
+        ui.print(&format!("To go back to cmail 0.8.0, run: {command}"));
     }
     Ok(())
 }
