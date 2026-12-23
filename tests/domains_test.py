@@ -971,6 +971,227 @@ class Domains(unittest.TestCase):
                 self.paste(command + f' --destination {OWNER} --addresses hello', out + f' --destination {OWNER} --addresses hello', env=env)
                 self.assertEqual(read()['domains']['example.org']['zone_id'], 'c' * 32)
 
+    def source(self, domain, cf='', sending='', godaddy='', extra=''):
+        """A file to import for a domain, with these tokens."""
+        path = self.home / ('.env-' + domain)
+        self.private(path, config(domain, cf) + f'CF_SENDING_TOKEN={sending}\nGDDY_PAT={godaddy}\n{extra}')
+        return path
+
+    def saved_tokens(self):
+        """What .env has a value for, read as a shell reads it."""
+        lines = [shlex.split(line, comments=True) for line in self.default.read_text().splitlines()]
+        return dict(word.split('=', 1) for words in lines for word in words if not word.endswith('='))
+
+    def everything(self):
+        """Every file under the home directory with its content and mode."""
+        return {str(p): (p.read_bytes(), oct(p.stat().st_mode)) for p in self.home.rglob('*') if p.is_file()}
+
+    def assertUses(self, domain, token):
+        self.tokens()
+        self.assertIn('hello@' + domain, self.cmail('list', '--domain', domain)[0])
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer ' + token)})
+
+    NAMES = {'token': None, 'sending_token': None, 'godaddy_token': None}
+
+    def test_domains_import_matches_a_token_with_the_shared_one(self):
+        for shared, saved, name, set_now in (
+                ('', {'CLOUDFLARE_API_TOKEN': 'token-org'}, None, ['CLOUDFLARE_API_TOKEN']),
+                ('CLOUDFLARE_API_TOKEN=\n', {'CLOUDFLARE_API_TOKEN': 'token-org'}, None, ['CLOUDFLARE_API_TOKEN']),
+                ('CLOUDFLARE_API_TOKEN=token-org\n', {'CLOUDFLARE_API_TOKEN': 'token-org'}, None, []),
+                ('CLOUDFLARE_API_TOKEN=token-com\n',
+                 {'CLOUDFLARE_API_TOKEN': 'token-com', 'CLOUDFLARE_API_TOKEN__EXAMPLE_ORG': 'token-org'}, 'example_org', [])):
+            with self.subTest(shared=shared):
+                path, read = self.records('example.com', '# mine\n' + shared, example_com=self.READY)
+                source = self.source('example.org', 'token-org')
+                # An exported token is not saved anywhere, so it is not compared either.
+                out, err = self.cmail('domains', 'import', '.env-example.org', '--format', 'json',
+                                      env={'CLOUDFLARE_API_TOKEN': 'token-org', 'CF_SENDING_TOKEN': 'token-env'})
+                self.assertEqual(json.loads(out)['data'], {
+                    'imported': [{'domain': 'example.org', 'path': str(path), 'source': source.name, **self.NAMES, 'token': name}],
+                    'new_default': None, 'new_shared_tokens': set_now})
+                self.assertNotIn('token-', out + err)
+                self.assertEqual(self.saved_tokens(), saved)
+                self.assertTrue(self.default.read_text().startswith('# mine\n'))
+                named = {'token': name} if name else {}
+                self.assertEqual(read(), {'version': 1, 'note': 'kept', 'default': 'example.com',
+                                          'domains': {'example.com': self.READY, 'example.org': {**self.READY, **named}}})
+                self.assertMode(self.default, 0o600)
+                self.assertMode(path, 0o600)
+                self.assertUses('example.org', 'token-org')
+                self.assertUses('example.com', saved['CLOUDFLARE_API_TOKEN'])
+        self.assertFalse(self.own.parent.exists())
+
+    def test_domains_import_matches_each_kind_of_token_and_says_which_one_is_used(self):
+        # A token can hold any printable text, and the same text under another key is another token.
+        odd = 'token-\'$(id)\' "\\ #'
+        path, read = self.records(tokens='CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN=token-send\n')
+        self.source('example.org', shlex.quote(odd), 'token-send', 'token-shared')
+        self.source('example.com')
+        out, err = self.cmail('domains', 'import', '.env-example.org', '.env-example.com')
+        self.assertEqual(out, f'Imported example.org: {path}\n'
+                              '  CLOUDFLARE_API_TOKEN: CLOUDFLARE_API_TOKEN__EXAMPLE_ORG, added to .env\n'
+                              '  CF_SENDING_TOKEN: the shared token, the same as in the file\n'
+                              '  GDDY_PAT: now the shared token, for every domain without one of its own\n'
+                              f'Imported example.com: {path}\n'
+                              '  CLOUDFLARE_API_TOKEN: the shared token, because the file has none\n'
+                              '  CF_SENDING_TOKEN: the shared token, because the file has none\n'
+                              '  GDDY_PAT: the shared token, because the file has none\n'
+                              'The default domain is example.org.\n')
+        self.assertIn('The original files are unchanged; they still hold their tokens.', err)
+        self.assertNotRegex(out + err, 'token-|These are copies')
+        self.assertEqual(self.saved_tokens(), {'CLOUDFLARE_API_TOKEN': 'token-shared', 'CF_SENDING_TOKEN': 'token-send',
+                                               'GDDY_PAT': 'token-shared', 'CLOUDFLARE_API_TOKEN__EXAMPLE_ORG': odd})
+        self.assertEqual(read()['domains'], {'example.org': {**self.READY, 'token': 'example_org'}, 'example.com': self.READY})
+        self.assertUses('example.org', odd)
+        self.assertUses('example.com', 'token-shared')
+
+    def test_domains_import_never_takes_a_name_that_is_used(self):
+        tokens = 'CLOUDFLARE_API_TOKEN=token-shared\nCLOUDFLARE_API_TOKEN__EXAMPLE_ORG=token-other\n'
+        # lost.example names a token that .env does not have, in a record that cmail refuses.
+        _, read = self.records(None, tokens, lost_example={'token': 'example_org_2', 'zone_id': 7})
+        self.source('example.org', 'token-org')
+        for name in ('a-b.com', 'a.b.com'):
+            self.source(name, 'token-' + name)
+        self.assertEqual([row['token'] for row in self.domains('import', '.env-example.org', '.env-a-b.com', '.env-a.b.com')['imported']],
+                         ['example_org_3', 'a_b_com', 'a_b_com_2'])
+        key = 'CLOUDFLARE_API_TOKEN'
+        saved = {key: 'token-shared', key + '__EXAMPLE_ORG': 'token-other', key + '__EXAMPLE_ORG_3': 'token-org',
+                 key + '__A_B_COM': 'token-a-b.com', key + '__A_B_COM_2': 'token-a.b.com'}
+        self.assertEqual(self.saved_tokens(), saved)
+        self.assertUses('example.org', 'token-org')
+        # Once the domain is removed, the same token is found under its name again.
+        self.domains('remove', 'example.org', '--yes')
+        env = self.default.read_bytes()
+        self.assertIn('CLOUDFLARE_API_TOKEN: CLOUDFLARE_API_TOKEN__EXAMPLE_ORG_3, which .env has already\n',
+                      self.cmail('domains', 'import', '.env-example.org')[0])
+        self.assertEqual(self.default.read_bytes(), env)
+        self.assertEqual(read()['domains']['example.org']['token'], 'example_org_3')
+
+    def test_domains_import_without_env_creates_it_from_all_files(self):
+        path, read = self.records()
+        self.default.unlink()
+        self.source('example.com')
+        self.source('example.org', 'token-org', 'token-send')
+        data = self.domains('import', '.env-example.com', '.env-example.org')
+        self.assertEqual([{**self.NAMES, **row} for row in data['imported']],
+                         [{'domain': d, 'path': str(path), 'source': '.env-' + d, **self.NAMES} for d in ('example.com', 'example.org')])
+        self.assertEqual((data['new_default'], data['new_shared_tokens']), ('example.com', ['CLOUDFLARE_API_TOKEN', 'CF_SENDING_TOKEN']))
+        self.assertEqual(read()['default'], 'example.com')
+        self.assertTrue(self.default.read_text().startswith('# cmail tokens.'))
+        self.assertMode(self.default, 0o600)
+        # The file for example.com has no token, and that for example.org set the shared one after it.
+        for domain in ('example.com', 'example.org'):
+            self.assertUses(domain, 'token-org')
+
+    def test_domains_import_keeps_the_domain_that_commands_use(self):
+        _, read = self.records(example_com=self.READY)
+        for name in ('example.org', 'example.net'):
+            self.source(name)
+        self.assertEqual(self.domains('import', '.env-example.org', '.env-example.net')['new_default'], 'example.com')
+        self.assertEqual(read()['default'], 'example.com')
+        self.assertIn('hello@example.com', self.cmail('list')[0])
+
+    def test_domains_import_saves_every_setting_of_the_file(self):
+        _, read = self.records()
+        self.private(self.home / 'full', f'DOMAIN=Example.org\nDEST_EMAIL={OWNER}\nADDRESSES="hello, contact"\nNOTIFY_FROM=alerts\n'
+                     f"SAVED_INBOXES='hello@example.org:{OWNER},me@example.net'\nREGISTRAR=godaddy\nGDDY_ENV=ote\n"
+                     f"CF_ZONE_ID={'c' * 32}\nCF_ACCOUNT_ID={'d' * 32}\nDRY_RUN=0\n")
+        # An empty value is kept where a missing one would become hello or prod.
+        self.private(self.home / 'empty', 'DOMAIN=example.net\nDEST_EMAIL=\nADDRESSES=\nNOTIFY_FROM=\nREGISTRAR=\nGDDY_ENV=\nDRY_RUN=\n')
+        self.assertNotIn('DRY_RUN', self.cmail('domains', 'import', 'full', 'empty')[1])
+        self.assertEqual(read()['domains'], {
+            'example.org': {'destination': OWNER, 'addresses': ['hello', 'contact'], 'notify_from': 'alerts',
+                            'saved_inboxes': {'hello@example.org': [OWNER, 'me@example.net']}, 'registrar': 'godaddy',
+                            'godaddy_env': 'ote', 'zone_id': 'c' * 32, 'account_id': 'd' * 32},
+            'example.net': {'addresses': [], 'godaddy_env': ''}})
+
+    def test_domains_import_names_what_it_leaves_out(self):
+        self.records()
+        source = self.source('example.org', extra='DRY_RUN=1\nCF_SENDING_TOKEN__CLIENT=token-client\nGDDY_PAT__B=token-b\nGDDY_PAT__C=\n')
+        source.chmod(0o644)
+        out, err = self.cmail('domains', 'import', '.env-example.org')
+        err = ' '.join(err.split())
+        self.assertIn('.env-example.org has mode 644, so other users may be able to read the tokens in it', err)
+        self.assertIn('.env-example.org has DRY_RUN=1, which is not imported, so example.org is not limited to a preview '
+                      '— to see one first, add --dry-run to a command', err)
+        self.assertIn('not imported from .env-example.org: CF_SENDING_TOKEN__CLIENT, GDDY_PAT__B — if a domain needs a named token', err)
+        self.assertNotIn('token-', out + err)
+        self.assertEqual(self.saved_tokens(), {'CLOUDFLARE_API_TOKEN': 'token-shared'})
+        self.assertIn('requires terminal input', self.cmail('setup', '--domain', 'example.org', code=2)[1])
+
+    def test_domains_import_to_domains_json_takes_all_files_or_none(self):
+        path, _ = self.records(example_com=self.READY)
+        self.private(self.own.with_name('file.example.env'), config('file.example', 'token-file'))
+        self.source('example.org', 'token-org', 'token-send')
+        bad = {'no-domain': ('CLOUDFLARE_API_TOKEN=token-x\n', 3, 'DOMAIN is required'),
+               'syntax': ('DOMAIN=$(id)\n', 3, 'line 1: expansions/commands are not allowed'),
+               'value': ('DOMAIN=example.net\nCF_ZONE_ID=token-value\n', 3, 'CF_ZONE_ID has an invalid value'),
+               'record': (config('Example.com', 'token-x'), 1, f'example.com is already configured in {path}'),
+               'file': (config('file.example', 'token-x'), 1, f"file.example is already configured in {self.own.with_name('file.example.env')}"),
+               'twice': (config('EXAMPLE.org', 'token-x'), 1, '.env-example.org is for example.org too')}
+        for name, (text, code, message) in bad.items():
+            with self.subTest(name=name):
+                self.private(self.home / name, text)
+                before = self.everything()
+                err = self.domains('import', '.env-example.org', name, code=code)
+                self.assertIn(f'nothing was imported — {name}: {message}', err)
+                self.assertNotIn('token-', err)
+                self.assertEqual(self.everything(), before)
+        # The sources stay as they are when everything is imported too.
+        (self.home / '.env-example.org').chmod(0o400)
+        before = self.everything()
+        self.domains('import', '.env-example.org')
+        after = self.everything()
+        self.assertEqual({name for name in after if after[name] != before.get(name)}, {str(path), str(self.default)})
+        self.assertEqual(len(after), len(before))
+
+    def test_domains_import_checks_the_files_again_once_no_program_writes(self):
+        path, read = self.records()
+        self.source('example.org', 'token-org')
+        env = self.default.read_bytes()
+        for place in (path, self.own):
+            with self.subTest(place=place):
+                self.records()
+                with self.lock(path):
+                    waiting = self.start('domains', 'import', '.env-example.org')
+                    time.sleep(0.5)
+                    self.assertIsNone(waiting.poll())
+                    if place == path:
+                        self.records(example_org={'notify_from': 'alerts'})
+                    else:
+                        self.private(place, config('example.org', 'token-file'))
+                    before = path.read_bytes()
+                _, err = self.finish(waiting, code=1)
+                self.assertIn(f'nothing was imported — .env-example.org: example.org is already configured in {place}',
+                              ' '.join(err.split()))
+                self.assertEqual((path.read_bytes(), self.default.read_bytes()), (before, env))
+        # Programs that change the same files at once lose nothing.
+        self.own.unlink()
+        self.records()
+        names = ['a-b.com', 'a.b.com', 'c.example']
+        for name in names:
+            self.source(name, 'token-' + name)
+        with self.lock(path):
+            started = [self.start('domains', 'import', '.env-' + name) for name in names] + [self.start('domains', 'add', 'd.example')]
+            time.sleep(0.5)
+            self.assertEqual([process.poll() for process in started], [None] * len(started))
+        for process in started:
+            self.finish(process)
+        saved, domains = self.saved_tokens(), read()['domains']
+        self.assertEqual(sorted(domains), [*names, 'd.example'])
+        for name in names:
+            self.assertEqual(saved['CLOUDFLARE_API_TOKEN__' + domains[name]['token'].upper()], 'token-' + name)
+
+    def test_domains_import_without_domains_json_only_copies(self):
+        text = config('example.org', 'token-org') + 'DRY_RUN=1\nGDDY_PAT__CLIENT=token-client\n'
+        self.private(self.home / '.env-example.org', text)
+        before = self.default.read_bytes()
+        out, err = self.cmail('domains', 'import', '.env-example.org')
+        self.assertEqual(out, f'Imported example.org: {self.own}\n')
+        self.assertEqual(err.strip(), 'These are copies; the original files are unchanged.')
+        self.assertEqual((self.own.read_text(), self.default.read_bytes()), (text, before))
+        self.assertFalse(self.default.with_name('domains.json').exists())
+
     def test_domains_remove_deletes_only_the_record(self):
         named = {**self.READY, 'token': 'client', 'sending_token': 'both', 'godaddy_token': 'lost', 'later': 'field'}
         tokens = ('CLOUDFLARE_API_TOKEN=token-shared\nCLOUDFLARE_API_TOKEN__CLIENT=token-client\n'
