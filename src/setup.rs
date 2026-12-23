@@ -678,27 +678,42 @@ fn keep_token(
 
 /// Name the token by its `key` in `.env` from now on, and say so if later commands will not use it.
 fn token_is_saved(ctx: &Context<'_>, cf: &mut Cf, token: &str, key: String) {
-    if std::env::var_os(TOKEN).is_some_and(|exported| exported != *token) {
-        ctx.warn(format!(
-            "later commands use the exported {TOKEN} instead of {key} in .env, until you unset the exported one"
-        ));
-    }
+    warn_if_exported(ctx, TOKEN, token, &key);
     cf.set_token_name(TokenName::Key(key));
 }
 
-/// Save the token that [`ensure_token`] or a new answer left `waiting`, if any. The user is asked before it
-/// replaces one that other commands use.
+/// Say so if later commands will not use the `token` saved under `key`, because another value, which can be
+/// empty, is exported as `shared`.
+pub(crate) fn warn_if_exported(ctx: &Context<'_>, shared: &str, token: &str, key: &str) {
+    if std::env::var_os(shared).is_some_and(|exported| exported != *token) {
+        ctx.warn(format!(
+            "later commands use the exported {shared} instead of {key} in .env, until you unset the exported one"
+        ));
+    }
+}
+
+/// Save the token that [`ensure_token`] or a new answer left `waiting`, if any.
 fn save_waiting(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, waiting: Option<String>) -> Result<()> {
     let Some(token) = waiting else { return Ok(()) };
+    let key = save_new_token(ctx, config, TOKEN, &token, TokenChoice::Ask)?;
+    ctx.done(&format!("Cloudflare token saved to .env as {key}"));
+    token_is_saved(ctx, cf, &token, key);
+    Ok(())
+}
+
+/// Save a new token for the domain beside `domains.json`, as [`Config::save_token`] does, and return its key in
+/// `.env`. The user is asked before it replaces one that other commands use, unless `choice` is to keep that.
+pub(crate) fn save_new_token(
+    ctx: &Context<'_>,
+    config: &mut Config,
+    shared: &str,
+    token: &str,
+    mut choice: TokenChoice,
+) -> Result<String> {
     let domain = config.get("DOMAIN").to_string();
-    let mut choice = TokenChoice::Ask;
     loop {
-        match config.save_token(TOKEN, &token, &choice)? {
-            NewToken::Saved { key, .. } => {
-                ctx.done(&format!("Cloudflare token saved to .env as {key}"));
-                token_is_saved(ctx, cf, &token, key);
-                return Ok(());
-            }
+        match config.save_token(shared, token, &choice)? {
+            NewToken::Saved { key, .. } => return Ok(key),
             // Asked again if another program changed what is in use while the question was open.
             NewToken::InUse { key, users } => {
                 let names = shown(&users);

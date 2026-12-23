@@ -214,6 +214,8 @@ pub struct Fixture {
     domain: Option<String>,
     routes: Arc<Mutex<Routes>>,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The token that each request carried, in the same order; empty without one.
+    tokens: Arc<Mutex<Vec<String>>>,
     _environment: MutexGuard<'static, ()>,
 }
 
@@ -273,17 +275,18 @@ impl Fixture {
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::env::set_var("CMAIL_CF_API", &url);
         std::env::set_var("CMAIL_DOH_URL", format!("{url}/dns-query"));
-        let (routes, requests) = (Arc::default(), Arc::default());
+        let (routes, requests, tokens) = (Arc::default(), Arc::default(), Arc::default());
         let fixture = Fixture {
             directory: tempfile::tempdir().unwrap(),
             domain: None,
             routes: Arc::clone(&routes),
             requests: Arc::clone(&requests),
+            tokens: Arc::clone(&tokens),
             _environment: environment,
         };
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                answer(stream.unwrap(), &routes, &requests);
+                answer(stream.unwrap(), &routes, &requests, &tokens);
             }
         });
         fixture
@@ -362,7 +365,8 @@ impl Fixture {
         self.route_raw(request, results.into_iter().map(|result| json!({"success": true, "result": result})));
     }
 
-    /// Like `route_each`, with whole answers instead of Cloudflare results, such as those of public DNS.
+    /// Like `route_each`, with whole answers instead of Cloudflare results, such as those of public DNS or
+    /// [`refused`].
     pub fn route_raw(&self, request: &str, answers: impl IntoIterator<Item = Value>) {
         self.routes.lock().unwrap().insert(request.into(), answers.into_iter().collect());
     }
@@ -372,10 +376,20 @@ impl Fixture {
         self.requests.lock().unwrap().len()
     }
 
+    /// The token that each request to Cloudflare carried, in order. Public DNS gets none.
+    pub fn tokens(&self) -> Vec<String> {
+        self.tokens.lock().unwrap().iter().filter(|token| !token.is_empty()).cloned().collect()
+    }
+
     /// Every request that was not a GET, with its body.
     pub fn writes(&self) -> Vec<(String, Value)> {
         self.requests.lock().unwrap().iter().filter(|(request, _)| !request.starts_with("GET ")).cloned().collect()
     }
+}
+
+/// Cloudflare's answer with this HTTP status and error code, for `route_raw`.
+pub fn refused(status: u16, code: i64) -> Value {
+    json!({"_status": status, "success": false, "errors": [{"code": code, "message": "refused"}]})
 }
 
 /// Write a file that cmail accepts, as another program would.
@@ -385,12 +399,17 @@ pub fn write_private(path: &Path, body: &[u8]) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn answer(stream: TcpStream, routes: &Mutex<Routes>, requests: &Mutex<Vec<(String, Value)>>) {
+fn answer(
+    stream: TcpStream,
+    routes: &Mutex<Routes>,
+    requests: &Mutex<Vec<(String, Value)>>,
+    tokens: &Mutex<Vec<String>>,
+) {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
     let request = first.split(' ').take(2).collect::<Vec<_>>().join(" ");
-    let mut length = 0;
+    let (mut length, mut token) = (0, String::new());
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).unwrap();
@@ -400,6 +419,8 @@ fn answer(stream: TcpStream, routes: &Mutex<Routes>, requests: &Mutex<Vec<(Strin
         if let Some((name, value)) = header.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse().unwrap();
+            } else if name.eq_ignore_ascii_case("authorization") {
+                token = value.trim().trim_start_matches("Bearer ").into();
             }
         }
     }
@@ -409,11 +430,12 @@ fn answer(stream: TcpStream, routes: &Mutex<Routes>, requests: &Mutex<Vec<(Strin
         0 | 1 => answers.front().cloned(),
         _ => answers.pop_front(),
     });
+    tokens.lock().unwrap().push(token);
     requests.lock().unwrap().push((request, serde_json::from_slice(&body).unwrap_or(Value::Null)));
     let (status, text) = match found {
-        Some(response) => ("200 OK", response.to_string()),
-        None => ("500 Internal Server Error", "unexpected request".to_string()),
+        Some(response) => (response["_status"].as_u64().unwrap_or(200), response.to_string()),
+        None => (500, "unexpected request".to_string()),
     };
-    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len());
+    let head = format!("HTTP/1.1 {status} Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len());
     reader.get_mut().write_all(format!("{head}{text}").as_bytes()).unwrap();
 }

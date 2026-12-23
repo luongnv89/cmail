@@ -54,6 +54,14 @@ pub struct ApiError {
     pub detail: String,
 }
 
+impl ApiError {
+    /// Whether another token, or more access for this one, may fix a refused Email Sending call. Neither helps
+    /// when the account may not send at all: not entitled (10105), or sending disabled or paused (10203, 10207).
+    pub(crate) fn token_may_fix(&self) -> bool {
+        matches!(self.status, 401 | 403) && !self.codes.iter().any(|code| matches!(code, 10105 | 10203 | 10207))
+    }
+}
+
 /// Why a call produced no answer: Cloudflare said no, or the request never completed
 /// (the `ureq` transport error kind; for a write, its outcome is unknown).
 #[derive(Debug)]
@@ -85,6 +93,12 @@ fn base_url() -> Result<String> {
             }
         }
     }
+}
+
+/// Stop with the status and redacted detail of a failed call that was already explained.
+pub(crate) fn stop<T>(method: &str, path: &str, error: ApiError) -> Result<T> {
+    let ApiError { status, detail, .. } = error;
+    die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"))
 }
 
 /// jq truthiness: everything except null and false.
@@ -464,8 +478,7 @@ impl Cf {
     /// Print the hint for a failed call and stop with its status and redacted detail.
     pub fn fail<T>(&self, ctx: &Context<'_>, method: &str, path: &str, error: ApiError) -> Result<T> {
         self.explain(ctx, method, path, &error);
-        let ApiError { status, detail, .. } = error;
-        die(format!("Cloudflare API error: {method} {path} (HTTP {status}): {detail}"))
+        stop(method, path, error)
     }
 
     /// Print the hint for a failed call, for a caller that can go on after it.
@@ -919,6 +932,20 @@ mod tests {
         assert!(sending_hint(429, &[10004], "x", "cmail").starts_with("Cloudflare sending limit reached"));
         assert!(sending_hint(503, &[10100], "x", "cmail").starts_with("Cloudflare service error"));
         assert!(!sending_hint(429, &[], "x", "cmail").contains("cmail setup"));
+    }
+
+    #[test]
+    fn a_token_may_fix_a_refusal_unless_the_account_may_not_send() {
+        let may_fix =
+            |status, codes: &[i64]| ApiError { status, codes: codes.to_vec(), detail: String::new() }.token_may_fix();
+        for (status, codes) in [(401, &[10101][..]), (401, &[10103]), (403, &[10102]), (403, &[10777]), (403, &[])] {
+            assert!(may_fix(status, codes), "{status} {codes:?}");
+        }
+        for (status, codes) in
+            [(403, &[10105][..]), (403, &[10203]), (403, &[10207]), (403, &[10102, 10105]), (429, &[10102]), (500, &[])]
+        {
+            assert!(!may_fix(status, codes), "{status} {codes:?}");
+        }
     }
 
     #[test]

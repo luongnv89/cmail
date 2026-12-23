@@ -2267,6 +2267,117 @@ class Domains(unittest.TestCase):
         self.paste('cmail --domain other.org config set CF_SENDING_TOKEN --stdin', err, stdin='token-send\n')
         self.assertEqual(self.default.read_text(), "CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN__CLIENT='token-send'\n")
 
+    LACKS_ACCESS = {'_status': 403, 'success': False, 'errors': [{'code': 10102, 'message': 'no permission'}]}
+    ENABLED = {'success': True, 'result': [{'tag': 't1', 'name': 'example.org', 'enabled': True}]}
+    ENABLE = ('sending', 'enable', '--domain', 'example.org')
+
+    def shared_sending(self, *lists):
+        """The split layout where two domains use one sending token and each list of example.org's subdomains gives the
+        next answer; a way to read a record."""
+        record = self.two_domains(self.default, **self.READY, zone_id='c' * 32)
+        self.private(self.default, 'CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN=send-shared\n')
+        self.answer(**{self.SENDING_LIST: {'_sequence': lists}})
+        return record
+
+    def configured(self):
+        """The files beside the default one, and what they hold."""
+        return {path.name: path.read_bytes() for path in self.default.parent.iterdir()}
+
+    def sending_tokens(self):
+        """The credentials that the sending requests since the last call carried, in order."""
+        lines = [line.split() for line in self.auth.read_text().splitlines()] if self.auth.exists() else []
+        self.auth.unlink(missing_ok=True)
+        return [token for _, path, token in lines if '/email/sending/' in path]
+
+    def test_sending_enable_uses_the_shared_token_without_asking_for_one(self):
+        self.shared_sending(self.ENABLED)
+        before = self.configured()
+        out, err = self.typed(*self.ENABLE, text='\x04')  # which ends the input of a question
+        self.assertEqual(out, 'sending already enabled for example.org\n')
+        for question in ('paste Cloudflare sending token', 'What do you want to do?', 'replace CF_SENDING_TOKEN'):
+            self.assertNotIn(question, err)
+        self.assertEqual(self.sending_tokens(), [FixtureServer.auth_hash('Bearer send-shared')])
+        self.assertEqual(self.configured(), before)
+
+    def test_a_refused_sending_token_can_be_widened_or_replaced_for_one_domain(self):
+        shared, new = (FixtureServer.auth_hash('Bearer send-' + name) for name in ('shared', 'new'))
+        lacks, enabled = self.LACKS_ACCESS, self.ENABLED
+        record = self.shared_sending(lacks, lacks, enabled, lacks, enabled)
+        before = self.configured()
+        # Without an answer nothing changes.
+        _, err = self.typed(*self.ENABLE, code=1)
+        for text in ('1) Check again, once the token has access to example.org\n', '2) Use another token for example.org only\n',
+                     'Cloudflare refused CF_SENDING_TOKEN for example.org. What do you want to do? [1-2]',
+                     'to give CF_SENDING_TOKEN access to example.org, edit the token at https://dash.cloudflare.com/profile/api-tokens',
+                     'nothing was changed at Cloudflare — run cmail --domain example.org sending enable in an interactive terminal'):
+            self.assertIn(text, err)
+        self.assertNamesTheDomain(err)
+        # Check again, once the same token has access.
+        self.sending_tokens()
+        out, _ = self.typed(*self.ENABLE, text='1\n')
+        self.assertIn('sending already enabled for example.org', out)
+        self.assertEqual((self.sending_tokens(), self.configured()), ([shared, shared], before))
+        # Another token, which is only for this domain.
+        out, err = self.typed(*self.ENABLE, text='2\nsend-new\n\x04')
+        self.assertIn('sending already enabled for example.org', out)
+        self.assertNotIn('send-new', out + err)
+        self.assertNotIn('replace CF_SENDING_TOKEN', err)
+        self.assertEqual(self.sending_tokens(), [shared, new, new])
+        self.assertEqual(record('example.org')['sending_token'], 'example_org')
+        self.assertNotIn('sending_token', record('other.org'))
+        self.assertEqual(self.default.read_text(), 'CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN=send-shared\n'
+                                                   "CF_SENDING_TOKEN__EXAMPLE_ORG='send-new'\n")
+
+    def test_a_pasted_sending_token_replaces_the_shared_one_only_after_a_yes(self):
+        # The exported empty value hides the saved token, so that sending enable asks for one.
+        for answer, shared, own in (('n', 'send-shared', 'send-new'), ('', 'send-shared', 'send-new'), ('y', 'send-new', None)):
+            with self.subTest(answer=answer):
+                record = self.shared_sending(self.ENABLED)
+                _, err = self.typed(*self.ENABLE, text=f'send-new\n{answer}\n', env={'CF_SENDING_TOKEN': ''})
+                self.assertIn('replace CF_SENDING_TOKEN with the new token? 2 domains use it: example.org, other.org. '
+                              'The new token needs access to each of them. '
+                              'No keeps that token and saves the new one for example.org only', err)
+                self.assertIn('later commands use the exported CF_SENDING_TOKEN instead of', ' '.join(err.split()))
+                self.assertEqual(record('example.org').get('sending_token'), 'example_org' if own else None)
+                saved = self.default.read_text().replace("'", '')
+                self.assertIn(f'CF_SENDING_TOKEN={shared}\n', saved)
+                self.assertEqual(f'CF_SENDING_TOKEN__EXAMPLE_ORG={own}\n' in saved, own is not None)
+
+    def test_a_refused_new_sending_token_is_not_saved(self):
+        self.shared_sending(self.LACKS_ACCESS)
+        before = self.configured()
+        _, err = self.typed(*self.ENABLE, text='2\nsend-bad\n\n', code=1)
+        self.assertIn('no other token was given, so nothing was changed at Cloudflare', err)
+        self.assertNotIn('send-bad', err)
+        self.assertEqual(self.configured(), before)
+
+    def test_notify_never_uses_the_named_sending_token_of_another_domain(self):
+        zones = {'example.com': 'a' * 32, 'example.org': 'c' * 32}
+        for domain, zone in zones.items():
+            enabled = {'success': True, 'result': [{'tag': 't1', 'name': domain, 'enabled': True}]}
+            sent = {'message_id': 'm1', 'delivered': [OWNER], 'permanent_bounces': [], 'queued': [], 'suppressed_recipients': []}
+            self.answer(**{f'/zones/{zone}/email/sending/subdomains?per_page=50&page=1': enabled,
+                           f"POST /accounts/{chr(ord(zone[0]) + 1) * 32}/email/sending/send": {'success': True, 'result': sent}})
+        main, com, org = 'CLOUDFLARE_API_TOKEN=token-shared\n', 'CF_SENDING_TOKEN__COM=send-com\n', 'CF_SENDING_TOKEN__ORG=send-org\n'
+        ready = {domain: {**self.READY, 'zone_id': zone} for domain, zone in zones.items()}
+        def configure(tokens, **names):
+            named = {'example_' + end: {**ready['example.' + end], **({'sending_token': name} if name else {})} for end, name in names.items()}
+            self.records(tokens=main + tokens, **named)
+            self.sending_tokens()
+        configure('CF_SENDING_TOKEN=send-shared\n' + com + org, com='com', org='org')
+        for domain in zones:
+            with self.subTest(domain=domain):
+                self.assertIn('sent (message_id m1)', self.cmail('notify', 'done', '--domain', domain)[0])
+                token = FixtureServer.auth_hash('Bearer send-' + domain.split('.')[1])
+                self.assertEqual(set(self.sending_tokens()), {token})
+        # Without a token of its own, or with one that is missing, nothing is sent.
+        for tokens, name, problem in ((com, None, 'CF_SENDING_TOKEN is not set'),
+                                      ('CF_SENDING_TOKEN=send-shared\n' + com, 'org', 'CF_SENDING_TOKEN__ORG is not set in .env')):
+            with self.subTest(problem=problem):
+                configure(tokens, com='com', org=name)
+                self.assertIn(problem, ' '.join(self.cmail('notify', 'done', '--domain', 'example.org', code=3)[1].split()))
+                self.assertEqual(self.sending_tokens(), [])
+
     def test_a_setup_preview_for_an_unconfigured_domain_says_to_add_it_before_the_account(self):
         forbidden = {'_status': 403, 'success': False, 'errors': [{'code': 9109, 'message': 'forbidden'}]}
         self.unconfigured(**{'/zones?name=example.org': {'success': True, 'result': []}, '/accounts': forbidden})
