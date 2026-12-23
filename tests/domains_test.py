@@ -2223,12 +2223,13 @@ class Domains(unittest.TestCase):
         self.private(self.default, f'CLOUDFLARE_API_TOKEN=token-shared\nCF_SENDING_TOKEN={sending}\n')
         self.answer(**answers)
 
-    def add_example_org(self, text, code=0):
-        """Run the setup that `text` must suggest instead of a config set, which would be refused."""
+    def add_example_org(self, text, code=0, then='hello'):
+        """Run the setup that `text` must suggest instead of a config set, which would be refused; `then` is typed
+        after the inbox."""
         self.assertNotIn('config set', text)
         self.assertIn('is not in domains.json', ' '.join(text.split()))
         self.assertIn('cmail --domain example.org setup first', ' '.join(text.split()))
-        out, err = self.typed('--domain', 'example.org', 'setup', text=OWNER + '\nhello\n', code=code)
+        out, err = self.typed('--domain', 'example.org', 'setup', text=f'{OWNER}\n{then}\n', code=code)
         self.assertIn('example.org', json.loads(self.default.with_name('domains.json').read_text())['domains'])
         return out + err
 
@@ -2271,14 +2272,158 @@ class Domains(unittest.TestCase):
         self.unconfigured(**{'/zones?name=example.org': {'success': True, 'result': []}, '/accounts': forbidden})
         preview = ('setup', '--dry-run', '--domain', 'example.org', '--destination', OWNER, '--addresses', 'hello')
         out, err = self.cmail(*preview, code=1)
-        # The real setup adds the domain, stops at the same answer, and its command works.
-        shown = self.add_example_org(out + err, code=1)
+        # The real setup adds the domain, stops at the same answer once told to create the zone, and its command works.
+        shown = self.add_example_org(out + err, code=1, then='1')
+        self.assertIn('Cloudflare did not list the accounts with CLOUDFLARE_API_TOKEN. Its Account Resources must include', shown)
         command = 'cmail --domain example.org config set CF_ACCOUNT_ID <32-character account ID>\n'
         self.assertIn(command, shown)
         self.assertIn(command, ''.join(self.cmail(*preview, code=1)))
         self.cmail(*shlex.split(command.replace('<32-character account ID>', 'd' * 32))[1:])
         saved = json.loads(self.default.with_name('domains.json').read_text())['domains']['example.org']
         self.assertEqual(saved['account_id'], 'd' * 32)
+
+    NO_ZONE = {'success': True, 'result': []}
+    FORBIDDEN = {'_status': 403, 'success': False, 'errors': [{'code': 9109, 'message': 'forbidden'}]}
+    SETUP = ('setup', '--domain', 'example.org')
+    CHOICES = ('add the domain to Cloudflare, check again after giving the token access to it, or use another token for it')
+
+    def looked_up(self, *lookups, **example):
+        """The split layout where each lookup of the zone of example.org gives the next answer; a way to read a record."""
+        record = self.two_domains(self.default, **{'destination': OWNER, 'addresses': ['hello'], **example})
+        self.fixtures['/accounts'] = {'success': True, 'result': [{'id': 'd' * 32}]}
+        self.fixtures['POST /zones'] = {'success': True, 'result': {'id': 'c' * 32}}
+        self.answer(**{'/zones?name=example.org': {'_sequence': lookups}})
+        return record
+
+    def test_setup_uses_the_shared_token_without_asking_for_one(self):
+        self.two_domains(self.default, destination=OWNER, addresses=['hello'])
+        before = self.default.read_bytes()
+        _, err = self.typed(*self.SETUP)
+        self.assertNotIn('paste Cloudflare API token', err)
+        self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-shared')})
+        self.assertEqual(self.default.read_bytes(), before)
+
+    def test_setup_offers_three_choices_when_the_token_cannot_see_the_domain(self):
+        found = self.fixtures['/zones?name=example.org']
+        shared, new = (FixtureServer.auth_hash('Bearer token-' + name) for name in ('shared', 'new'))
+        record = self.looked_up(self.NO_ZONE, self.FORBIDDEN, found, self.NO_ZONE, found, self.NO_ZONE)
+        before = self.default.read_bytes()
+        created = lambda: self.calls.read_text().count('POST /zones \n')
+        # Without an answer nothing is created.
+        _, err = self.typed(*self.SETUP, text='\n', code=1)
+        for text in ('1) Add example.org to Cloudflare\n', '2) Check again, after giving the token access to example.org\n',
+                     '3) Use another token for example.org\n', 'nothing was created at Cloudflare', self.CHOICES):
+            self.assertIn(text, err)
+        self.assertNamesTheDomain(err)
+        self.assertNotIn('zone_id', record('example.org'))
+        # Check again. A token that may not read zones cannot see the domain either.
+        _, err = self.typed(*self.SETUP, text='2\n')
+        self.assertIn('grant Zone > Zone > Read', err)
+        self.assertIn('Cloudflare refused this request with CLOUDFLARE_API_TOKEN\n', err)
+        self.assertEqual((self.tokens(), self.default.read_bytes(), created()), ({shared}, before, 0))
+        # Another token, which is only for this domain.
+        _, err = self.typed(*self.SETUP, text='3\ntoken-new\nn\n')
+        self.assertNotIn('token-new', err)
+        self.assertEqual((self.tokens(), created()), ({shared, new}, 0))
+        self.assertEqual(record('example.org')['token'], 'example_org')
+        self.assertUsesTokens(new, shared)
+        # Add the domain.
+        self.typed(*self.SETUP, text='1\n')
+        self.assertEqual((self.tokens(), created()), ({new}, 1))
+
+    def assertUsesTokens(self, example, other):
+        """The tokens that later commands send for example.org and for the other domain."""
+        self.tokens()
+        self.cmail('list', '--domain', 'example.org')
+        self.assertEqual(self.tokens(), {example})
+        self.cmail('status', '--domain', 'other.org', code=1)  # Cloudflare has nothing for it here
+        self.assertEqual(self.tokens(), {other})
+
+    def test_a_new_token_replaces_the_shared_one_only_after_a_yes(self):
+        found = self.fixtures['/zones?name=example.org']
+        shared, new = (FixtureServer.auth_hash('Bearer token-' + name) for name in ('shared', 'new'))
+        answers = (('n', shared), ('', shared), ('y', new))
+        lookups = [self.NO_ZONE, found] * len(answers)
+        for answer, other in answers:
+            with self.subTest(answer=answer):
+                record = self.looked_up(*lookups)
+                _, err = self.typed(*self.SETUP, text=f'3\ntoken-new\n{answer}\n')
+                self.assertIn('replace CLOUDFLARE_API_TOKEN with the new token? 2 domains use it: example.org, other.org. '
+                              'The new token needs access to each of them. '
+                              'No keeps that token and saves the new one for example.org only', err)
+                self.assertEqual(record('example.org').get('token'), None if other == new else 'example_org')
+                self.assertUsesTokens(new, other)
+
+    def test_a_rejected_new_token_leaves_the_saved_ones_alone(self):
+        record = self.looked_up(self.NO_ZONE)
+        active = self.fixtures['/user/tokens/verify']
+        rejected = {'_status': 401, 'success': False, 'errors': [{'code': 1000, 'message': 'Invalid API Token'}]}
+        self.answer(**{'/user/tokens/verify': {'_sequence': [active, rejected]}})
+        before = self.default.read_bytes()
+        _, err = self.typed(*self.SETUP, text='3\ntoken-new\n', code=1)
+        self.assertIn('token rejected: the new token is not saved, and the tokens in .env stay as they are. '
+                      'Run cmail --domain example.org setup again with an active API token', err)
+        self.assertNotIn('replace CLOUDFLARE_API_TOKEN', err)
+        self.assertNotIn('token-new', err)
+        self.assertNamesTheDomain(err)
+        self.assertEqual((self.default.read_bytes(), record('example.org').get('token')), (before, None))
+
+    def test_an_exported_token_never_replaces_a_saved_one(self):
+        exported = {'CLOUDFLARE_API_TOKEN': 'token-env'}
+        for example, tokens in (({}, 'CLOUDFLARE_API_TOKEN=token-shared\n'),
+                                ({'token': 'client'}, 'CLOUDFLARE_API_TOKEN=token-shared\nCLOUDFLARE_API_TOKEN__CLIENT=token-client\n'),
+                                ({'token': 'client'}, 'CLOUDFLARE_API_TOKEN=token-shared\n')):
+            with self.subTest(tokens=tokens, example=example):
+                record = self.two_domains(self.default, destination=OWNER, addresses=['hello'], **example)
+                self.private(self.default, tokens)
+                self.tokens()
+                _, err = self.typed(*self.SETUP, env=exported)
+                self.assertIn('This run uses the exported CLOUDFLARE_API_TOKEN. It is not saved', err)
+                self.assertNotIn('saved to .env', err)
+                self.assertEqual(self.tokens(), {FixtureServer.auth_hash('Bearer token-env')})
+                self.assertEqual(self.default.read_text(), tokens)
+                self.assertEqual(record('example.org').get('token'), example.get('token'))
+
+    def test_a_refused_step_of_setup_names_the_token_and_the_permission(self):
+        zone, account = '/zones/' + 'c' * 32, '/accounts/' + 'd' * 32
+        steps = ((zone + '/email/routing', 'Zone > Zone Settings > Edit'),
+                 (zone + '/email/routing/rules?per_page=50&page=1', 'Zone > Email Routing Rules > Edit'),
+                 (account + '/email/routing/addresses?per_page=50&page=1', 'Account > Email Routing Addresses > Edit'))
+        named = 'CLOUDFLARE_API_TOKEN__CLIENT'
+        def single():
+            self.default.with_name('domains.json').unlink()
+            self.private(self.default, config('example.org', 'token-org'))
+        def split(**example):
+            self.two_domains(self.default, destination=OWNER, addresses=['hello'], **example)
+            self.private(self.default, f'CLOUDFLARE_API_TOKEN=token-shared\n{named}=token-client\n')
+        for path, permission in steps:
+            for prepare, env, name in ((split, {}, 'CLOUDFLARE_API_TOKEN'), (lambda: split(token='client'), {}, named),
+                                       (split, {'CLOUDFLARE_API_TOKEN': 'token-env'}, 'the exported CLOUDFLARE_API_TOKEN'),
+                                       (single, {}, 'CLOUDFLARE_API_TOKEN')):
+                with self.subTest(path=path, name=name):
+                    prepare()
+                    self.responses.write_text(json.dumps({**self.fixtures, path: self.FORBIDDEN}))
+                    _, err = self.typed(*self.SETUP, env=env, code=1)
+                    self.assertIn(permission, err)
+                    self.assertIn(f'Cloudflare refused this request with {name}\n', err)
+                    self.assertNotRegex(err, 'token-(shared|client|env|org)')
+
+    def test_setup_without_a_terminal_changes_nothing_and_explains_the_choices(self):
+        self.looked_up(self.NO_ZONE)
+        for layout in ('split', 'fresh'):
+            with self.subTest(layout=layout):
+                if layout == 'fresh':
+                    self.default.with_name('domains.json').unlink()
+                before = self.everything()
+                out, err = self.cmail(*self.SETUP, code=2)
+                self.assertEqual(out, '')
+                for text in ('setup requires terminal input; nothing was created', self.CHOICES, 'setup --dry-run'):
+                    self.assertIn(text, ' '.join(err.split()))
+                self.assertEqual(self.everything(), before)
+        self.assertFalse(self.calls.exists())
+        # A single file has no such question.
+        self.private(self.default, config('example.org', 'token-org'))
+        self.assertNotIn(self.CHOICES, self.cmail('setup', code=2)[1])
 
     LIMITED = {'_status': 429, 'success': False, 'errors': [{'code': 971}]}
 
