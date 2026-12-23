@@ -207,6 +207,27 @@ pub(super) fn shown_path(path: &str, home: &str) -> String {
     }
 }
 
+/// [`style::wrap`] without leading spaces, for a line whose spans keep their roles.
+fn wrap_line(line: &Line, max: usize) -> Vec<Line> {
+    let text: String = line.iter().map(|s| s.text.as_str()).collect();
+    // Wrapping only leaves out spaces, so each character it keeps is the next such one of the line.
+    let mut chars = line.iter().flat_map(|s| s.text.chars().map(|ch| (s.role, ch)));
+    let mut role_of = |kept: char| chars.find(|(_, ch)| *ch == kept).map_or(Role::Text, |(role, _)| role);
+    let mut lines = Vec::new();
+    for part in style::wrap(text.trim_start(), max) {
+        let mut spans = Line::new();
+        for ch in part.chars() {
+            let role = role_of(ch);
+            match spans.last_mut() {
+                Some(last) if last.role == role => last.text.push(ch),
+                _ => spans.push(span(role, ch)),
+            }
+        }
+        lines.push(spans);
+    }
+    lines
+}
+
 fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
     let room = style::room(mode);
     // Too narrow for two columns: each key on its own line, its value indented below.
@@ -220,10 +241,10 @@ fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
                 line.extend(value.iter().cloned());
                 lines.push(line);
             } else {
-                let text: String = value.iter().map(|s| s.text.as_str()).collect();
-                let role = value.last().map_or(Role::Text, |s| s.role);
-                for part in style::wrap(text.trim_start(), room.saturating_sub(2)) {
-                    lines.push(vec![span(Role::Text, "  "), span(role, part)]);
+                for part in wrap_line(value, room.saturating_sub(2)) {
+                    let mut line = vec![span(Role::Text, "  ")];
+                    line.extend(part);
+                    lines.push(line);
                 }
             }
         }
@@ -407,5 +428,20 @@ mod tests {
                 assert!(out.contains(key), "{w} {key}\n{out}");
             }
         }
+    }
+
+    #[test]
+    fn a_wrapped_value_keeps_the_role_of_each_part() {
+        let shown = |tier| {
+            let m = Mode { styled: true, tier, glyphs: Glyphs::Unicode, width: 24 };
+            let mut cell = setting_cell(&m, "CF_SENDING_TOKEN", "set", true);
+            cell.push(span(Role::Dim, ", CF_SENDING_TOKEN__CLIENT"));
+            render_show(&m, &[vec![vec![span(Role::Title, "CF_SENDING_TOKEN")], cell]], "c.env")
+        };
+        let plain = "  ● set,\n  CF_SENDING_TOKEN__CLIE\n  NT\n";
+        assert!(shown(Tier::None).contains(plain), "{}", shown(Tier::None));
+        let dim = |text: &str| format!("  \x1b[2m{text}\x1b[0m\n");
+        let colored = format!("  \x1b[92m●\x1b[0m set\x1b[2m,\x1b[0m\n{}{}", dim("CF_SENDING_TOKEN__CLIE"), dim("NT"));
+        assert!(shown(Tier::C16).contains(&colored), "{:?}", shown(Tier::C16));
     }
 }
