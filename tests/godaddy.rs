@@ -25,6 +25,7 @@ const NAMESERVERS: &str = "confirm: apply nameserver change";
 /// nothing else on it.
 const GDDY: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.log"
+printf '%s\n' "$GDDY_PAT" >> "$0.pats"
 case "$1 $2" in
   'auth status') echo '{"data":[]}' ;;
   'domain list') echo '{"data":[{"domain":"owned.example"}]}' ;;
@@ -86,6 +87,23 @@ impl GoDaddy {
     fn calls(&self) -> Vec<String> {
         let log = std::fs::read_to_string(self.gddy().with_extension("log")).unwrap_or_default();
         log.lines().map(|line| line.split(" --timeout ").next().unwrap().to_string()).collect()
+    }
+
+    /// The token that each `gddy` command so far got, empty for none.
+    fn tokens(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(self.gddy().with_extension("pats")).unwrap_or_default();
+        log.lines().map(str::to_string).collect()
+    }
+
+    /// Every `gddy` command so far got this environment, if it takes one, and this token.
+    fn assert_account(&self, env: &str, token: &str) {
+        let (calls, tokens) = (self.calls(), self.tokens());
+        let with_env = calls.iter().filter(|call| call.contains("--env ")).collect::<Vec<_>>();
+        assert!(
+            !with_env.is_empty() && with_env.iter().all(|call| call.contains(&format!("--env {env}"))),
+            "{calls:?}"
+        );
+        assert!(tokens.len() == calls.len() && tokens.iter().all(|sent| sent == token), "{tokens:?}");
     }
 }
 
@@ -162,6 +180,82 @@ fn a_bought_domain_is_saved_with_the_answers_held_until_then() {
         let record = json!({"destination": "owner@example.net", "registrar": "godaddy"});
         assert_eq!(saved, json!({"version": 1, "default": "new.example", "domains": {"new.example": record}}));
     }
+}
+
+const SHARED: &str = "CLOUDFLARE_API_TOKEN=synthetic-token\nGDDY_PAT=shared-pat\nGDDY_PAT__OWN=own-pat\n";
+
+/// Everything for owned.example, chosen in `ote` with this GoDaddy token, as the desktop app gives it.
+fn chosen_with(token: &str) -> Overrides {
+    Overrides {
+        domain: Some("owned.example".into()),
+        destination: Some("owner@example.net".into()),
+        registrar: Some("godaddy".into()),
+        godaddy_env: Some("ote".into()),
+        godaddy_pat: Some(token.into()),
+        ..Overrides::default()
+    }
+}
+
+#[test]
+fn a_run_uses_the_token_a_domain_was_chosen_with_and_leaves_the_shared_one_as_it_is() {
+    let shared = r#"{"version": 1, "domains": {"other.example": {}}}"#;
+    let own = r#"{"version": 1, "domains": {"owned.example": {"godaddy_env": "prod", "godaddy_token": "own"}}}"#;
+    // A domain with a token of its own keeps its environment as well.
+    for (domains, env) in [(shared, "ote"), (own, "prod")] {
+        for token in ["", "chosen-pat"] {
+            let files = [(".env", SHARED), ("domains.json", domains)];
+            let godaddy = GoDaddy::in_fixture(Fixture::of_files(&files), "owned.example");
+            let prompts = Scripted::new([Answer::Yes]);
+            let setup = Setup::load(godaddy.fixture.env_path(), chosen_with(token)).unwrap();
+            setup.run_in(&Context::new(&prompts)).unwrap();
+            prompts.transcript(); // the nameserver question was answered
+            godaddy.assert_account("ote", token);
+            let files = godaddy.fixture.files();
+            assert_eq!(files[".env"], SHARED, "{env} {token:?}");
+            let saved: Value = serde_json::from_str(&files["domains.json"]).unwrap();
+            assert_eq!(saved["domains"]["owned.example"]["godaddy_env"], env, "{token:?}");
+        }
+    }
+}
+
+#[test]
+fn a_single_file_is_saved_with_the_token_its_domain_was_chosen_with() {
+    for token in ["", "chosen-pat"] {
+        let godaddy = GoDaddy::new(&format!("{CONFIG}GDDY_PAT=file-pat\n"), "owned.example");
+        let setup = Setup::load(godaddy.fixture.config_path(), chosen_with(token)).unwrap();
+        setup.run_in(&Context::new(&Scripted::new([Answer::Yes]))).unwrap();
+        godaddy.assert_account("ote", token);
+        assert_eq!(godaddy.fixture.saved("GDDY_PAT"), token);
+    }
+}
+
+#[test]
+fn a_first_domain_leaves_a_shared_token_that_is_already_there() {
+    for token in ["", "chosen-pat"] {
+        let godaddy = GoDaddy::in_fixture(Fixture::of_files(&[(".env", SHARED)]), "owned.example");
+        let setup = Setup::load(godaddy.fixture.env_path(), chosen_with(token)).unwrap().at_default(true);
+        setup.run_in(&Context::new(&Scripted::new([Answer::Yes]))).unwrap();
+        godaddy.assert_account("ote", token);
+        let files = godaddy.fixture.files();
+        assert_eq!(files[".env"], SHARED, "{token:?}");
+        assert!(files["domains.json"].contains(r#""godaddy_env": "ote""#), "{files:?}");
+    }
+}
+
+#[test]
+fn a_domain_picked_during_setup_is_set_up_with_the_same_account() {
+    const REPLACED: &str = "CLOUDFLARE_API_TOKEN=synthetic-token\nGDDY_PAT=replaced-pat\n";
+    let files = [(".env", SHARED), ("domains.json", r#"{"version": 1}"#)];
+    let godaddy = GoDaddy::in_fixture(Fixture::of_files(&files), "owned.example");
+    // Another program replaces the token while setup asks for the domain.
+    let env = godaddy.fixture.env_path();
+    let prompts = Scripted::new([Answer::Typed("owned.example"), Answer::Yes])
+        .before("ask: domain to use", move || std::fs::write(&env, REPLACED).unwrap());
+    let given = Overrides { domain: None, godaddy_pat: None, ..chosen_with("") };
+    Setup::load(godaddy.fixture.env_path(), given).unwrap().run_in(&Context::new(&prompts)).unwrap();
+    assert!(prompts.transcript().contains(&NAMESERVERS.to_string()));
+    godaddy.assert_account("ote", "shared-pat");
+    assert_eq!(godaddy.fixture.files()[".env"], REPLACED);
 }
 
 #[test]

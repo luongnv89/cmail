@@ -312,9 +312,9 @@ pub struct Overrides {
     pub registrar: Option<String>,
     /// A Cloudflare API token held only in memory until setup has checked and saved it.
     pub token: Option<String>,
-    /// The GoDaddy environment and token of the file a domain was chosen from, carried into the
-    /// setup run so it uses the same ones; an empty token clears the target file's, mirroring a
-    /// chosen file that holds none.
+    /// The GoDaddy environment and token a domain was chosen with, so the setup run uses the same ones.
+    /// A single file is saved with both, an empty token included. A token that is shared, or named for the
+    /// domain, is never changed by them.
     pub godaddy_env: Option<String>,
     pub godaddy_pat: Option<String>,
 }
@@ -801,8 +801,8 @@ impl Config {
             }
         }
         // The GoDaddy pair travels together, so the run uses exactly the environment and token the
-        // domain was chosen with: an empty token override clears the target file's, mirroring a
-        // chosen file that holds none.
+        // domain was chosen with: an empty token override hides a saved one, because the domain was
+        // chosen without a token.
         if let Some(env) = overrides.godaddy_env.as_ref().filter(|v| !v.is_empty()) {
             config.put("GDDY_ENV", env);
         }
@@ -982,12 +982,13 @@ impl Config {
     }
 
     /// Save the held answers in one write. `named`: a single file without a domain is for this one from now on;
-    /// `replace`: so is one for another domain.
+    /// `replace`: so is one for another domain. A GoDaddy token given for this run is not saved beside
+    /// `domains.json`, where it would replace the one of every domain.
     fn save_held(&mut self, ctx: &Context<'_>, named: bool, replace: bool) -> Result<()> {
         let Held { keys, fresh } = self.held.take().unwrap_or(Held { keys: Vec::new(), fresh: false });
         let domain = self.get("DOMAIN").to_string();
         let held: Vec<(String, String)> = keys.into_iter().map(|key| (key.clone(), self.get(&key).into())).collect();
-        let held: Vec<(&str, &str)> = held.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        let mut held: Vec<(&str, &str)> = held.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
         if fresh {
             return self.save_first(ctx, &domain, &held);
         }
@@ -998,8 +999,13 @@ impl Config {
         if let Some(chosen) = self.chosen.as_mut().filter(|chosen| chosen.name.is_empty()) {
             chosen.name.clone_from(&domain);
         }
-        let first = if named { "DOMAIN" } else { held.first().map_or("DOMAIN", |(key, _)| key) };
+        let first = if named { "DOMAIN" } else { held.first().map_or("DOMAIN", |(key, _)| *key) };
         let locked = self.lock_to_save(first)?;
+        if let Some(split) = &locked.split {
+            // A domain with a token of its own keeps the environment that goes with it too.
+            let own_token = split.chosen.token_key("GDDY_PAT") != "GDDY_PAT";
+            held.retain(|(key, _)| *key != "GDDY_PAT" && !(own_token && *key == "GDDY_ENV"));
+        }
         let mut changes = Vec::new();
         if locked.split.is_some() {
             changes.push(("DOMAIN", domain.as_str())); // which adds the domain if it is not there
@@ -1035,7 +1041,11 @@ impl Config {
             return Ok(());
         }
         let locked = self.lock()?;
-        self.save(locked, &tokens)
+        tokens.retain(|(key, _)| locked.get(key).is_empty()); // one that is there stays the shared one
+        match tokens.is_empty() {
+            true => Ok(()),
+            false => self.save(locked, &tokens),
+        }
     }
 
     /// The domain that the single file is for, when this is for another one.
