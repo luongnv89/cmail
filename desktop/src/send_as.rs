@@ -10,11 +10,8 @@ use cmail::send_as::{Guide, SendAs, LINKS};
 use eframe::egui;
 use std::path::Path;
 
-/// Google's notice, as the README and docs/setup.md give it. The Send as screen draws it in every
-/// state, so a guide that fails to load still shows it.
-pub const NOTICE: &str = "Google has announced it will remove third-party \"Send as\" starting January 2027. \
-     Check Google's help before relying on it: https://support.google.com/mail/answer/22370. \
-     Receiving through Cloudflare forwarding is separate.";
+/// The Send as screen draws the notice in every state, so a guide that fails to load still shows it.
+pub use cmail::send_as::NOTICE;
 
 /// The guide for the configuration file at `path`. It needs the settings receiving needs.
 pub fn load(path: &Path) -> Result<Guide> {

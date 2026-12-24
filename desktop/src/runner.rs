@@ -3,7 +3,8 @@
 //! An [`Operation`] runs a cmail core function on a worker thread with its own
 //! [`Context`]. When the core asks something, the worker sends a [`Question`] to the window and
 //! waits for the answer. The question carries every line the operation reported since its
-//! previous question, so a change is always shown together with the question that approves it.
+//! previous question, except those it said no longer hold ([`Prompts::outdated`]), so a change is
+//! always shown together with the question that approves it.
 //! A window that goes away answers no: nothing the user did not approve is written.
 //!
 //! Every screen that writes must start its core operation here, so the change is shown and asked
@@ -331,6 +332,16 @@ impl<T: Send> Prompts for Asks<T> {
 
     fn cancelled(&self) -> bool {
         self.shared.cancel.load(Ordering::SeqCst)
+    }
+
+    fn outdated(&self, first: &str, now: &str) {
+        for lines in [&self.lines, &self.shared.pending] {
+            let mut lines = locked(lines);
+            if let Some(at) = lines.iter().rposition(|line| line == first.trim_end_matches('\n')) {
+                lines.truncate(at);
+                lines.push(now.trim_end_matches('\n').to_string());
+            }
+        }
     }
 
     fn progress(&self, event: Progress<'_>) {

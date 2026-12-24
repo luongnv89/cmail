@@ -492,7 +492,13 @@ impl eframe::App for App {
                 self.send_as = None; // its steps name the settings
             }
             if answer.as_ref().is_ok_and(Settings::changed) {
-                self.sending.forget_plan(); // read again when next shown
+                // Read again when next shown; what is being read now is for the old settings.
+                self.sending.forget_plan();
+                (self.inboxes, self.loading_inboxes) = (None, None);
+                (self.domains, self.loading_domains) = (None, None);
+                if !self.panel.busy() {
+                    self.load(ctx); // a change in progress loads them itself
+                }
             }
             self.settings = Some(answer.map_or_else(State::Failed, State::Loaded));
         }
@@ -536,9 +542,13 @@ impl eframe::App for App {
                     .id_salt("navigation")
                     .show(ui, |ui| sidebar(ui, &mut screen, &self.header));
             });
-        let page = egui::Frame::NONE
-            .fill(theme::SURFACE)
-            .inner_margin(egui::Margin::symmetric(if narrow { 20 } else { 32 }, 24));
+        let mut margin = egui::Margin::symmetric(if narrow { 20 } else { 32 }, 24);
+        if waiting.is_some() {
+            // The screen scrolls in all the height it gets, so the line and the button below it, two rows
+            // of 26 points, need room of their own to stay in the window.
+            margin.bottom += 2 * 26;
+        }
+        let page = egui::Frame::NONE.fill(theme::SURFACE).inner_margin(margin);
         let (reload, stop) = egui::CentralPanel::default()
             .frame(page)
             .show(ui, |ui| {
@@ -698,9 +708,11 @@ fn dialog(ctx: &egui::Context, question: &Question, typed: &mut String) -> Optio
     let modal = egui::Modal::new(modal_id(question)).show(ctx, |ui| {
         ui.set_max_width(520.0);
         // What led to the question can be long, such as setup's token instructions: it scrolls, so
-        // the question and its buttons stay in the window.
+        // the question and its buttons stay in the window. A yes approves what was reported last, such as
+        // the nameservers a change replaces, so a yes/no question opens at the end of a long text.
         let room = ui.ctx().content_rect().height() * 0.5;
-        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+        let at_end = matches!(kind, Kind::Confirm(_));
+        egui::ScrollArea::vertical().max_height(room).stick_to_bottom(at_end).show(ui, |ui| {
             for line in shown {
                 ui.label(line);
             }
@@ -722,11 +734,14 @@ fn dialog(ctx: &egui::Context, question: &Question, typed: &mut String) -> Optio
                 ui.label(hint);
             }
             let edit = ui.add(egui::TextEdit::singleline(typed).password(secret)).labelled_by(question);
+            // Return takes the focus out of the field: read that before the field takes it back. A typed
+            // phrase approves a charge, so it needs OK: Return alone never sends it.
+            let entered = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if entered && matches!(kind, Kind::Ask { .. }) {
+                answer = Some(Answer::Text(typed.clone()));
+            }
             if ui.memory(|memory| memory.focused().is_none()) {
                 edit.request_focus();
-            }
-            if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                answer = Some(Answer::Text(typed.clone()));
             }
         }
         ui.add_space(8.0);
@@ -750,7 +765,11 @@ fn dialog(ctx: &egui::Context, question: &Question, typed: &mut String) -> Optio
                     // domains of a GoDaddy account keeps Cancel in the window.
                     let room = ui.ctx().content_rect().height() * 0.25;
                     let mut first = None;
-                    egui::ScrollArea::vertical().id_salt("options").max_height(room).show(ui, |ui| {
+                    // The row this list is in is one button high: without a minimum the list takes its height
+                    // from that. The margin keeps the focus ring of the first and the last option whole.
+                    let list =
+                        egui::ScrollArea::vertical().id_salt("options").max_height(room).min_scrolled_height(room);
+                    list.content_margin(egui::Margin::symmetric(0, 2)).show(ui, |ui| {
                         for (index, option) in options.iter().enumerate() {
                             let button = ui.button(option);
                             if button.clicked() {
@@ -888,7 +907,7 @@ fn view(ui: &mut egui::Ui, state: &State<Listing>, refocus: &mut bool) -> bool {
         words,
         |listing| (listing.domain.clone(), summary(listing)),
         |ui, listing| {
-            egui::ScrollArea::both().show(ui, |ui| {
+            page(ui, |ui| {
                 table(ui, listing);
                 scroll_with_keys(ui);
             });
@@ -906,7 +925,7 @@ fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, refocus: &mut bool) -
         words,
         |loaded| ("Inboxes".into(), loaded.summary()),
         |ui, loaded| {
-            egui::ScrollArea::both().show(ui, |ui| {
+            page(ui, |ui| {
                 inboxes::view(ui, loaded);
                 scroll_with_keys(ui);
             });
@@ -926,7 +945,7 @@ fn health_view(ui: &mut egui::Ui, state: &State<Health>, refocus: &mut bool, off
         words,
         |loaded| ("Health".into(), loaded.summary()),
         |ui, loaded| {
-            egui::ScrollArea::both().show(ui, |ui| {
+            page(ui, |ui| {
                 turned = health::view(ui, loaded, offline);
                 scroll_with_keys(ui);
             });
@@ -951,7 +970,7 @@ fn settings_view(
         words,
         |loaded| ("Settings".into(), loaded.summary()),
         |ui, loaded| {
-            egui::ScrollArea::both().show(ui, |ui| {
+            page(ui, |ui| {
                 change = settings::view(ui, loaded, form);
                 // The keys move the text cursor while a field is being typed in.
                 if !ui.ctx().egui_wants_keyboard_input() {
@@ -984,7 +1003,7 @@ fn send_as_view(
         words,
         |loaded| ("Send as".into(), send_as::summary(loaded)),
         |ui, loaded| {
-            egui::ScrollArea::both().show(ui, |ui| {
+            page(ui, |ui| {
                 notice(ui);
                 send_as::view(ui, loaded, ticks);
                 scroll_with_keys(ui);
@@ -1007,7 +1026,7 @@ fn domains_view(ui: &mut egui::Ui, state: &State<Overview>, refocus: &mut bool) 
         words,
         |loaded| ("Domains".into(), loaded.summary()),
         |ui, loaded| {
-            egui::ScrollArea::both().show(ui, |ui| {
+            page(ui, |ui| {
                 domains::view(ui, loaded);
                 scroll_with_keys(ui);
             });
@@ -1098,6 +1117,22 @@ fn headline_in(ui: &mut egui::Ui, heading: &str, status: &str, tone: egui::Color
     ui.ctx().accesskit_node_builder(status, |node| node.set_live(Live::Polite));
 }
 
+/// Draw a screen's content in a scroll area, and return where the area is. It takes the width of the screen also when the content is
+/// narrower, so its scrollbar is at the right edge and not on the content.
+fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
+    // The area cuts off what is drawn outside it, such as the ring of a focused field: it starts a little
+    // before the content, which stays in line with the heading, and ends a little after it.
+    const REACH: i8 = 4;
+    let screen = ui.available_rect_before_wrap();
+    let room = screen.with_min_x(screen.left() - f32::from(REACH));
+    let area = egui::ScrollArea::both().auto_shrink([false, true]).content_margin(egui::Margin::symmetric(REACH, 0));
+    // Not a scope: that would widen the screen, and move what is drawn below the area out of line.
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
+    let shown = area.show(&mut child, content).inner_rect;
+    ui.advance_cursor_after_rect(child.min_rect().intersect(screen));
+    shown
+}
+
 /// egui scrolls by wheel and drag only. A page keeps a little of the last one in view;
 /// Left and Right move a page sideways, for a window too narrow or zoomed for every column.
 fn scroll_with_keys(ui: &egui::Ui) {
@@ -1131,7 +1166,9 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
     // Addresses are set in Plex Mono, so they are measured in it too.
     let mono = |text: &str| theme::width(ui, theme::mono(text));
     let addresses = listing.rows.iter().map(|row| mono(&row.address)).fold(mono("catch-all"), f32::max);
-    let target_width = (ui.available_width() - addresses - width("not configured") - 2.0 * 24.0).max(120.0);
+    let targets = listing.rows.iter().chain(&listing.catch_all).map(|row| width(&row.target)).fold(0.0, f32::max);
+    let room = ui.available_width() - width("not configured") - 2.0 * 24.0;
+    let (address_width, target_width) = theme::columns(room, addresses, targets);
     egui::Grid::new("addresses").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
         // A title row, each address, then the catch-all, configured or not.
         let rows = listing.rows.len() + 2;
@@ -1146,7 +1183,8 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
         for (index, row) in listing.rows.iter().chain(&listing.catch_all).enumerate() {
             let status = if row.enabled { "enabled" } else { "disabled" };
             let target = wrapped(ui, &row.target, target_width).into();
-            let cells = [theme::mono(&row.address).into(), target, theme::toned(status).into()];
+            let address = theme::wrapped(ui, theme::mono(&row.address), address_width).into();
+            let cells = [address, target, theme::toned(status).into()];
             table_row(ui, index + 1, Role::Cell, cells);
         }
         if listing.catch_all.is_none() {
@@ -1173,7 +1211,7 @@ fn table_row<const N: usize>(ui: &mut egui::Ui, index: usize, role: Role, cells:
     }
     // Rows are told apart by a line under each, not by stripes; the titles' line is black.
     let line = if role == Role::ColumnHeader { theme::TEXT } else { theme::LINE };
-    theme::row_line(ui, bounds.max.y, line);
+    theme::row_line(ui, bounds, line);
     ui.ctx().accesskit_node_builder(row, |node| {
         node.set_row_index(index);
         node.set_bounds(egui::accesskit::Rect::new(
@@ -1657,6 +1695,52 @@ mod tests {
     }
 
     #[test]
+    fn the_scrollbar_is_at_the_edge_of_the_screen_when_the_content_is_narrow() {
+        let mut window = theme::harness().build_ui_state(
+            |ui, (room, area): &mut (egui::Rect, egui::Rect)| {
+                *room = ui.available_rect_before_wrap();
+                *area = page(ui, |ui| {
+                    ui.label("short");
+                });
+                ui.label("below");
+            },
+            (egui::Rect::NOTHING, egui::Rect::NOTHING),
+        );
+        window.set_size(egui::vec2(720.0, 420.0)).run();
+        let (room, area) = *window.state();
+        assert_eq!(area.right(), room.right(), "the scroll area must take the width of the screen");
+        // What is drawn around a widget, such as its focus ring, is not cut off, and the text does not move.
+        let text = window.get_by_label("short").rect();
+        assert_eq!(text.left(), room.left());
+        assert!(area.left() <= text.left() - 3.0, "a focus ring is cut off at {area:?}");
+        let below = window.get_by_label("below").rect();
+        assert!(below.left() == room.left() && below.top() >= text.bottom(), "out of line below the area: {below:?}");
+    }
+
+    #[test]
+    fn a_long_address_wraps_so_the_other_columns_stay_in_the_window() {
+        let long = "firstname.lastname-newsletter-and-announcements-for-customers@example.com";
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
+        listing.rows[0].address = long.into();
+        let mut inboxes = sample_inboxes();
+        inboxes.accounts[0].inboxes[0].email = long.into();
+        let mut addresses = window(State::Loaded(listing));
+        let mut inboxes = theme::harness().build_ui(move |ui| inboxes::view(ui, &inboxes));
+        for (window, last, texts) in [
+            (&mut addresses, "Status", ["enabled", "disabled"]),
+            (&mut inboxes, "Used by", ["hello@example.com, team@example.org", "no address"]),
+        ] {
+            window.set_size(egui::vec2(500.0, 420.0)).run();
+            let height = |text| window.query_all_by_label(text).next().unwrap().rect().height();
+            assert!(height(long) > 1.5 * height(last), "the address must wrap");
+            for text in texts.into_iter().chain([last]) {
+                let right = window.query_all_by_label(text).map(|cell| cell.rect().right()).fold(0.0, f32::max);
+                assert!(right <= 492.0, "{text} is cut off at {right}");
+            }
+        }
+    }
+
+    #[test]
     fn a_domain_without_a_catch_all_says_it_is_not_configured() {
         let json = list::tests::SAMPLE
             .replace(r#""catch_all":{"enabled":false,"actions":[{"type":"drop","value":[]}]}"#, r#""catch_all":null"#);
@@ -1793,6 +1877,31 @@ mod tests {
         app.loading = None;
         app.after_setup(&ctx);
         assert!(app.loading.is_some() && matches!(app.state, State::Loading), "the addresses load again");
+    }
+
+    #[test]
+    fn after_a_saved_setting_no_screen_shows_what_was_read_before_it() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.org\n");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config, Workers::default(), None, Outcome::default());
+        for (outcome, stale) in [(Err("cancelled — nothing was changed".into()), true), (Ok(vec![]), false)] {
+            app.loading = None;
+            app.state = State::Loaded(sample());
+            app.inboxes = Some(State::Failed("old".into()));
+            app.domains = Some(State::Failed("old".into()));
+            let settings = Settings { rows: Vec::new(), outcome: Some(outcome), import: false, split: false };
+            app.loading_settings = Some(Operation::start(&app.workers, &ctx, move |_| Ok(settings)));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.loading_settings.is_some() {
+                app.logic(&ctx, &mut eframe::Frame::_new_kittest());
+                assert!(std::time::Instant::now() < deadline, "the change never ended");
+            }
+            let kept = (matches!(app.state, State::Loaded(_)), app.inboxes.is_some(), app.domains.is_some());
+            assert_eq!(kept, (stale, stale, stale), "a change that was not saved reads nothing again");
+        }
     }
 
     #[test]
@@ -2161,6 +2270,36 @@ mod tests {
     }
 
     #[test]
+    fn what_was_reported_last_is_in_view_when_a_yes_approves_it() {
+        let mut lines: Vec<String> = (1..=20).map(|n| format!("Line {n} of what setup did before.")).collect();
+        lines.extend(["current nameservers", "desired nameservers", "this replaces ALL nameservers"].map(String::from));
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut window = question(&refs, Kind::Confirm("apply nameserver change".into()));
+        window.set_size(egui::vec2(720.0, 420.0));
+        window.run();
+        window.run(); // the text follows a smaller window one frame later
+        let question = window.get_by_label("apply nameserver change").rect();
+        // The text starts at most half the window above its question; a line above that is cut off.
+        for line in &refs[20..] {
+            let rect = window.get_by_label(line).rect();
+            let seen = rect.bottom() <= question.top() && rect.top() >= question.top() - 210.0;
+            assert!(seen, "{line} is out of view: {rect:?}, question {question:?}");
+        }
+    }
+
+    #[test]
+    fn every_option_is_in_view_when_the_window_has_room_for_them() {
+        let options: Vec<String> = (1..=5).map(|n| format!("inbox{n}@example.net (verified)")).collect();
+        let kind = Kind::Choose { question: "Which inbox?".into(), options: options.clone() };
+        let mut window = question(&["Saved inboxes for hello@example.com:"], kind);
+        window.set_size(egui::vec2(1040.0, 680.0));
+        window.run();
+        let last = window.get_by_label(options.last().unwrap()).rect();
+        let cancel = window.get_by_label("Cancel").rect();
+        assert!(last.bottom() <= cancel.top(), "the last option is cut off: {last:?}, Cancel {cancel:?}");
+    }
+
+    #[test]
     fn a_secret_is_typed_into_a_masked_field() {
         let secret = "typed-secret-9c2e";
         let mut window = question(&[], Kind::Ask { question: "Cloudflare API token".into(), secret: true });
@@ -2172,6 +2311,34 @@ mod tests {
         window.get_by_label("OK").click();
         window.run();
         assert_eq!(window.state(), &Some(Answer::Text(secret.into())));
+    }
+
+    #[test]
+    fn return_in_a_text_field_answers_as_ok_does() {
+        let mut window = question(&[], Kind::Ask { question: "Domain to register at GoDaddy".into(), secret: false });
+        assert!(window.get_by_role(Role::TextInput).is_focused(), "the keyboard starts in the field");
+        window.event(egui::Event::Text("new-name.example".into()));
+        window.run();
+        assert_eq!(window.state(), &None, "typing alone answers nothing");
+        window.key_press(egui::Key::Enter);
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::Text("new-name.example".into())));
+    }
+
+    #[test]
+    fn return_does_not_send_a_typed_approval() {
+        let kind =
+            Kind::TypePhrase { question: "Type to approve this purchase".into(), phrase: "buy example.com".into() };
+        let mut window = question(&[], kind);
+        window.event(egui::Event::Text("buy example.com".into()));
+        window.run();
+        window.key_press(egui::Key::Enter);
+        window.run();
+        assert_eq!(window.state(), &None, "Return alone approves nothing");
+        assert!(window.get_by_role(Role::TextInput).is_focused(), "the field keeps the keyboard");
+        window.get_by_label("OK").click();
+        window.run();
+        assert_eq!(window.state(), &Some(Answer::Text("buy example.com".into())));
     }
 
     #[test]
@@ -2498,6 +2665,68 @@ mod tests {
         assert!(matches!(app.inboxes, Some(State::Loaded(_))), "a refused change invalidates the inboxes");
         let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
         assert_eq!(listing.rows[0].target, "owner@example.net (verified)", "the table changed");
+    }
+
+    #[test]
+    fn a_write_whose_outcome_is_unknown_reads_the_addresses_again() {
+        let rules = format!("/zones/{ZONE}/email/routing/rules");
+        let put = format!("PUT {rules}/r1");
+        let verified = |email: &str| json!({"email": email, "verified": "2026-01-01T00:00:00Z"});
+        let mut routes = zone_routes("owner@example.net");
+        // Cloudflare makes the change, but its answer is a failure.
+        routes.push((
+            format!("GET {rules}?per_page=50&page=1"),
+            vec![Reply::Changes {
+                after: put.clone(),
+                before: Box::new(Reply::Result(json!([rule("owner@example.net")]))),
+                then: Box::new(Reply::Result(json!([rule("new@example.net")]))),
+            }],
+        ));
+        routes.push((
+            format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
+            vec![Reply::Result(json!([verified("owner@example.net"), verified("new@example.net")]))],
+        ));
+        routes.push((put, vec![Reply::Status(502, json!({"success": false, "errors": []}))]));
+        let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
+        let action = Action::Destination("new@example.net".into());
+        let change = addresses::Change { address: "hello@example.com".into(), action };
+        app.panel.start(&app.workers, &ctx, app.config.clone(), change);
+        run_change(&mut app, &ctx, Answer::Yes);
+        assert!(app.loading.is_some() && app.inboxes.is_none(), "both screens must be read again");
+        settle_addresses(&mut app);
+        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        assert_eq!(listing.rows[0].target, "new@example.net (verified)");
+    }
+
+    #[test]
+    fn stop_waiting_stays_in_the_window_under_a_screen_that_fills_it() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\n");
+        let mut app = App::new(&egui::Context::default(), config, Workers::default(), None, Outcome::default());
+        let mut listing = list::tests::parse(list::tests::SAMPLE);
+        listing.rows = (0..60).map(|n| list::Row { address: format!("a{n}"), ..listing.rows[0].clone() }).collect();
+        app.state = State::Loaded(listing);
+        app.loading = Some(Operation::start(&app.workers, &egui::Context::default(), |run| {
+            run.wait("_dmarc record", Instant::now(), "missing", 600)?;
+            cmail::error::die("the wait never ended")
+        }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.loading.as_ref().and_then(Operation::waiting).is_none() {
+            assert!(Instant::now() < deadline, "the operation never waited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut window =
+            theme::harness().build_ui_state(|ui, app: &mut App| app.ui(ui, &mut eframe::Frame::_new_kittest()), app);
+        for size in [egui::vec2(1040.0, 680.0), egui::vec2(720.0, 420.0)] {
+            window.set_size(size);
+            window.run_steps(3); // a wait repaints like a spinner, which run() refuses
+            for text in ["Waiting for _dmarc record", "Stop waiting"] {
+                let rect = window.get_by_label(text).rect();
+                assert!(rect.bottom() <= size.y, "{text} is below a window of {size:?}: {rect:?}");
+            }
+        }
     }
 
     /// The screenshot a frame asked for, which a backend completes with the rendered frame.

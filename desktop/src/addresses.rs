@@ -37,7 +37,7 @@ enum Outcome {
     Done(Vec<String>),
     /// The user acts first: Cloudflare sent the inbox its verification email.
     Notice(Vec<String>),
-    /// Nothing was changed.
+    /// Nothing was changed, or it is not known whether it was: the first line says which.
     Failed(Vec<String>),
 }
 
@@ -60,8 +60,9 @@ pub struct Panel {
     /// The inbox typed for it.
     inbox: String,
     outcome: Option<Outcome>,
-    /// The change in progress. Its value is the listing loaded again after it.
-    running: Option<Operation<Result<Listing>>>,
+    /// The change in progress. Its value is how the change ended, with the listing loaded again
+    /// after it, and whether a write was sent whose outcome is unknown.
+    running: Option<Operation<(Result<Result<Listing>>, bool)>>,
     /// The button that started the last change.
     pressed: Option<&'static str>,
     /// Whether that button had the keyboard focus when it was pressed. Only a press from the
@@ -79,7 +80,10 @@ impl Panel {
         if self.running.is_none() {
             // The last outcome goes, so a screen reader does not read it out again with the new question.
             self.outcome = None;
-            self.running = Some(Operation::start(workers, window, move |ctx| run(ctx, path, change)));
+            self.running = Some(Operation::start(workers, window, move |ctx| {
+                let ended = run(ctx, path, change);
+                Ok((ended, ctx.trail().outcome_unknown()))
+            }));
         }
     }
 
@@ -89,6 +93,7 @@ impl Panel {
             return Ended::Running;
         };
         self.ended = true;
+        let (answer, unknown) = answer.unwrap_or_else(|error| (Err(error), false));
         let (outcome, listing, changed) = match answer {
             Ok(Ok(listing)) => (Outcome::Done(lines), Some(listing), true),
             Ok(Err(error)) => {
@@ -99,6 +104,8 @@ impl Panel {
                 // Said in words, not by colour, and read out with the message.
                 let (cue, outcome, changed): (_, fn(_) -> _, bool) = match error {
                     Error::Pending(..) => ("Action needed", Outcome::Notice, true),
+                    // The change may have been made, so the addresses are read again.
+                    _ if unknown => ("Outcome unknown", Outcome::Failed, true),
                     _ => ("Not changed", Outcome::Failed, false),
                 };
                 let lines = std::iter::once(format!("{cue}: {}", describe(&error))).chain(lines).collect();
@@ -149,6 +156,7 @@ impl Panel {
         });
         ui.add_space(4.0);
         let label = ui.label("Address");
+        let mut keyboard = false;
         let combo = egui::ComboBox::from_id_salt("address to change")
             .selected_text(chosen.map_or("Choose an address", |forwarding| forwarding.address.as_str()))
             .width(ui.available_width())
@@ -160,10 +168,18 @@ impl Panel {
                     } else {
                         format!("{} (not changeable)", forwarding.address)
                     };
-                    ui.selectable_value(&mut self.chosen, Some(forwarding.address.clone()), label);
+                    let entry = ui.selectable_value(&mut self.chosen, Some(forwarding.address.clone()), label);
+                    // The list closes by itself on a pointer click only, not on Space or Return.
+                    if entry.clicked() {
+                        keyboard = entry.has_focus();
+                        ui.close();
+                    }
                 }
             });
-        combo.response.labelled_by(label.id);
+        let combo = combo.response.labelled_by(label.id);
+        if keyboard {
+            combo.request_focus(); // the entry that had it is gone
+        }
         let Some(forwarding) = chosen else {
             ui.label("Choose an address to change where it forwards.");
             return None;
@@ -863,6 +879,39 @@ mod tests {
         // The addresses on screen are the ones from before the change, and the typed inbox was used.
         window.get_by_label("owner@example.net (verified)");
         assert_eq!(typed(&window), "", "a change that went through empties the field");
+    }
+
+    #[test]
+    fn an_address_chosen_from_the_keyboard_closes_the_list() {
+        let mut window = open(&[], "new@example.net");
+        for key in [egui::Key::Space, egui::Key::Enter] {
+            window.get_by_role(Role::ComboBox).focus();
+            window.run();
+            window.key_press(egui::Key::Space);
+            window.run();
+            window.get_by_role_and_label(Role::Button, "hello@example.com").focus();
+            window.run();
+            window.key_press(key);
+            window.run();
+            assert_eq!(window.state().panel.chosen.as_deref(), Some("hello@example.com"));
+            let entries = window.query_all_by_role_and_label(Role::Button, "hello@example.com").count();
+            assert_eq!(entries, 0, "{key:?} must close the list");
+            assert!(window.get_by_role(Role::ComboBox).is_focused(), "{key:?}: the keyboard goes back to the field");
+        }
+    }
+
+    #[test]
+    fn a_write_that_got_no_clear_answer_is_not_called_unchanged() {
+        let put = format!("PUT /zones/{ZONE}/email/routing/rules/r1");
+        let failed = Reply::Status(502, json!({"success": false, "errors": [{"code": 1, "message": "bad gateway"}]}));
+        let mut window = open_answering(&[], "new@example.net", HashMap::from([(put, vec![failed])]));
+        choose(&mut window, "hello@example.com", "new@example.net");
+        press(&mut window, CHANGE);
+        press(&mut window, "Yes");
+        let outcome = window.get_by_label_contains("Outcome unknown: Cloudflare API error: PUT ");
+        assert_eq!(outcome.accesskit_node().live(), Live::Polite);
+        assert_eq!(window.query_all_by_label_contains("Not changed").count(), 0);
+        assert_eq!(typed(&window), "new@example.net", "what was typed stays");
     }
 
     #[test]

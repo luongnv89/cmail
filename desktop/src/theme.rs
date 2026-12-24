@@ -240,9 +240,33 @@ pub fn wrapped(ui: &egui::Ui, text: impl Into<egui::WidgetText>, width: f32) -> 
     text.into().into_galley(ui, Some(egui::TextWrapMode::Wrap), width, TextStyle::Body)
 }
 
+/// The text of a field as typed, for [`egui::TextEdit::layouter`]. Plex Sans places a backtick over the letter before
+/// it, like an accent, so such marks are drawn in Plex Mono, which does not.
+pub fn field_text(ui: &egui::Ui, text: &dyn egui::TextBuffer, _width: f32) -> Arc<egui::Galley> {
+    let body = TextStyle::Body.resolve(ui.style());
+    let mono = FontId::monospace(body.size);
+    let mut job = egui::text::LayoutJob { break_on_newline: false, ..Default::default() };
+    for part in text.as_str().split_inclusive(['`', '´', '¨']) {
+        let (before, mark) = part.split_at(part.trim_end_matches(['`', '´', '¨']).len());
+        for (piece, font) in [(before, &body), (mark, &mono)] {
+            if !piece.is_empty() {
+                job.append(piece, 0.0, egui::TextFormat::simple(font.clone(), TEXT));
+            }
+        }
+    }
+    ui.painter().layout_job(job)
+}
+
 /// The width `text` takes on one line.
 pub fn width(ui: &egui::Ui, text: impl Into<egui::WidgetText>) -> f32 {
     wrapped(ui, text, f32::INFINITY).size().x
+}
+
+/// How wide the first column of a table and its column of long texts are in `room`, when their longest texts take
+/// `first` and `long`: a long address then wraps too, instead of pushing the last column out of the window.
+pub fn columns(room: f32, first: f32, long: f32) -> (f32, f32) {
+    let first = first.min((room - long.min(room / 2.0)).max(180.0));
+    (first, (room - first).max(120.0))
 }
 
 /// Setup's nine steps as a strip of segments: done ones black, the one running green, the rest
@@ -321,10 +345,12 @@ pub fn banner_frame() -> egui::Frame {
 }
 
 /// A 1 px line under a table row, across the width the table may use.
-pub fn row_line(ui: &egui::Ui, below: f32, color: Color32) {
-    let y = below + ui.spacing().item_spacing.y / 2.0;
-    let x = ui.max_rect().x_range();
-    ui.painter().hline(x, y, Stroke::new(1.0, color));
+pub fn row_line(ui: &egui::Ui, row: egui::Rect, color: Color32) {
+    let y = row.bottom() + ui.spacing().item_spacing.y / 2.0;
+    // A grid reaches past its first and its last cell by the same margin, which is not part of the table.
+    let grid = ui.max_rect().x_range();
+    let margin = row.left() - grid.min;
+    ui.painter().hline(row.left()..=grid.max - margin, y, Stroke::new(1.0, color));
 }
 
 #[cfg(test)]
@@ -368,6 +394,21 @@ mod tests {
     fn selected_text_on_white_keeps_its_contrast() {
         let ratio = contrast(TEXT, SELECTION);
         assert!(ratio >= 4.5, "selected text is {ratio:.2}:1");
+    }
+
+    #[test]
+    fn a_backtick_in_a_text_field_is_drawn_after_its_letter() {
+        let mut harness = harness().build_ui_state(
+            |ui, drawn: &mut Vec<f32>| {
+                let galley = field_text(ui, &"a `x` e´".to_owned(), 400.0);
+                *drawn = galley.rows[0].glyphs.iter().map(|glyph| glyph.pos.x).collect();
+            },
+            Vec::new(),
+        );
+        harness.run();
+        let drawn = harness.state();
+        assert_eq!(drawn.len(), 8, "every character is drawn");
+        assert!(drawn.is_sorted_by(|left, right| left < right), "a mark is drawn over its letter: {drawn:?}");
     }
 
     #[test]

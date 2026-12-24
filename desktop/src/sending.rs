@@ -157,6 +157,11 @@ fn check<'a>(plan: &'a Plan, name: &str) -> Option<&'a Check> {
     plan.actions.iter().find(|check| check.name == name)
 }
 
+/// Whether Cloudflare already sends for the domain.
+fn is_enabled(plan: &Plan) -> bool {
+    check(plan, "sending").is_some_and(|check| check.state == "ready")
+}
+
 /// Why Enable sending cannot run on this plan, if it cannot.
 fn refused(plan: &Plan) -> Option<String> {
     let state = |name| check(plan, name).map(|check| check.state.as_str());
@@ -169,7 +174,7 @@ fn refused(plan: &Plan) -> Option<String> {
             "{ENABLE} needs CF_SENDING_TOKEN, a sending-only Cloudflare token separate from CLOUDFLARE_API_TOKEN: set {set} first."
         ));
     }
-    if state("sending") == Some("ready") {
+    if is_enabled(plan) {
         return Some(format!("Email Sending is already enabled for {}.", plan.domain));
     }
     None
@@ -217,6 +222,9 @@ pub struct Page {
     enabling: Option<Operation<Result<Plan>>>,
     /// What the last Enable sending did.
     enabled: Option<Vec<String>>,
+    /// Enable sending ended without a plan, but what the plan says can have changed since, such as a _dmarc record
+    /// that was added: it is read again.
+    reread: bool,
     message: Message,
     /// Sending a test message.
     sending: Option<Operation<(Sent, String)>>,
@@ -244,11 +252,17 @@ impl Page {
     }
 
     /// Read the plan again when the screen is next shown, as after a setting was saved, unless
-    /// something is running. What was typed and the last outcomes stay.
+    /// something is running. What was typed stays; the last outcomes go, as what they say was missing may be set now.
     pub fn forget_plan(&mut self) {
         if !self.busy() {
-            self.plan = None;
+            (self.plan, self.enabled) = (None, None);
+            self.forget_sent();
         }
+    }
+
+    /// Drop what the last test message did.
+    fn forget_sent(&mut self) {
+        (self.sent, self.cron, self.cron_declined, self.copied) = (None, None, None, false);
     }
 
     /// Read the plan again, for the DMARC choice on screen. `keep` keeps the plan shown until the new
@@ -298,7 +312,14 @@ impl Page {
     /// Take what has ended. A question an operation asks joins the dialogs waiting.
     pub fn finished(&mut self, dialog: &mut crate::Dialogs) {
         if let Some(answer) = crate::finished(&mut self.loading, dialog) {
-            self.plan = Some(answer.map_or_else(State::Failed, State::Loaded));
+            let again = std::mem::take(&mut self.reread) && matches!(self.plan, Some(State::Loaded(_)));
+            match answer {
+                // The plan stays, so that what Enable sending did is still on screen.
+                Err(error) if again => {
+                    self.enabled.get_or_insert_default().push(format!("Could not read the plan again: {error}"));
+                }
+                answer => self.plan = Some(answer.map_or_else(State::Failed, State::Loaded)),
+            }
         }
         if let Some((answer, mut lines)) = crate::ended(&mut self.enabling, dialog) {
             self.ended = true;
@@ -306,6 +327,7 @@ impl Page {
                 Ok(Ok(plan)) => self.plan = Some(State::Loaded(plan)),
                 Ok(Err(error)) => lines.push(format!("Could not read the plan again: {}", describe(&error))),
                 Err(error) => {
+                    self.reread = true;
                     // Said in words, not by colour, and read out with the message.
                     let cue = if matches!(error, Error::Pending(..)) { "Action needed" } else { "Not enabled" };
                     lines.insert(0, format!("{cue}: {}", describe(&error)));
@@ -353,16 +375,24 @@ impl Page {
         }
         let path = path.to_path_buf();
         match asked {
-            Asked::Choose => self.load(workers, window, path, true),
+            Asked::Choose => {
+                if self.choice != self.planned {
+                    self.enabled = None; // it was about the other choice
+                }
+                self.load(workers, window, path, true)
+            }
             Asked::Enable => {
                 // The last outcome goes, so a screen reader does not read it out again with the question.
                 (self.enabled, self.pressed) = (None, Some(ENABLE));
+                if self.cron.is_none() && self.cron_declined.is_none() {
+                    self.forget_sent(); // a message that was not sent may be sent after this
+                }
                 let dmarc = CHOICES[self.choice].dmarc;
                 self.enabling = Some(Operation::start(workers, window, move |ctx| enable(ctx, path, dmarc)));
             }
             Asked::Send => {
-                (self.sent, self.cron, self.cron_declined, self.copied, self.pressed) =
-                    (None, None, None, false, Some(SEND));
+                self.forget_sent();
+                self.pressed = Some(SEND);
                 let message = self.message.clone();
                 self.outgoing = Some((message.clone(), path.clone()));
                 self.sending = Some(Operation::start(workers, window, move |ctx| notify(ctx, path, message)));
@@ -378,7 +408,8 @@ impl Page {
         };
         let mut asked = None;
         let (busy, writing) = (self.busy(), self.writing());
-        let ended = self.pressed.filter(|_| self.ended);
+        // The buttons are off while the plan is read again, so the keyboard waits for that too.
+        let ended = self.pressed.filter(|_| self.ended && !self.reread);
         let waiting_lines = self.waiting_lines();
         let Page { plan, choice, planned, enabled, message, sent, cron, cron_declined, copied, .. } = self;
         let reload = crate::screen(
@@ -388,7 +419,7 @@ impl Page {
             words,
             |plan| (heading(plan), summary(plan)),
             |ui, plan| {
-                egui::ScrollArea::both().show(ui, |ui| {
+                crate::page(ui, |ui| {
                     let mut form = Form {
                         choice,
                         planned: *planned,
@@ -409,10 +440,10 @@ impl Page {
                 });
             },
         );
-        self.ended = false;
+        self.ended &= self.reread;
         // A choice made while the plan was being read is planned once that read has ended, so Enable
         // sending is only ever offered with the plan of the choice on screen.
-        let asked = asked.or((self.choice != self.planned).then_some(Asked::Choose));
+        let asked = asked.or((self.choice != self.planned || self.reread).then_some(Asked::Choose));
         if let Some(asked) = asked {
             self.start(asked, workers, ui.ctx(), path);
         }
@@ -442,14 +473,21 @@ struct Form<'a> {
 
 impl Form<'_> {
     fn view(&mut self, ui: &mut egui::Ui, plan: &Plan) -> Option<Asked> {
-        crate::subheading(ui, "What enabling sending does");
-        ui.label(
-            "Nothing has been written yet: this is the read-only plan, as cmail sending enable --dry-run shows it.",
-        );
+        let enabled = is_enabled(plan);
+        if enabled {
+            crate::subheading(ui, "Email Sending is enabled");
+            ui.label("There is nothing left to enable: send a test message below.");
+        } else {
+            crate::subheading(ui, "What enabling sending does");
+            ui.label(
+                "Nothing has been written yet: this is the read-only plan, as cmail sending enable --dry-run shows it.",
+            );
+        }
         ui.add_space(4.0);
         table(ui, &plan.actions);
         ui.add_space(8.0);
-        let mut asked = self.dmarc(ui);
+        // The DMARC choice is for enabling: it changes nothing any more.
+        let mut asked = if enabled { None } else { self.dmarc(ui) };
         ui.add_space(4.0);
         let refused = refused(plan);
         let ready = refused.is_none() && !self.busy && self.planned == *self.choice;
@@ -511,8 +549,9 @@ impl Form<'_> {
         ];
         for (name, value, hint) in fields {
             let label = ui.label(name);
+            let layouter = &mut crate::theme::field_text;
             let field = egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY);
-            ui.add(field).labelled_by(label.id);
+            ui.add(field.layouter(layouter)).labelled_by(label.id);
         }
         let send = crate::theme::primary_enabled(ui, !self.busy, SEND);
         if focus {
@@ -949,8 +988,11 @@ pub mod tests {
     fn a_saved_setting_has_the_plan_read_again_unless_something_runs() {
         let mut page = Page { plan: Some(State::Loaded(read_plan(false, Dmarc::Auto))), ..Page::default() };
         page.message.subject = "typed".into();
+        page.sent = Some(vec!["Not sent: CF_SENDING_TOKEN is not set".into()]);
+        page.enabled = Some(vec!["Not enabled: CF_SENDING_TOKEN is not set".into()]);
         page.forget_plan();
         assert!(page.unread(), "read again when next shown");
+        assert!(page.sent.is_none() && page.enabled.is_none(), "what the old settings gave is gone");
         assert_eq!(page.message.subject, "typed");
         let mut page = Page { plan: Some(State::Loaded(read_plan(false, Dmarc::Auto))), ..Page::default() };
         page.loading = Some(Operation::start(&Workers::default(), &egui::Context::default(), |_| Err(Error::Exit(1))));
@@ -1136,6 +1178,9 @@ pub mod tests {
         announced(&window, "Email Sending enabled for example.com\nDNS records Cloudflare manages for sending:\n  MX    cf-bounce.example.com  route1.mx.cloudflare.net (priority 10)");
         window.get_by_label("ready: sending already enabled for example.com");
         window.get_by_label("Email Sending is already enabled for example.com.");
+        window.get_by_label("Email Sending is enabled");
+        assert_eq!(window.query_all_by_label_contains("Nothing has been written yet").count(), 0);
+        assert_eq!(window.query_all_by_role(Role::RadioButton).count(), 0, "the DMARC choice has no effect any more");
         assert!(window.get_by_label(ENABLE).accesskit_node().is_disabled());
     }
 
@@ -1264,6 +1309,82 @@ pub mod tests {
             in_view(&window, &line);
             drop(window); // it holds the environment
         }
+    }
+
+    #[test]
+    fn a_no_after_the_record_was_found_shows_a_plan_that_has_it() {
+        let mut window = open(vec![missing(), present()]);
+        let blocked = "blocked: _dmarc.example.com is missing; none mode never onboards until it exists.";
+        // The plan was read before the record was added; the run finds it, and asks.
+        let page = &mut window.state_mut().page;
+        (page.choice, page.planned) = (1, 1);
+        if let Some(State::Loaded(plan)) = &mut page.plan {
+            let dmarc = plan.actions.iter_mut().find(|check| check.name == "dmarc").unwrap();
+            (dmarc.state, dmarc.message) =
+                ("blocked".into(), "_dmarc.example.com is missing; none mode never onboards until it exists.".into());
+        }
+        window.run();
+        window.get_by_label(blocked);
+        press(&mut window, ENABLE);
+        press(&mut window, "No");
+        assert_eq!(window.query_all_by_label(blocked).count(), 0, "the plan is read again");
+        window.get_by_label_contains("ready: _dmarc.example.com exists");
+        announced(
+            &window,
+            "Not enabled: cancelled — nothing was changed at Cloudflare; example.com is not onboarded for sending",
+        );
+        assert!(window.get_by_label(ENABLE).is_focused(), "Enable sending gets the keyboard once it is on again");
+    }
+
+    #[test]
+    fn a_record_found_by_the_wait_is_not_called_missing_in_the_question() {
+        // The two plans and the first lookup of the run find no record; the check after the wait does.
+        let mut window = open(vec![missing(), missing(), missing(), present()]);
+        press(&mut window, &format!("none: {}", CHOICES[1].does));
+        let path = window.state().path.clone();
+        let run = Operation::start(&window.state().workers, &window.ctx, move |ctx| {
+            let mut quick = Context::new(ctx.prompts);
+            quick.wait_timeout = 1;
+            enable(&quick, path, Dmarc::Monitor)
+        });
+        window.state_mut().page.enabling = Some(run);
+        settle(&mut window);
+        window.get_by_label("Onboard example.com to Cloudflare Email Sending?");
+        let shown = &window.state().dialog.front().expect("the question").0.shown;
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert!(shown[0].contains("Cloudflare Email Sending adds these DNS records for example.com:"), "{shown:?}");
+        assert_eq!(shown[1], "  DMARC: _dmarc.example.com exists (policy p=none) — Cloudflare keeps an existing DMARC record unchanged.\n         v=DMARC1; p=none;");
+        assert_eq!(shown[2], "_dmarc.example.com found — Cloudflare keeps an existing DMARC record unchanged");
+        assert_eq!(writes(&window.state().requests), Vec::<String>::new(), "nothing is written before the answer");
+        press(&mut window, "No");
+    }
+
+    #[test]
+    fn a_refused_token_says_first_where_to_replace_it() {
+        let environment = environment();
+        crate::drop_exported_settings();
+        let mut routes = routes(vec![missing()], false);
+        let refused = json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}]});
+        routes.insert(format!("GET {}?per_page=50&page=1", subdomains()), vec![Reply::Status(401, refused)]);
+        serve(routes);
+        let directory = TempDir::new();
+        let path = directory.config(&file(true));
+        let mut page = Page::default();
+        page.load(&Workers::default(), &egui::Context::default(), path, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while page.busy() {
+            page.finished(&mut crate::Dialogs::new());
+            assert!(Instant::now() < deadline, "the plan was never read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(environment);
+        let Some(State::Failed(error)) = &page.plan else { panic!("the plan was read with a refused token") };
+        let lines: Vec<&str> = error.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Cloudflare refused CF_SENDING_TOKEN — save one that is active and grants Email Sending · Edit for example.com with CF_SENDING_TOKEN on the Settings screen"
+        );
+        assert!(lines[1].contains("HTTP 401") && lines.len() == 2, "the details come after it: {lines:?}");
     }
 
     #[test]
