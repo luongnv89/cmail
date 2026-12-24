@@ -25,8 +25,8 @@ pub struct Cf {
     token_name: Option<TokenName>,
 }
 
-/// Which accounts and domains a token should cover, for the step that creates it. `secrets.env.example` says
-/// the same.
+/// Which accounts and domains a token should cover, for the step that creates it. `.env.example` and
+/// `secrets.env.example` say the same.
 pub(crate) const TOKEN_RESOURCES: &str = "\
 Account Resources: Include -> <the account that owns your domain>
      Zone Resources: one row for each domain that uses this token (recommended)
@@ -1159,11 +1159,14 @@ mod tests {
     }
 
     #[test]
-    fn the_template_gives_the_advice_of_the_token_instructions() {
-        use crate::config::SECRETS_TEMPLATE;
-        for (template, key, new_zone) in
-            [(SECRETS_TEMPLATE, "CLOUDFLARE_API_TOKEN", true), (SECRETS_TEMPLATE, "CF_SENDING_TOKEN", false)]
-        {
+    fn the_templates_give_the_advice_of_the_token_instructions() {
+        use crate::config::{SECRETS_TEMPLATE, TEMPLATE};
+        for (template, key, new_zone) in [
+            (TEMPLATE, "CLOUDFLARE_API_TOKEN", true),
+            (TEMPLATE, "CF_SENDING_TOKEN", false),
+            (SECRETS_TEMPLATE, "CLOUDFLARE_API_TOKEN", true),
+            (SECRETS_TEMPLATE, "CF_SENDING_TOKEN", false),
+        ] {
             let (before, _) = template.split_once(&format!("\n{key}=\n")).unwrap();
             let comment = one_line(before.rsplit("\n\n").next().unwrap());
             assert!(comment.contains(&one_line(TOKEN_RESOURCES)), "{key}: {comment}");
