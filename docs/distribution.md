@@ -50,7 +50,9 @@ the app loads the X11, Wayland and OpenGL libraries of the desktop when it
 starts, which a static program cannot do; desktop/README.md lists them.
 `SHA256SUMS` lists every archive of both programs. The release is published
 only when all eight builds succeed, so a failure in either program publishes
-nothing.
+nothing. A tag with a suffix, such as `v0.9.0-beta.1`, is published as a
+pre-release: the installer keeps giving the latest stable release unless
+`--version` names the beta, and the Homebrew formula stays on the stable one.
 
 `--locked` builds the app against `desktop/Cargo.lock`, which records the cmail
 version too. When you change the version in `Cargo.toml` and `VERSION`, also

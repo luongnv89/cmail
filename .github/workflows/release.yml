@@ -153,5 +153,7 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" dist/* --generate-notes --verify-tag --repo "$GITHUB_REPOSITORY"
+            # A tag such as v0.9.0-beta.1 must not become "latest": install.sh would give it to everyone.
+            case "$TAG" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+            gh release create "$TAG" dist/* --generate-notes --verify-tag --prerelease="$prerelease" --repo "$GITHUB_REPOSITORY"
           fi
