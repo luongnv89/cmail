@@ -205,10 +205,13 @@ cmail doctor --offline --format json</code></pre>
 cmail completion bash &gt; ~/.cmail-completion.bash
 echo 'source ~/.cmail-completion.bash' &gt;&gt; ~/.bashrc
 
-# zsh (put fpath before compinit in .zshrc)
+# zsh: add this line to ~/.zshrc, before "autoload -Uz compinit; compinit"
+fpath=(~/.zfunc $fpath)
+# then save the completions
 mkdir -p ~/.zfunc &amp;&amp; cmail completion zsh &gt; ~/.zfunc/_cmail
 
 # fish
+mkdir -p ~/.config/fish/completions
 cmail completion fish &gt; ~/.config/fish/completions/cmail.fish</code></pre>
         <p class="meta">Full details: <a href="https://github.com/luongnv89/cmail/blob/main/docs/cli.md">docs/cli.md</a> on GitHub.</p>
       </section>

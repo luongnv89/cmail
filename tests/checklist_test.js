@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { KEY, IDS, parse, init } = require('../docs/assets/checklist.js');
 
-function fixture(storage = memory(), { card = true } = {}) {
+function fixture(storage = memory(), { card = true, view } = {}) {
   const nodes = new Map();
   function node() {
     return { checked: false, hidden: true, textContent: '', listeners: {},
@@ -14,7 +14,7 @@ function fixture(storage = memory(), { card = true } = {}) {
   for (const id of ['progress-panel', 'setup-progress', 'progress-count', 'storage-notice', 'reset-progress']) nodes.set('#' + id, node());
   if (card) nodes.set('#setup-complete', node());
   const root = { querySelector: id => nodes.get(id) };
-  init(root, typeof storage === 'function' ? storage : () => storage);
+  init(root, typeof storage === 'function' ? storage : () => storage, view);
   return { nodes, root, storage, first: nodes.get('#step-' + IDS[0]),
     count: nodes.get('#progress-count'), meter: nodes.get('#setup-progress'),
     notice: nodes.get('#storage-notice'), reset: nodes.get('#reset-progress'),
@@ -123,6 +123,24 @@ test('unknown input text/credentials are never read or persisted', () => {
 });
 test('missing DOM is harmless and leaves native fallback', () => {
   assert.doesNotThrow(() => init({ querySelector: () => null }, () => { throw new Error(); }));
+});
+test('progress saved in another tab is kept when this tab saves', () => {
+  const storage = memory();
+  const other = { addEventListener(type, callback) { this[type] = callback; } };
+  const a = fixture(storage), b = fixture(storage, { view: other });
+  const tick = (tab, id) => { tab.nodes.get('#step-' + id).checked = true; tab.nodes.get('#step-' + id).fire('change'); };
+  tick(a, 'ready'); tick(a, 'install');
+  other.storage({ key: 'other-app', newValue: 'x' });
+  assert.equal(b.meter.value, 0);
+  other.storage({ key: KEY, newValue: '{' });
+  assert.equal(b.meter.value, 0);
+  other.storage({ key: KEY, newValue: storage.getItem(KEY) });
+  assert.equal(b.meter.value, 2);
+  tick(b, 'test');
+  const reloaded = fixture(storage);
+  assert.deepEqual(IDS.filter(id => reloaded.nodes.get('#step-' + id).checked), ['ready', 'install', 'test']);
+  other.storage({ key: KEY, newValue: null }); // reset in the other tab
+  assert.equal(b.meter.value, 0);
 });
 test('retired v1 progress key is removed; unrelated keys are kept', () => {
   const storage = memory();

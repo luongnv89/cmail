@@ -25,7 +25,7 @@
     }
   }
 
-  function init(root, storage) {
+  function init(root, storage, view) {
     const inputs = IDS.map(id => root.querySelector('#step-' + id));
     const panel = root.querySelector('#progress-panel');
     const meter = root.querySelector('#setup-progress');
@@ -46,7 +46,8 @@
     } catch (_) {
       message = 'Browser storage is unavailable. Checkboxes work for this visit; progress may not survive reload.';
     }
-    inputs.forEach((input, i) => { input.checked = state[IDS[i]] === true; });
+    function show(steps) { inputs.forEach((input, i) => { input.checked = steps[IDS[i]] === true; }); }
+    show(state);
     function render() {
       const done = inputs.filter(input => input.checked).length;
       meter.max = IDS.length;
@@ -79,9 +80,19 @@
       }
       render();
     });
+    // Follow the guide open in another tab; otherwise the next tick here would save
+    // this tab's older boxes over that progress. The key is null when all storage is cleared.
+    if (view) view.addEventListener('storage', event => {
+      if (event.key !== KEY && event.key !== null) return;
+      const loaded = parse(event.key === null ? null : event.newValue);
+      if (loaded.corrupt) return;
+      show(loaded.steps);
+      message = saved;
+      render();
+    });
     render();
     panel.hidden = false;
   }
   if (typeof module !== 'undefined' && module.exports) module.exports = { KEY, IDS, parse, init };
-  if (typeof document !== 'undefined') init(document, () => window.localStorage);
+  if (typeof document !== 'undefined') init(document, () => window.localStorage, window);
 }());

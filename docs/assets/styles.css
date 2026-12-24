@@ -114,7 +114,8 @@ details p { margin: .4rem 0; }
 .term .e { color: var(--term-bad); }
 .term .u { color: #FFFFFF; font-weight: 700; }
 .term .ln { display: block; }
-.term[data-replay] pre { max-height: 30rem; overflow-y: auto; }
+.term[data-replay] pre { max-height: 30rem; overflow-y: auto; white-space: pre-wrap; } /* the answers end long lines */
+.term[data-replay] .box { white-space: pre; }
 .term.playing .ln { visibility: hidden; }
 .term.playing .ln.on { visibility: visible; }
 .term-caption { font-size: .85rem; color: var(--muted); margin-top: -.4rem; }
@@ -181,6 +182,7 @@ body:has(#step-send:checked) .stepper a[href="#send"] .num { background: var(--i
 .step h2 { font-size: clamp(1.5rem, 2.4vw, 1.9rem); margin: 0; flex-basis: 100%; }
 .step-meta { display: flex; gap: .5rem; flex-wrap: wrap; }
 .step ol, .step ul { margin: 0 0 1rem; }
+.step pre > code { white-space: pre-wrap; overflow-wrap: anywhere; } /* the install URL is wider than its column */
 .done-when { border-left: 4px solid var(--accent); padding: .5rem .9rem; background: var(--soft); font-size: .95rem; }
 .check { display: flex; align-items: center; gap: .7rem; padding: .5rem 0; margin-top: .8rem; font-weight: 700; cursor: pointer; min-height: 44px; }
 .check input { flex: none; width: 1.35rem; height: 1.35rem; accent-color: var(--ink); }
@@ -230,7 +232,8 @@ body:has(#step-send:checked) .stepper a[href="#send"] .num { background: var(--i
   .steps-row { grid-template-columns: minmax(0, 1fr); }
   .term pre { font-size: .74rem; }
   th, td { padding: .45rem; }
-  .key-table td:first-child { white-space: normal; } /* one-line names would squeeze the meaning column */
+  .cmd-table td:first-child, .key-table td:first-child { white-space: normal; } /* one-line names would squeeze the other columns */
+  .cmd-table td:first-child { min-width: 6.5rem; } /* keeps option names from breaking inside words */
   .complete-card { padding: 1.3rem; }
 }
 @media print {
