@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Check the release workflow and the published crate offline (#98, #260)."""
 from pathlib import Path
+import os
 import re
 import subprocess
+import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,6 +70,36 @@ class ReleaseWorkflow(unittest.TestCase):
         # Both programs' archives are named cmail-*, so SHA256SUMS lists them all.
         self.assertIn('sha256sum cmail-*.tar.gz > SHA256SUMS', publish)
         self.assertIn('merge-multiple: true', publish)
+
+    def publish_calls(self, tag, exists):
+        """The gh calls of the publish step, run with a stand-in gh."""
+        script = textwrap.dedent(job(self.text, 'publish').split('- name: Publish to the GitHub release\n        run: |\n', 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = Path(tmp, 'gh')
+            gh.write_text('#!/bin/sh\necho "$@" >> "$CALLS"\n[ "$2" != view ] || exit "$VIEW_EXIT"\n')
+            gh.chmod(0o755)
+            Path(tmp, 'dist').mkdir()
+            Path(tmp, 'dist/SHA256SUMS').touch()
+            env = {'PATH': tmp + os.pathsep + os.environ['PATH'], 'CALLS': str(Path(tmp, 'calls')), 'TAG': tag,
+                   'VIEW_EXIT': '0' if exists else '1', 'GITHUB_REPOSITORY': 'owner/repo'}
+            result = subprocess.run(['bash', '-e', '-c', script], cwd=tmp, env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return Path(tmp, 'calls').read_text().splitlines()
+
+    def test_a_beta_is_published_as_a_pre_release(self):
+        # A normal release becomes "latest", which install.sh gives to everyone.
+        for tag in ('v0.9.0-beta.1', 'v1.0.0-rc.2'):
+            create = self.publish_calls(tag, exists=False)[-1]
+            self.assertIn('release create %s ' % tag, create)
+            self.assertIn(' --prerelease=true ', create)
+        create = self.publish_calls('v0.9.0', exists=False)[-1]
+        self.assertIn('release create v0.9.0 ', create)
+        self.assertIn(' --prerelease=false ', create)
+
+    def test_an_existing_release_only_gets_the_files(self):
+        calls = self.publish_calls('v0.9.0-beta.1', exists=True)
+        self.assertEqual(len(calls), 2)
+        self.assertIn('release upload v0.9.0-beta.1 ', calls[1])
 
     def test_actions_stay_pinned(self):
         uses = re.findall(r'uses: (\S+)', self.text)
