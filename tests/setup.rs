@@ -501,6 +501,41 @@ fn given(addresses: &str) -> Overrides {
 }
 
 #[test]
+fn an_inbox_on_the_domain_itself_is_refused_before_anything_is_saved_or_sent() {
+    let refused = "Hello@example.com is on example.com, whose mail is to be forwarded, so it cannot be the inbox that receives it — to use one on another domain that you can already open, pass --destination and rerun cmail setup";
+    let check = |fixture: &Fixture, result: Result<Config, Stopped>, message: &str| {
+        let Err(Stopped::Failed(Error::Config(problem))) = result else { panic!("{result:?}") };
+        assert_eq!(problem.sentence(&support::Commands), message);
+        assert_eq!(fixture.requests(), 0);
+    };
+    // Asked before the domain is known, and after.
+    let fixture = Fixture::of_files(&[]);
+    let prompts = Scripted::new(["Hello@example.com", "example.com"].map(Answer::Typed));
+    check(&fixture, first_setup(&fixture, &Context::new(&prompts)), refused);
+    assert_eq!(fixture.files(), BTreeMap::new());
+    drop(fixture); // one fixture at a time
+    let fixture = Fixture::new("DOMAIN=example.com\n");
+    let prompts = Scripted::new([Answer::Typed("Hello@example.com")]);
+    check(&fixture, setup(&fixture, &Context::new(&prompts)), refused);
+    assert_eq!(fixture.saved("DEST_EMAIL"), "");
+    drop(fixture);
+
+    // Given for the run or saved: the preview says so too. A subdomain is another domain.
+    let fixture = finished_account(Layout::File, json!([]));
+    let given = |inbox: &str| Overrides { destination: Some(inbox.into()), ..given("hello") };
+    let load = |inbox| Setup::load(fixture.config_path(), given(inbox)).unwrap();
+    let plan = |inbox| {
+        let plan = load(inbox).plan(&Context::new(&Scripted::new([]))).unwrap();
+        plan.actions.into_iter().find(|action| action.name == "destination").unwrap().state
+    };
+    assert_eq!((plan("hello@EXAMPLE.com"), plan("me@mail.example.com")), ("blocked".into(), "manual".into()));
+    let (before, asked) = (fixture.files(), fixture.requests());
+    let result = load("hello@example.com").run_in(&Context::new(&Scripted::new([])));
+    assert!(matches!(result, Err(Stopped::Failed(Error::Config(_)))), "{result:?}");
+    assert_eq!((fixture.files(), fixture.requests()), (before, asked));
+}
+
+#[test]
 fn the_plan_of_a_domain_without_a_file_uses_the_given_token_and_writes_nothing() {
     let fixture = empty_account("");
     let path = new_file(&fixture);

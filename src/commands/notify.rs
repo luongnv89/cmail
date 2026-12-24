@@ -51,7 +51,7 @@ fn read_body(ui: &Ui) -> Result<String> {
     let invalid = || {
         ui.print_input_error(
             &format!("stdin must be UTF-8 text without NUL, at most {MAX_BODY} bytes; nothing was sent"),
-            &format!("pipe plain UTF-8 text without NUL bytes, at most {MAX_BODY} bytes"),
+            Some(&format!("pipe plain UTF-8 text without NUL bytes, at most {MAX_BODY} bytes")),
         );
         Err(Error::Exit(3))
     };

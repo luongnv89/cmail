@@ -1,10 +1,11 @@
 //! GoDaddy automation through the external `gddy` CLI (opt-in: REGISTRAR=godaddy).
 
 use crate::config::{self, Config};
-use crate::context::{Context, SETUP_STEPS};
+use crate::context::{Context, Nameservers, SETUP_STEPS};
 use crate::error::{config_error, die, Problem, Result, Step};
 use crate::find_tool;
 use crate::prompt::confirm_typed;
+use crate::setup::check_inbox;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
@@ -222,6 +223,7 @@ pub fn pick_domain(ctx: &Context<'_>, config: &mut Config) -> Result<()> {
     if !config::domain_valid(&value) {
         return config_error("DOMAIN must be a domain name without a scheme or path");
     }
+    check_inbox(config.get("DEST_EMAIL"), &value)?; // before the domain is bought or saved
     if !names.contains(&value) {
         register_if_new(ctx, config, &value)?;
     }
@@ -383,12 +385,15 @@ pub fn set_nameservers(ctx: &Context<'_>, config: &Config, nameservers: &[String
         args.push(ns);
     }
     args.extend([domain.as_str(), "--env", env.as_str()]);
+    // Until the user agrees nothing is sent, so after a No or an interrupt here the nameservers are as they were.
+    ctx.reached_nameservers(Nameservers::NotReached);
     if !ctx.prompts.confirm("apply nameserver change") {
         return die(Problem::new("aborted before nameserver change")
             .next(" — ", "migrate existing DNS records to Cloudflare, then re-run ")
             .step(Step::Setup)
             .and(" when ready"));
     }
+    ctx.reached_nameservers(Nameservers::Update);
     if !gddy(ctx, config, &args, Io::Silent).0 {
         return die(Problem::new("nameserver update failed — it may still have applied")
             .next("; ", format!("check GoDaddy dashboard > domain > DNS > Nameservers or gddy domain get {domain} --env {env} --json against the desired nameservers above. Check network/authentication and domain permissions/locks; once resolved, re-run "))

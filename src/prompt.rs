@@ -73,6 +73,17 @@ pub trait Prompts {
     /// Ask for one value; a `secret` is never shown while it is typed.
     fn ask(&self, question: &str, secret: bool) -> Option<String>;
 
+    /// [`Prompts::ask`] for a value that is no secret, where `wrong` says what is wrong with an answer. A program
+    /// whose user can correct it says so and asks again; the default returns any answer, and the command stops.
+    fn ask_valid(&self, question: &str, _wrong: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        self.ask(question, false)
+    }
+
+    /// [`Prompts::choose`] for a choice the command cannot go on without, asked again in the same way.
+    fn choose_one(&self, question: &str, options: &[String]) -> Option<usize> {
+        self.choose(question, options)
+    }
+
     /// Let the user read or do something first; false when they did not continue.
     fn pause(&self) -> bool;
 
@@ -82,7 +93,16 @@ pub trait Prompts {
     /// Open `url` in a browser if possible, and always show it.
     fn open_link(&self, url: &str);
 
+    /// Whether [`Prompts::open_link`] opens the browser in this run, so that a text says so only then.
+    fn opens_links(&self) -> bool {
+        false
+    }
+
     fn progress(&self, event: Progress<'_>);
+
+    /// Everything reported since the text `first`, itself included, no longer holds; `now` says what does. For a
+    /// program that shows it again with the next question. One that has printed it keeps the default.
+    fn outdated(&self, _first: &str, _now: &str) {}
 
     /// A request about to be sent, for a program that can show such detail. Never holds a secret.
     fn request(&self, _message: &str) {}
@@ -91,6 +111,15 @@ pub trait Prompts {
     /// [`crate::context::Context::check`]; a program that offers no way to stop keeps the default.
     fn cancelled(&self) -> bool {
         false
+    }
+}
+
+/// What a text says about the link shown right after it.
+pub(crate) fn link_note(prompts: &dyn Prompts) -> &'static str {
+    if prompts.opens_links() {
+        "browser will open"
+    } else {
+        "open the link below"
     }
 }
 

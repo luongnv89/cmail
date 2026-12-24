@@ -108,6 +108,17 @@ fn a_no_or_no_answer_writes_nothing() {
 }
 
 #[test]
+fn an_address_cannot_forward_to_itself() {
+    let fixture = fixture(Layout::File, CONFIG, "hello@example.com");
+    let itself = || "Hello@example.com".to_string();
+    for action in [Action::Destination(itself()), Action::Save(itself())] {
+        let result = forward(&fixture, action, &Scripted::new([Answer::Yes]));
+        assert!(matches!(result, Err(Error::Usage(message)) if message.message.contains("cannot forward to itself")));
+    }
+    assert_eq!(fixture.requests(), 0);
+}
+
+#[test]
 fn an_unregistered_inbox_is_registered_only_after_a_yes() {
     for layout in LAYOUTS {
         let question = "confirm: Register new@example.org and send Cloudflare's verification email to it?";

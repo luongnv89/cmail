@@ -5,10 +5,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import socket
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -127,6 +130,13 @@ esac''')
         result = self.invoke('--version', env={'ENV_FILE': '/does/not/exist'})
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, 'cmail ' + (ROOT / 'VERSION').read_text().strip() + '\n')
+
+    def test_version_after_a_command_is_that_of_the_binary(self):
+        version = self.invoke('--version').stdout
+        for args in (('list', '--version'), ('config', 'set', '-V')):
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, version, ''))
 
     def app_stub(self, directory):
         """A fake cmail-app in directory that records its arguments, one per line, and exits 0."""
@@ -281,6 +291,43 @@ esac''')
         self.assertEqual(argv.read_text(), 'app\n', 'the launcher must open cmail through `cmail app`')
 
     @unittest.skipUnless(sys.platform == 'darwin', 'the launcher bundle is macOS only')
+    def test_the_launcher_finds_the_cmail_of_the_installer_without_a_shell_path(self):
+        home, installed = self.directory / 'home', self.copied_cmail()
+        (home / '.local' / 'bin').mkdir(parents=True)
+        install = lambda: subprocess.run([str(installed / 'cmail'), 'app', '--install-launcher'], text=True, capture_output=True, timeout=20,
+                                         env=dict(self.env, HOME=str(home), PATH='/usr/bin:/bin'))
+        result = install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('cmail-app was not found next to cmail or on PATH, so the launcher opens nothing', result.stderr)
+        self.app_stub(installed)
+        self.assertNotIn('cmail-app was not found', install().stderr)
+        # Finder gives an app this PATH, not the one of a shell.
+        argv, stub = self.directory / 'installer-argv', home / '.local' / 'bin' / 'cmail'
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > ' + shlex.quote(str(argv)) + '\n')
+        stub.chmod(0o700)
+        # It runs as a copy that looks in directories of the test, never in those of Homebrew on this machine.
+        script = (home / 'Applications' / 'cmail.app' / 'Contents' / 'MacOS' / 'cmail-launcher').read_text()
+        launcher = self.directory / 'launcher'
+        brewed = [self.directory / 'opt-homebrew', self.directory / 'usr-local']
+        for real, own in zip(('/opt/homebrew/bin/cmail', '/usr/local/bin/cmail'), brewed):
+            self.assertIn(real, script)
+            script = script.replace(real, shlex.quote(str(own / 'cmail')))
+        self.assertNotRegex(script.split('echo', 1)[0], '/opt/homebrew|/usr/local')
+        launcher.write_text(script)
+        def opened():
+            result = subprocess.run(['/bin/sh', str(launcher)], text=True, capture_output=True, timeout=5,
+                                    env={'HOME': str(home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return argv.read_text()
+        self.assertEqual(opened(), 'app\n')
+        # One that Homebrew keeps up to date comes before an older one of the installer.
+        for own in reversed(brewed):
+            own.mkdir()
+            (own / 'cmail').write_text('#!/bin/sh\nprintf "%s\\n" ' + own.name + ' "$@" > ' + shlex.quote(str(argv)) + '\n')
+            (own / 'cmail').chmod(0o700)
+            self.assertEqual(opened(), own.name + '\napp\n')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the launcher bundle is macOS only')
     def test_app_install_launcher_survives_a_brew_upgrade(self):
         home = self.directory / 'home'
         home.mkdir()
@@ -353,6 +400,89 @@ esac''')
                 self.assertEqual(result.stdout, '')
                 self.assertIn('cmail:', result.stderr)
         self.assertFalse(self.calls.exists())
+
+    def test_usage_errors_say_what_is_missing_or_accepted(self):
+        for args, message in ((('forward',), 'arguments were not provided: <ADDRESS>'),
+                              (('config', 'set'), 'arguments were not provided: <KEY>'),
+                              (('completion', 'powershell'), "'<SHELL>' [possible values: bash, zsh, fish]"),
+                              (('sending', 'enable', '--dmarc', 'strict'), '[possible values: auto, none, reject]'),
+                              (('stauts',), "unrecognized subcommand 'stauts' — some similar subcommands exist: 'setup', 'status'")):
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr.splitlines()[0])
+
+    def test_a_wrong_value_hints_at_the_help_that_lists_the_accepted_ones(self):
+        for args, command in ((('config', 'set', 'DOMIAN', 'x'), 'config set'), (('setup', '--registrar', 'foo'), 'setup'),
+                              (('-c', 'list', 'sending', 'enable', '--dmarc', 'foo'), 'sending enable'),
+                              (('completion', 'powershell'), 'completion')):
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stderr.splitlines()[-1], f'hint: cmail {command} --help')
+
+    def test_the_config_hint_is_only_for_a_wrong_configuration(self):
+        hint = 'correct the private config'
+        result = self.invoke('list', '--domain', 'not_a_domain')
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('DOMAIN has an invalid value; give --domain a domain name such as example.com, not "not_a_domain"\n', result.stderr)
+        self.assertNotIn(hint, result.stderr)
+        self.config.write_text(FIXTURE.replace('DEST_EMAIL', '#'))
+        result = self.invoke('config', 'check')
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(hint, result.stderr)
+
+    def test_list_and_status_name_setup_when_nothing_is_configured(self):
+        self.config.write_text('')
+        for command in ('list', 'status'):
+            with self.subTest(command=command):
+                result = self.invoke(command)
+                self.assertEqual((result.returncode, result.stdout), (3, ''), result.stderr)
+                self.assertIn('CLOUDFLARE_API_TOKEN are required; run cmail setup first\n', result.stderr)
+                self.assertNotIn('hint:', result.stderr)
+
+    def test_a_chosen_file_that_does_not_exist_is_named(self):
+        typo = self.directory / 'typo.env'
+        message = f"CLOUDFLARE_API_TOKEN are required, and {typo} does not exist — run cmail --config '{typo}' setup first\n"
+        for args in (('list',), ('status',), ('forward', 'hello')):
+            with self.subTest(args=args):
+                result = self.invoke(*args, '--config', str(typo))
+                self.assertEqual((result.returncode, result.stdout), (3, ''), result.stderr)
+                self.assertIn(message, result.stderr)
+        self.assertFalse(typo.exists())
+
+    def test_config_show_and_check_say_that_the_file_does_not_exist(self):
+        typo = self.directory / 'typo.env'
+        create = f"cmail --config '{typo}' config init"
+        result = self.invoke('config', 'show', '--config', str(typo))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'{typo} does not exist; to create it, run {create}\n', result.stderr)
+        result = self.invoke('config', 'check', '--config', str(typo), '--format', 'json')
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(f'DOMAIN is required, and {typo} does not exist; to create it, run {create}\n', result.stderr)
+        [check] = json.loads(result.stdout)['data']['checks']
+        self.assertEqual(check['message'], 'configuration missing')
+        self.assertIn(f'Run {create}, then', check['next'])
+        self.assertFalse(typo.exists())
+
+    def test_a_wrong_environment_setting_is_named(self):
+        for env, message in (({'CMAIL_VERBOSE': 'yes'}, 'CMAIL_VERBOSE must be 0 or 1'),
+                             ({'CMAIL_QUIET': 'true'}, 'CMAIL_QUIET must be 0 or 1'),
+                             ({'CMAIL_VERBOSE': '1', 'CMAIL_QUIET': '1'}, 'CMAIL_VERBOSE and CMAIL_QUIET cannot both be 1'),
+                             ({'CMAIL_FORMAT': 'xml'}, 'CMAIL_FORMAT must be text or json'),
+                             ({'CMAIL_TIMEOUT': '0'}, 'CMAIL_TIMEOUT must be a positive integer (at most 999999 seconds)')):
+            with self.subTest(env=env):
+                result = self.invoke('config', 'path', env=env)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_a_wrong_time_limit_names_the_accepted_range(self):
+        for args in (('--timeout', 'abc', 'list'), ('--timeout', '9' * 20, 'list'), ('--timeout', '0', 'list'),
+                     ('setup', '--wait-timeout', '1000000'), ('sending', 'enable', '--wait-timeout', '1.5')):
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("<SECONDS>': must be a positive integer (at most 999999 seconds)", result.stderr)
 
     def test_config_path_has_no_side_effects(self):
         target = self.directory / 'absent'
@@ -517,7 +647,42 @@ esac''')
         self.assertEqual(result.returncode,1,result.stderr)
         self.assertIn('Open: https://dash.cloudflare.com/profile/api-tokens',result.stderr)
         self.assertIn('no token input',result.stderr)
+        self.assertNotIn('browser will open',result.stderr)
         self.assertNotIn('browser',self.calls.read_text() if self.calls.exists() else '')
+
+    def test_token_steps_say_whether_the_browser_opens(self):
+        self.cloudflare()
+        for opener in ('open','xdg-open','wslview'):
+            self.tool(opener, 'printf "browser\\n" >> "$TEST_CALLS"')
+        path=self.without_gddy()
+        no_token=FIXTURE.replace('CLOUDFLARE_API_TOKEN=synthetic-token\n','')
+        for command, text in ((('setup',),no_token),(('sending','enable'),FIXTURE+'CF_ZONE_ID='+self.zone+'\n')):
+            for option, said, opened in ((('--no-browser',),'(open the link below)',False),((),'(browser will open)',True)):
+                with self.subTest(command=command,option=option):
+                    self.config.write_text(text)
+                    self.calls.unlink(missing_ok=True)
+                    result=self.tty_run(*command,*option,answer='\x04',env={'PATH':path,'BROWSER':''})
+                    self.assertIn('Create it now '+said,result.stderr)
+                    self.assertIn('Open: https://dash.cloudflare.com/profile/api-tokens',result.stderr)
+                    self.assertEqual('browser' in (self.calls.read_text() if self.calls.exists() else ''),opened)
+
+    def test_list_says_on_a_terminal_when_no_mail_is_forwarded(self):
+        self.cloudflare()
+        zone, routing = self.fixtures['/zones/'+self.zone]['result'], self.fixtures['/zones/'+self.zone+'/email/routing']['result']
+        self.fixtures['/zones/'+self.zone+'/email/routing/rules/catch_all'] = {'success': True, 'result': None}
+        styled = {'FORCE_COLOR': '1', 'NO_COLOR': '1', 'COLUMNS': '200'}
+        for status, enabled, said in (('active', True, None), ('active', False, 'no mail is forwarded: Email Routing is disabled for example.com — run cmail setup to enable it'),
+                                      ('pending', True, 'no mail is forwarded yet: example.com is pending at Cloudflare — run cmail setup to finish')):
+            with self.subTest(status=status, enabled=enabled):
+                zone['status'], routing['enabled'] = status, enabled
+                self.save_responses()
+                result = self.invoke('list', env=styled)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(said, result.stderr) if said else self.assertEqual(result.stderr, '')
+                # Scripts get the same records, no warning and no further request.
+                self.calls.unlink()
+                self.assertEqual(self.invoke('list').stderr, '')
+                self.assertNotIn('/email/routing ', self.calls.read_text())
 
     def test_status_json_and_text(self):
         self.cloudflare()
@@ -647,6 +812,16 @@ esac''')
         result=self.invoke('status','--format=json','--timeout=7','--verbose')
         self.assertIn('(timeout 7s)',result.stderr)
         self.assertIn('gddy auth status',self.calls.read_text())
+
+    def test_a_request_that_reaches_the_time_limit_names_the_limit(self):
+        self.cloudflare()
+        with socket.create_server(('127.0.0.1', 0)) as silent:  # it takes the connection and never answers
+            url = 'http://127.0.0.1:%d/client/v4' % silent.getsockname()[1]
+            result = self.invoke('--timeout', '1', 'list', env={'CMAIL_CF_API': url})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Cloudflare did not answer within 1s — try again; --timeout gives each request more time', result.stderr)
+        self.assertIn('(no answer within 1s)', result.stderr)
+        self.assertNotIn('Network Error', result.stderr)
 
     def test_online_doctor_manual_mode_skips_godaddy(self):
         self.cloudflare()
@@ -847,6 +1022,32 @@ esac''')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertTrue(json.loads(result.stdout)['data']['blockers'])
         self.assertNotIn('POST',self.calls.read_text())
+        # Each blocker names what it blocks.
+        for rule in ('hello','contact'):
+            self.fixtures['/zones/'+self.zone+'/email/routing/rules?per_page=50&page=1']['result'].append(
+                {'enabled':False,'matchers':[{'value':rule+'@example.com'}],'actions':[]})
+        self.save_responses()
+        blockers=json.loads(self.invoke('setup','--dry-run','--format=json').stdout)['data']['blockers']
+        self.assertEqual([b.split(': ')[0] for b in blockers],['hello@example.com','contact@example.com'])
+
+    def test_failed_preview_names_the_step_that_failed(self):
+        zone='/zones/'+'a'*32
+        for path,step,advice in (('/user/tokens/verify','Cloudflare API token','CLOUDFLARE_API_TOKEN'),
+                                 ('/zones?name=example.com','Cloudflare zone: example.com','Zone Resources'),
+                                 (zone+'/email/routing','Enable Cloudflare Email Routing','Zone Settings'),
+                                 (zone+'/email/routing/rules?per_page=50&page=1','Forwarding addresses','Email Routing Rules'),
+                                 ('/accounts/'+'b'*32+'/email/routing/addresses?per_page=50&page=1',
+                                  'Destination address: owner@example.net','Email Routing Addresses')):
+            with self.subTest(step=step):
+                self.cloudflare()
+                self.fixtures[path]={'success':False,'errors':[{'message':'denied'}],'_status':403}
+                self.save_responses()
+                result=self.invoke('setup','--dry-run')
+                self.assertEqual(result.returncode,1,result.stderr)
+                stop=result.stderr.split('Setup stopped at: ')[1]
+                self.assertTrue(stop.startswith(step+'\n'),stop)
+                self.assertIn(advice,stop)
+                self.assertNotIn('config set',stop)
 
     def test_send_as_requires_terminal_without_writes(self):
         before=self.config.read_bytes()
@@ -919,6 +1120,30 @@ esac''')
         result=self.invoke('config','check','--format=json',env={'CLOUDFLARE_API_TOKEN':''})
         self.assertEqual(result.returncode,3)
         self.assertEqual(json.loads(result.stdout)['data']['checks'][0]['state'],'fail')
+
+    def test_a_refused_setting_gets_a_hint_with_what_it_takes(self):
+        help_text=re.sub(r'\s+',' ',self.invoke('config','set','--help').stdout)
+        for key,value,takes in (('ADDRESSES','hello@secret.example','local parts separated by commas, such as hello,contact'),
+                                ('REGISTRAR','secret-one','manual or godaddy'),('CF_ACCOUNT_ID','secret','an ID of 32 hexadecimal digits')):
+            with self.subTest(key=key):
+                self.config.write_text(FIXTURE)
+                result=self.invoke('config','set',key,value)
+                self.assertIn(f'cmail: {key} has invalid input\nhint: {key} takes {takes}',result.stderr)
+                self.config.write_text(re.sub(f'(?m)^{key}=.*\n','',FIXTURE)+f'{key}={value}\n')
+                checked=self.invoke('config','check')
+                self.assertIn(f'cmail: {key} has an invalid value\nhint: {key} takes {takes}',checked.stderr)
+                self.assertNotIn('secret',result.stdout+result.stderr+checked.stdout+checked.stderr)
+                self.assertIn(f'{key}: {takes}',help_text)
+
+    def test_config_check_reports_every_problem_at_once(self):
+        self.config.write_text('DOMAIN=example.com\nADDRESSES=a@b\nREGISTRAR=other\n')
+        result=self.invoke('config','check','--format=json')
+        self.assertEqual(result.returncode,3)
+        reasons=['ADDRESSES has an invalid value','REGISTRAR has an invalid value','DEST_EMAIL is required','CLOUDFLARE_API_TOKEN is required']
+        [check]=json.loads(result.stdout)['data']['checks']
+        self.assertEqual(check['message'],'configuration invalid or incomplete: '+'; '.join(reasons))
+        for reason in reasons:
+            self.assertIn(f'cmail: {reason}\n',result.stderr)
 
     def test_config_set_registrar_validation(self):
         for value in ('godaddy','manual'):
@@ -1208,6 +1433,35 @@ esac''')
         self.server.payloads = str(self.payloads)
         self.save_responses()
 
+    def test_an_interrupt_during_the_change_says_that_the_outcome_is_unknown(self):
+        import pty
+        for slow, said in (('PUT', True), ('GET '+'r1', True), ('GET', False)):  # the change, its read-back, a read
+            with self.subTest(slow=slow):
+                self.forward_fixtures()
+                reached, release, answer = threading.Event(), threading.Event(), self.server.answer
+                def held(method, path, *args):
+                    if method == slow.split()[0] and path.endswith(slow.partition(' ')[2]):
+                        reached.set()
+                        release.wait(10)
+                        return None, None  # nobody waits for the answer any more
+                    return answer(method, path, *args)
+                self.server.answer = held
+                master, slave = pty.openpty()
+                try:
+                    os.write(master, b'y\n')
+                    proc = subprocess.Popen([str(BIN), 'forward', 'hello', '--destination', self.NEW], stdin=slave,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+                    self.assertTrue(reached.wait(10))
+                    proc.send_signal(signal.SIGINT)
+                    _, err = proc.communicate(timeout=10)
+                finally:
+                    release.set()
+                    os.close(slave)
+                    os.close(master)
+                self.assertEqual(proc.returncode, 130, err)
+                unknown = 'its outcome is unknown — check with cmail list before retrying'
+                self.assertIn(unknown, err) if said else self.assertNotIn('unknown', err)
+
     def tty_forward(self, *args, answer='y\n', env=None):
         return self.tty_run('forward', *args, answer=answer, env=env)
 
@@ -1428,6 +1682,10 @@ esac''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIs(self.sent()[0]['body']['enabled'], False)
         self.assertIn('is disabled and stays disabled', result.stderr)
+        self.assertIn('The disabled rule for hello@example.com now points to new@example.org (was owner@example.net); '
+                      'it remains disabled.', result.stdout)
+        self.assertNotIn('now forwards', result.stdout + result.stderr)
+        self.assertNotIn('Test it', result.stdout)
 
     def test_forward_destination_output_matches_v0_6_0(self):
         # Captured from the released v0.6.0 binary: --destination must not change when
@@ -1654,6 +1912,14 @@ esac''')
         self.assertIn('nothing changed', again.stdout)
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual(self.writes(), [])
+
+    def test_forward_prints_the_command_to_rerun_on_one_line_at_any_width(self):
+        self.forward_fixtures(verified=None)
+        for columns in ('60', '80', '90', '100', '120'):
+            styled = {'FORCE_COLOR': '1', 'NO_COLOR': '1', 'COLUMNS': columns}
+            result = self.tty_run('forward', 'hello', '--destination', self.NEW, env=styled)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"cmail forward hello@example.com --destination '{self.NEW}'. ", result.stderr.replace('.\n', '. '))
 
     def test_forward_hints_reuse_explicit_config(self):
         self.forward_fixtures(verified=None)

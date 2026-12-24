@@ -2,7 +2,8 @@
 
 use crate::ui::Ui;
 use std::io::{self, BufRead, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// Process-wide like the terminal on stdin it belongs to: the signal thread restores it.
@@ -80,6 +81,19 @@ pub fn sleep(seconds: u64) {
     std::thread::sleep(Duration::from_secs(seconds));
 }
 
+/// A signal is ending the process.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// How long the process still lives when what `ui` says at a signal cannot be printed.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
+/// Wait for the end if a signal came: its exit code counts, not the one of a run that ends meanwhile.
+pub fn leave_to_signal() {
+    while ENDING.load(Ordering::SeqCst) {
+        std::thread::park();
+    }
+}
+
 /// SIGINT exits 130 and SIGTERM 143, after restoring echo and telling `ui`.
 pub fn install_signal_handlers(ui: Arc<Ui>) {
     use signal_hook::consts::{SIGINT, SIGTERM};
@@ -88,10 +102,18 @@ pub fn install_signal_handlers(ui: Arc<Ui>) {
     };
     std::thread::spawn(move || {
         if let Some(signal) = signals.forever().next() {
+            ENDING.store(true, Ordering::SeqCst);
             restore_echo();
-            ui.interrupt();
-            let _ = io::stderr().flush();
-            std::process::exit(if signal == SIGINT { 130 } else { 143 });
+            // On a thread of its own: printing panics when nobody reads stderr any more, and waits for ever when a
+            // reader has stopped or the main thread, which waits for one, has the lock.
+            let (told, telling) = mpsc::channel::<()>();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _told = told;
+                ui.interrupt();
+            });
+            let _ = telling.recv_timeout(LAST_WORDS); // ends at once when that thread does
+                                                      // Not `exit`, which can wait for stdout. Nothing is lost: stderr has no buffer, and results end a line.
+            unsafe { libc::_exit(if signal == SIGINT { 130 } else { 143 }) };
         }
     });
 }

@@ -4,7 +4,7 @@
 //! `Forward::load` reads the configuration, then `Forward::run` does the work, so a program can
 //! refuse in between (the command line does, without a terminal).
 
-use crate::cloudflare::{destination, destination_state, nonempty_str, rules_for, Cf};
+use crate::cloudflare::{destination, destination_state, nonempty_str, rules_for, unset_first, Cf};
 use crate::config::{self, Config, Locked, Overrides, Source};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Input, Problem, Result, Step};
@@ -337,7 +337,14 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     let address = format!("{local}@{domain}");
     let switched = !matches!(action, Action::Destination(_));
     let run = Run { ctx, address: &address, domain: other_domain.as_ref().map(|_| domain.as_str()) };
+    const ITSELF: &str = "must be another inbox: an address cannot forward to itself";
     match &action {
+        Action::Destination(new) if new.eq_ignore_ascii_case(&address) => {
+            return usage(Problem::with(Input::Destination, ITSELF));
+        }
+        Action::Save(inbox) if inbox.eq_ignore_ascii_case(&address) => {
+            return usage(Problem::with(Input::SavedInbox, ITSELF));
+        }
         // Looser than --save: an inbox the configuration cannot hold still works here.
         Action::Destination(new) if !config::email_shaped(new) => {
             return usage(Problem::with(Input::Destination, "must be an email address such as you@example.net"));
@@ -364,7 +371,7 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
             return die(Problem::new(format!(
                 "zone {zone_id} is not {domain} or returned malformed data — nothing was changed"
             ))
-            .next("; ", "check CF_ZONE_ID in ")
+            .next("; ", format!("{}check CF_ZONE_ID in ", unset_first(&zone_id)))
             .step(Step::Settings)
             .and(" and the Cloudflare dashboard"))
         }
@@ -391,7 +398,11 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
         ));
     };
     if matches!(&action, Action::Destination(new) if old.eq_ignore_ascii_case(new)) {
-        run.ctx.result(format!("{address} already forwards to {old}; nothing changed."));
+        run.ctx.result(if enabled {
+            format!("{address} already forwards to {old}; nothing changed.")
+        } else {
+            format!("The disabled rule for {address} already points to {old}; nothing changed.")
+        });
         return Ok(());
     }
 
@@ -405,8 +416,8 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
         Action::Switch => (choose(&config, &destinations, &old, enabled, &run)?, Action::Switch),
     };
     let rerun = Step::Forward(run.rerun(action));
-    let still = current_target(&address, &old, enabled || !switched, false);
-    let unchanged = current_target(&address, &old, enabled || !switched, true);
+    let still = current_target(&address, &old, enabled, false);
+    let unchanged = current_target(&address, &old, enabled, true);
     let Some(dest) = destination(&destinations, &new) else {
         run.ctx.warn(format!(
             "{new} is not a Cloudflare destination address yet; Cloudflare forwards only to verified destinations"
@@ -440,7 +451,7 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
         warn_disabled();
     }
     run.ctx.text(&format!("{address}: {old} -> {new}\n"));
-    let question = if switched && !enabled {
+    let question = if !enabled {
         format!("Change the destination of the disabled rule for {address}?")
     } else {
         format!("Change where {address} forwards?")
@@ -450,7 +461,7 @@ fn forward(loaded: Forward, ctx: &Context<'_>) -> Result<()> {
     }
     cf.update_rule_forward(ctx, &zone_id, &rule, &new)?;
     sync_config(&mut config, &rules, &rule, &new, switched, &run);
-    if switched && !enabled {
+    if !enabled {
         run.ctx
             .result(format!("The disabled rule for {address} now points to {new} (was {old}); it remains disabled."));
     } else {
@@ -569,7 +580,7 @@ fn sync_config(config: &mut Config, before: &[Value], changed: &Value, dest: &st
             Err(error) => Err(error),
         };
         match stored {
-            Ok(()) if switched && changed["enabled"] != true => {
+            Ok(()) if changed["enabled"] != true => {
                 run.ctx.done(&format!("saved DEST_EMAIL={dest}: the rule for {address} remains disabled"))
             }
             Ok(()) => run.ctx.done(&format!("saved DEST_EMAIL={dest}: every configured address now forwards there")),

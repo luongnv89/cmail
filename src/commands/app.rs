@@ -19,19 +19,19 @@ const PROGRAM: &str = "cmail-app";
 const LAUNCHER: &str = "cmail-launcher";
 const BUNDLE: &str = "cmail.app";
 
-/// The launcher script. It resolves cmail when it runs — on PATH, then in the Homebrew
-/// prefixes a GUI session's PATH may not carry — and stores no versioned install path, so a
-/// brew upgrade never invalidates the bundle. It opens cmail through `cmail app`, so how the
+/// The launcher script. It resolves cmail when it runs — on PATH, then in the Homebrew prefixes and
+/// last where install.sh puts it, which a GUI session's PATH may not carry — and stores no versioned install path, so a
+/// brew upgrade never invalidates the bundle, and an old copy of install.sh does not hide a newer one of Homebrew. It opens cmail through `cmail app`, so how the
 /// app starts stays defined in one place.
 const LAUNCHER_SCRIPT: &str = r#"#!/bin/sh
 # Written by cmail app --install-launcher. Resolves cmail when it runs, so a brew
 # upgrade never invalidates this bundle; it stores no versioned install path.
-for cmail in "$(command -v cmail 2>/dev/null)" /opt/homebrew/bin/cmail /usr/local/bin/cmail; do
+for cmail in "$(command -v cmail 2>/dev/null)" /opt/homebrew/bin/cmail /usr/local/bin/cmail "$HOME/.local/bin/cmail"; do
     if [ -n "$cmail" ] && [ -x "$cmail" ]; then
         exec "$cmail" app "$@"
     fi
 done
-echo "cmail was not found on PATH, in /opt/homebrew/bin or /usr/local/bin — install it with: brew install luongnv89/tap/cmail" >&2
+echo "cmail was not found on PATH, in /opt/homebrew/bin, /usr/local/bin or ~/.local/bin — install it with: brew install luongnv89/tap/cmail" >&2
 exit 1
 "#;
 
@@ -50,7 +50,7 @@ const INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 /// Replace this process with cmail-app; returns only when it cannot start.
 pub fn launch(config: Option<&str>) -> Result<()> {
-    let Some(program) = beside_cmail().or_else(|| find_in_path(PROGRAM)) else {
+    let Some(program) = app_program() else {
         return die(Problem::new(format!("{PROGRAM} was not found next to cmail or on PATH"))
             .next(" — ", format!("install {PROGRAM} next to cmail; the other commands work without it")));
     };
@@ -93,6 +93,9 @@ pub fn install_launcher() -> Result<()> {
             eprintln!("warning: could not ad-hoc sign {} — the bundle still opens ({error})", bundle.display())
         }
     }
+    if app_program().is_none() {
+        eprintln!("warning: {PROGRAM} was not found next to cmail or on PATH, so the launcher opens nothing until it is installed");
+    }
     println!("Created {} — open it to start cmail.", bundle.display());
     println!("It resolves cmail when it runs, so it keeps working across brew upgrades; run this command again to refresh it.");
     Ok(())
@@ -118,6 +121,11 @@ fn write_launcher_bundle(applications: &Path) -> Result<PathBuf> {
 /// A runtime failure that names the path that could not be written and why.
 fn io_failure(action: &str, path: &Path, error: std::io::Error) -> Error {
     Error::Fail(Problem::new(format!("could not {action} {}: {error}", path.display())))
+}
+
+/// The cmail-app that cmail opens: the one beside it, else the one on PATH.
+fn app_program() -> Option<PathBuf> {
+    beside_cmail().or_else(|| find_in_path(PROGRAM))
 }
 
 /// The cmail-app installed beside this cmail, which belongs to it.

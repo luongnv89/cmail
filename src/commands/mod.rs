@@ -17,6 +17,7 @@ use crate::error::{config_error, Problem, Result, Step};
 use crate::term;
 use crate::ui::Ui;
 use cmail::program::{can_be_for_another, Program};
+use cmail::store::{shown, Store};
 use std::path::{Path, PathBuf};
 
 /// What [`select`] found for a run.
@@ -207,6 +208,17 @@ fn needs_settings(command: &Command) -> bool {
     )
 }
 
+/// Refuse a --domain that is not a domain name, before it can name the wrong file. Setup has its own words for it.
+fn refuse_wrong_domain(command: Option<&Command>, given: Option<&str>) -> Result<()> {
+    match given.filter(|domain| !config::domain_valid(domain) && !matches!(command, Some(Command::Setup(_)))) {
+        None => Ok(()),
+        Some(domain) => {
+            let problem = Problem::new("DOMAIN has an invalid value");
+            config_error(problem.next("; ", format!("give --domain a domain name such as example.com, not {domain:?}")))
+        }
+    }
+}
+
 /// Refuse the path of the file that a domain had, once the domain is not in domains.json either. A script can
 /// name it long after the domain was removed, so the error says which domain that was. `option` is the file
 /// given with --config.
@@ -378,6 +390,23 @@ fn warn_ignored(ui: &Ui, command: Option<&Command>, source: &Source) {
     }
 }
 
+/// Name the fields in domains.json that cmail does not use for the domain of this run: a misspelled one looks saved.
+fn warn_unknown(ui: &Ui, source: &Source) {
+    let Ok(place) = source.place() else { return }; // the command reports it
+    if let (Some(domain), Ok(Some(store))) =
+        (place.domain(source.domain.as_deref()), config::store_beside(place.path()))
+    {
+        warn_unknown_of(ui, &store, &domain);
+    }
+}
+
+fn warn_unknown_of(ui: &Ui, store: &Store, domain: &str) {
+    for field in store.unknown_fields(domain) {
+        let domain = shown(&[domain]);
+        ui.warn(&format!("domains.json: {field} of {domain} is not a setting this cmail knows, so it is ignored"));
+    }
+}
+
 /// Name `cmail config migrate` once a command is done with the files of the old layout. Only for a person at a
 /// terminal: cron mails what a job prints, and scripts read it.
 fn mention_migration(ui: &Ui, command: Option<&Command>, path: &Path) {
@@ -411,7 +440,8 @@ fn run(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source, domain
     let command = invocation.cli.command.as_ref();
     let option = invocation.cli.global.config.as_deref();
     let chosen = config::is_chosen(option);
-    let mut domain = domain.and_then(|()| refuse_removed(ui, command, &path, option));
+    let wrong = refuse_wrong_domain(command, invocation.cli.global.domain.as_deref());
+    let mut domain = wrong.and(domain).and_then(|()| refuse_removed(ui, command, &path, option));
     if let (Ok(()), Some(command)) = (&domain, command) {
         require_file(ui, command, &path, chosen)?;
     }
@@ -443,7 +473,10 @@ fn run(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source, domain
             config_cmd::migrate(ctx, ui, &path.path, *dry_run, *yes)
         }
         Command::Config { command: Some(sub) } => {
-            config_cmd::run(ui, sub, path, domain, invocation.cli.global.config.is_some())
+            if matches!(sub, ConfigCommand::Show | ConfigCommand::Check) {
+                warn_unknown(ui, &path);
+            }
+            config_cmd::run(ui, sub, path, domain, invocation.cli.global.config.as_deref())
         }
         Command::Config { command: None } => Ok(()),
         Command::Domains { command: Some(sub) } => domains::run(ctx, ui, sub, &path.path),

@@ -1,7 +1,7 @@
 //! Command tree, option rules, help text, and usage errors (exit 2).
 //! Parsing happens before configuration, dependency checks, or provider access.
 
-use crate::config::{is_secret, KEYS};
+use crate::config::{accepted, is_secret, KEYS};
 use crate::style::{Mode, Tier};
 use clap::builder::styling::{Ansi256Color, AnsiColor, Color, RgbColor, Style, Styles};
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
@@ -132,6 +132,18 @@ such as DOMAIN or CLOUDFLARE_API_TOKEN, and asks before it changes it.
 With --install-launcher (macOS), create a launcher app in ~/Applications that
 opens cmail and keeps working across brew upgrades.";
 
+const COMPLETION_ABOUT: &str = "\
+Print a completion script. To install it:
+
+bash:
+  mkdir -p ~/.local/share/bash-completion/completions
+  cmail completion bash > ~/.local/share/bash-completion/completions/cmail
+zsh:
+  cmail completion zsh > \"${fpath[1]}/_cmail\"
+fish:
+  mkdir -p ~/.config/fish/completions
+  cmail completion fish > ~/.config/fish/completions/cmail.fish";
+
 const NOTIFY_ABOUT: &str = "\
 Send a plain-text message through Cloudflare Email Sending to your own verified
 destination inbox (default: DEST_EMAIL) from LOCAL@DOMAIN, using CF_SENDING_TOKEN.
@@ -184,8 +196,14 @@ pub struct Global {
     #[arg(long, global = true)]
     pub no_browser: bool,
     /// HTTP request timeout (default: CMAIL_TIMEOUT or 30)
-    #[arg(long, global = true, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..=999_999))]
+    #[arg(long, global = true, value_name = "SECONDS", value_parser = seconds)]
     pub timeout: Option<u32>,
+}
+
+/// The value of an option that is a time limit.
+fn seconds(value: &str) -> Result<u32, String> {
+    let limit = value.parse().ok().filter(|limit| (1..=999_999).contains(limit));
+    limit.ok_or_else(|| "must be a positive integer (at most 999999 seconds)".into())
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,9 +301,7 @@ pub enum Command {
         install_launcher: bool,
     },
     /// Print bash, zsh, or fish completions
-    #[command(
-        long_about = "Print a completion script.\n  bash: cmail completion bash > ~/.local/share/bash-completion/completions/cmail\n  zsh:  cmail completion zsh > \"${fpath[1]}/_cmail\"\n  fish: cmail completion fish > ~/.config/fish/completions/cmail.fish"
-    )]
+    #[command(long_about = COMPLETION_ABOUT)]
     Completion {
         #[arg(value_enum)]
         shell: Shell,
@@ -309,7 +325,7 @@ pub struct SetupArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Limit each activation/verification wait
-    #[arg(long, value_name = "SECONDS", default_value_t = 1200, value_parser = clap::value_parser!(u64).range(1..=999_999))]
+    #[arg(long, value_name = "SECONDS", default_value_t = 1200, value_parser = |value: &str| seconds(value).map(u64::from))]
     pub wait_timeout: u64,
 }
 
@@ -344,7 +360,7 @@ pub struct SendingEnableArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Limit the wait for a hand-added _dmarc record
-    #[arg(long, value_name = "SECONDS", default_value_t = 1200, value_parser = clap::value_parser!(u64).range(1..=999_999))]
+    #[arg(long, value_name = "SECONDS", default_value_t = 1200, value_parser = |value: &str| seconds(value).map(u64::from))]
     pub wait_timeout: u64,
 }
 
@@ -381,7 +397,7 @@ pub enum ConfigCommand {
     #[command(long_about = CONFIG_SET_ABOUT)]
     Set {
         /// Setting to update
-        #[arg(value_name = "KEY", value_parser = PossibleValuesParser::new(KEYS))]
+        #[arg(value_name = "KEY", value_parser = PossibleValuesParser::new(KEYS), long_help = key_help())]
         key: String,
         /// Literal value; mutually exclusive with --stdin
         #[arg(value_name = "VALUE", conflicts_with = "stdin")]
@@ -487,6 +503,12 @@ pub fn print_help(stdout: &Mode) {
     let _ = command(stdout).print_help();
 }
 
+/// What each setting takes, for `config set --help`.
+fn key_help() -> String {
+    let lines = KEYS.iter().filter_map(|key| Some(format!("\n{key}: {}", accepted(key)?)));
+    format!("Setting to update, and what it takes; an empty value clears it\n{}\n", lines.collect::<String>())
+}
+
 fn strip_ansi(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
@@ -504,6 +526,27 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// What a usage error says, in one line: with the missing arguments, the accepted values and the similar names
+/// that clap puts on lines of their own, but without its usage and help lines.
+fn usage_message(rendered: &str) -> String {
+    let details = |line: &&str| !line.starts_with("Usage:") && !line.starts_with("For more information");
+    let mut message = String::new();
+    for line in rendered.lines().take_while(details).map(str::trim).filter(|line| !line.is_empty()) {
+        let (joint, text) = match line.strip_prefix("tip: ") {
+            _ if message.is_empty() => ("", line.trim_start_matches("error: ")),
+            Some(tip) => (" — ", tip),
+            None if message.ends_with(':') || line.starts_with('[') => (" ", line),
+            None => (", ", line),
+        };
+        message.push_str(joint);
+        message.push_str(text);
+    }
+    if message.is_empty() {
+        message.push_str("invalid arguments");
+    }
+    message
+}
+
 /// The failing command's path, from clap's usage line ("Usage: cmail config set ...").
 fn usage_path(rendered: &str) -> String {
     rendered
@@ -518,6 +561,35 @@ fn usage_path(rendered: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The same from the arguments, for an error without a usage line, such as one about a value.
+fn args_path(cmd: &mut clap::Command, words: &[String]) -> String {
+    cmd.build(); // so that each command knows the global options
+    let (mut current, mut path) = (&*cmd, Vec::new());
+    let mut words = words.iter().take_while(|word| *word != "--");
+    while let Some(word) = words.next() {
+        let takes_value = |found: &dyn Fn(&clap::Arg) -> bool| {
+            current.get_arguments().any(|arg| found(arg) && arg.get_action().takes_values())
+        };
+        if let Some(long) = word.strip_prefix("--") {
+            if takes_value(&|arg| arg.get_long() == Some(long)) {
+                words.next();
+            }
+        } else if let Some(shorts) = word.strip_prefix('-') {
+            // The rest of the word is the value of the first option that takes one, else the next word is.
+            let valued = shorts.char_indices().find(|(_, short)| takes_value(&|arg| arg.get_short() == Some(*short)));
+            if valued.is_some_and(|(at, short)| at + short.len_utf8() == shorts.len()) {
+                words.next();
+            }
+        } else if let Some(command) = current.find_subcommand(word) {
+            path.push(command.get_name());
+            current = command;
+        } else {
+            break;
+        }
+    }
+    path.join(" ")
+}
+
 pub enum Parsed {
     Run(Box<Invocation>),
     /// Help or version printed, or a usage error: (exit code, error message, command path).
@@ -528,7 +600,7 @@ fn bool_env(key: &str) -> Result<bool, String> {
     match std::env::var(key).unwrap_or_default().as_str() {
         "" | "0" => Ok(false),
         "1" => Ok(true),
-        _ => Err("--verbose and --quiet are mutually exclusive boolean settings".into()),
+        _ => Err(format!("{key} must be 0 or 1")),
     }
 }
 
@@ -545,14 +617,20 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
         Ok(matches) => matches,
         Err(error) => {
             use clap::error::ErrorKind::*;
-            if matches!(error.kind(), DisplayHelp | DisplayVersion) {
+            if error.kind() == DisplayVersion {
+                print!("{}", cmd.render_version()); // clap would name a command, such as cmail-list
+                return Parsed::Done(0, None);
+            }
+            if error.kind() == DisplayHelp {
                 let _ = error.print();
                 return Parsed::Done(0, None);
             }
             let rendered = strip_ansi(&error.render().to_string());
-            let message =
-                rendered.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ").to_string();
-            return Parsed::Done(2, Some((message, usage_path(&rendered))));
+            let path = match usage_path(&rendered) {
+                path if path.is_empty() => args_path(&mut cmd, &words),
+                path => path,
+            };
+            return Parsed::Done(2, Some((usage_message(&rendered), path)));
         }
     };
     let cli = match Cli::from_arg_matches(&matches) {
@@ -588,7 +666,7 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
         None => match std::env::var("CMAIL_FORMAT").unwrap_or_default().as_str() {
             "" | "text" => false,
             "json" => true,
-            _ => return fail("--format must be text or json"),
+            _ => return fail("CMAIL_FORMAT must be text or json"),
         },
     };
     let timeout = match cli.global.timeout {
@@ -597,13 +675,14 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
             None => 30,
             Some(value) => match value.parse::<u32>() {
                 Ok(t) if (1..=999_999).contains(&t) && !value.starts_with('0') => t,
-                _ => return fail("--timeout must be a positive integer (at most 999999 seconds)"),
+                _ => return fail("CMAIL_TIMEOUT must be a positive integer (at most 999999 seconds)"),
             },
         },
     };
     let (env_verbose, env_quiet) = match (bool_env("CMAIL_VERBOSE"), bool_env("CMAIL_QUIET")) {
-        (Ok(v), Ok(q)) if !(v && q) => (v, q),
-        _ => return fail("--verbose and --quiet are mutually exclusive boolean settings"),
+        (Ok(true), Ok(true)) => return fail("CMAIL_VERBOSE and CMAIL_QUIET cannot both be 1"),
+        (Ok(v), Ok(q)) => (v, q),
+        (Err(message), _) | (_, Err(message)) => return fail(&message),
     };
     let verbose = cli.global.verbose || (env_verbose && !cli.global.quiet);
     let quiet = cli.global.quiet || (env_quiet && !cli.global.verbose);
@@ -678,6 +757,17 @@ mod tests {
     fn usage_path_from_rendered_error() {
         assert_eq!(usage_path("error: x\n\nUsage: cmail config set <KEY> [VALUE]\n"), "config set");
         assert_eq!(usage_path("Usage: cmail [OPTIONS] [COMMAND]"), "");
+    }
+
+    #[test]
+    fn args_path_skips_options_and_their_values() {
+        let path = |line: &str| args_path(&mut Cli::command(), &line.split(' ').map(String::from).collect::<Vec<_>>());
+        assert_eq!(path("--config list config set DOMIAN x"), "config set");
+        assert_eq!(path("-qc list --domain=status sending -v enable --dmarc foo"), "sending enable");
+        assert_eq!(path("-clist setup --registrar foo"), "setup");
+        assert_eq!(path("completion list"), "completion");
+        assert_eq!(path("--timeout x"), "");
+        assert_eq!(path("-- list"), "");
     }
 
     #[test]

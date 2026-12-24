@@ -11,7 +11,8 @@
 //! rename ([`Locked`]).
 
 use crate::context::Context;
-use crate::error::{about, config_error, die, Error, Input, Problem, Result, Step};
+use crate::error::{about, config_error, die, hinted, Error, Input, Problem, Result, Step};
+use crate::forward::quoted;
 use crate::store::{named_key, shown, Record, Store};
 use std::collections::HashMap;
 use std::fs;
@@ -364,7 +365,9 @@ impl Chosen {
 /// What `env` and `store` say for `domain`, under the names a single file has. Read `store` first: a save
 /// replaces `.env` first, so a record never names a token that this does not see yet.
 fn read_split(env: &Path, store: &Store, domain: &str) -> Result<(Settings, Chosen)> {
-    split_settings(store, domain, || if exists_or_link(env) { read_file(env) } else { Ok(Vec::new()) })
+    // The error names the file, because the settings are in the other one.
+    let read = || read_private(env).and_then(|bytes| parse(&bytes)).map_err(|error| about(error, env.display()));
+    split_settings(store, domain, || if exists_or_link(env) { read() } else { Ok(Vec::new()) })
 }
 
 /// [`read_split`] with `read_env` for the assignments in `.env`.
@@ -514,14 +517,16 @@ pub fn literal(raw: &[u8], number: usize) -> Result<String> {
 
 /// Check the file is private, then parse every assignment (no evaluation).
 pub fn read_file(path: &Path) -> Result<Vec<(String, String)>> {
-    parse(&read_private(path)?)
+    parse(&read_private(path)?).map_err(|error| hinted(error, format!("correct {}", path.display())))
 }
 
 /// The content of a file that only the user can read.
 pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
-    let (bytes, mode) = read_owned(path)?;
+    let shown = path.display().to_string();
+    let (bytes, mode) = read_owned(path).map_err(|error| hinted(error, format!("check {shown}")))?;
     if mode != 0o600 {
-        return config_error("selected config must have mode 600 (chmod 600 on the selected file)");
+        let problem = Problem::new("selected config must have mode 600 (chmod 600 on the selected file)");
+        return config_error(problem.hint(format!("chmod 600 {}", quoted(&shown))));
     }
     Ok(bytes)
 }
@@ -565,6 +570,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<(String, String)>> {
     }
     for (index, line) in text.split(|&b| b == b'\n').enumerate() {
         let number = index + 1;
+        if line.ends_with(b"\r") {
+            let problem = Problem::new(format!("line {number}: Windows line endings (CRLF)"));
+            return config_error(problem.next("; ", "save the file with LF line endings"));
+        }
         if line.iter().any(|&b| b != b'\t' && (b < 0x20 || b == 0x7f)) {
             return config_error(format!("line {number}: unsupported controls"));
         }
@@ -709,6 +718,32 @@ pub fn field_valid(key: &str, value: &str) -> bool {
         "CF_ACCOUNT_ID" | "CF_ZONE_ID" => value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit()),
         "DRY_RUN" => matches!(value, "0" | "1"),
         _ => is_secret(key) && value.bytes().all(printable),
+    }
+}
+
+/// What `key` takes, for a hint after a value that [`field_valid`] refuses; `None` for a key that no file has.
+pub fn accepted(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "DOMAIN" => "a domain name such as example.com, without https:// or a path",
+        "DEST_EMAIL" => "an email address such as you@example.net, with only letters, digits and . _ + - before the @",
+        "ADDRESSES" => "local parts separated by commas, such as hello,contact, each once and without @DOMAIN",
+        "NOTIFY_FROM" => "one local part, such as alerts, without @DOMAIN",
+        "SAVED_INBOXES" => "ADDRESS:INBOX,INBOX entries separated by one space, all of them full email addresses",
+        "REGISTRAR" => "manual or godaddy",
+        "GDDY_ENV" => "prod or ote",
+        "CF_ZONE_ID" | "CF_ACCOUNT_ID" => "an ID of 32 hexadecimal digits, from the Cloudflare dashboard",
+        "DRY_RUN" => "0 or 1",
+        _ if is_secret(key) => "a token in printable ASCII characters, without tabs",
+        _ => return None,
+    })
+}
+
+/// A setting with a value that is not valid: `what` says so after its name. The value is never shown.
+fn refused(key: &str, what: &str) -> Problem {
+    let problem = Problem::new(format!("{key} {what}"));
+    match accepted(key) {
+        Some(accepted) => problem.hint(format!("{key} takes {accepted}")),
+        None => problem,
     }
 }
 
@@ -863,15 +898,31 @@ impl Config {
 
     /// Empty fields are allowed while setup collects input.
     pub fn validate(&self) -> Result<()> {
+        match self.invalid().into_iter().next() {
+            Some(problem) => config_error(problem),
+            None => self.check_tokens(),
+        }
+    }
+
+    /// Every setting with a value that is not valid for it.
+    fn invalid(&self) -> Vec<Problem> {
         let mut named: Vec<&str> = self.values.keys().map(String::as_str).filter(|key| is_named_token(key)).collect();
         named.sort_unstable(); // the same error every time
-        for key in KEYS.into_iter().chain(named) {
-            let value = self.get(key);
-            if !value.is_empty() && !field_valid(key, value) {
-                return config_error(format!("{key} has an invalid value"));
-            }
-        }
-        self.check_tokens()
+        let keys = KEYS.into_iter().chain(named);
+        let invalid = keys.filter(|key| !self.get(key).is_empty() && !field_valid(key, self.get(key)));
+        invalid.map(|key| refused(key, "has an invalid value")).collect()
+    }
+
+    /// Every setting that a command needs and that is empty.
+    fn required(&self) -> impl Iterator<Item = Problem> + '_ {
+        let keys = ["DOMAIN", "DEST_EMAIL", "ADDRESSES", "CLOUDFLARE_API_TOKEN", "GDDY_ENV"];
+        keys.into_iter().filter(|key| self.get(key).is_empty()).map(|key| Problem::new(format!("{key} is required")))
+    }
+
+    /// Everything that [`Config::ready`] refuses, in the order in which it does.
+    pub fn problems(&self) -> Vec<Problem> {
+        let token = self.check_tokens().err().and_then(|error| error.problem().cloned());
+        self.invalid().into_iter().chain(token).chain(self.required()).collect()
     }
 
     /// An error if the domain uses a named token that `.env` does not have. The shared one is never used
@@ -889,12 +940,7 @@ impl Config {
 
     pub fn ready(&self) -> Result<()> {
         self.validate()?;
-        for key in ["DOMAIN", "DEST_EMAIL", "ADDRESSES", "CLOUDFLARE_API_TOKEN", "GDDY_ENV"] {
-            if self.get(key).is_empty() {
-                return config_error(format!("{key} is required"));
-            }
-        }
-        Ok(())
+        self.required().next().map_or(Ok(()), config_error)
     }
 
     /// Change one setting in the file, keeping comments and other lines; values are never printed.
@@ -1347,7 +1393,7 @@ pub fn check_value(key: &str, value: &str) -> Result<()> {
         return config_error("value exceeds 4096 bytes");
     }
     if !value.is_empty() && !field_valid(key, value) {
-        return config_error(format!("{key} has invalid input"));
+        return config_error(refused(key, "has invalid input"));
     }
     Ok(())
 }

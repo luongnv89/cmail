@@ -63,6 +63,9 @@ pub struct Problem {
     pub message: String,
     /// What to do next; empty when the message says it all.
     pub next: Vec<Part>,
+    /// What helps to correct it, such as the path of the file: a line of its own under the message, for a program that
+    /// has a place for it.
+    pub hint: Option<String>,
     /// Where the next step stands in the message when both are one sentence, and what joins them.
     place: usize,
     joint: &'static str,
@@ -147,7 +150,7 @@ pub trait Words {
 impl Problem {
     pub fn new(message: impl Into<String>) -> Problem {
         let message = message.into();
-        Problem { input: None, place: message.len(), message, next: Vec::new(), joint: "" }
+        Problem { input: None, place: message.len(), message, next: Vec::new(), hint: None, joint: "" }
     }
 
     /// `input` is wrong; `message` continues after its name.
@@ -174,6 +177,12 @@ impl Problem {
         if !text.is_empty() {
             self.next.push(Part::Text(text));
         }
+        self
+    }
+
+    /// Add the hint, unless there is one already.
+    pub fn hint(mut self, hint: impl Into<String>) -> Problem {
+        self.hint.get_or_insert_with(|| hint.into());
         self
     }
 
@@ -279,6 +288,14 @@ pub(crate) fn about(error: Error, what: impl fmt::Display) -> Error {
     match error {
         Error::Config(problem) => Error::Config(problem.about(what)),
         Error::Fail(problem) => Error::Fail(problem.about(what)),
+        other => other,
+    }
+}
+
+/// A configuration error with a hint, unless it has one already.
+pub(crate) fn hinted(error: Error, hint: impl Into<String>) -> Error {
+    match error {
+        Error::Config(problem) => Error::Config(problem.hint(hint)),
         other => other,
     }
 }

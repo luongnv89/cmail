@@ -251,7 +251,8 @@ class Destination(Flow):
             ('invalid create result', {DESTS: ok([]), self.REGISTER: ok({'email': 'other@example.net'})},
              1, ['did not confirm destination registration'], [self.REGISTER]),
             ('verification timeout', {DESTS: ok([self.PENDING])},
-             1, ['not verified after 1s', 'The pending destination is kept'], []),
+             1, ['not verified after 1s', 'to use another inbox, pass --destination and rerun cmail setup. '
+                 'The pending destination is kept'], []),
             ('missing zone account', {'/zones/' + ZONE: ok({'id': ZONE, 'name': 'example.com', 'status': 'active', 'name_servers': NS})},
              1, ['missing its account ID'], [])]:
             with self.subTest(name):
@@ -415,6 +416,9 @@ class GoDaddy(Flow):
                 self.assertEqual(any('nameservers set' in c for c in self.gddy_calls()), wrote)
                 if name != 'declined':
                     self.assertIn('delegation may already have changed', result.stderr)
+                else:
+                    self.assertNotIn('may already have changed', result.stderr)
+                    self.assertIn('This run has not attempted a nameserver update.', result.stderr)
 
     def test_authentication(self):
         expired = '{"data":[{"env":"ote","expired":true}]}'
@@ -526,6 +530,26 @@ class Workflow(Flow):
         # The new inbox is not a Cloudflare destination in the fixture, so setup stops there.
         self.expect(result, 1, 'Setup stopped at: Destination address: me@example.net')
 
+    def test_spaces_around_an_answer_are_ignored(self):
+        self.write_config('')
+        self.fixtures[RULES] = ok([self.rule('hello')])
+        self.save()
+        result = self.setup('--no-browser', answer='owner@example.net \n\t example.com\n ' + TOKEN + ' \n')
+        self.expect(result, 0, 'Receiving is set up', 'hello@example.com -> owner@example.net')
+        self.assertIn("CLOUDFLARE_API_TOKEN='" + TOKEN + "'\n", self.config.read_text())
+
+    def test_a_wrong_option_is_named_instead_of_the_configuration(self):
+        for option, value, message in (('--addresses', '.a', '--addresses has ".a", which is not a local part such as hello'),
+                                       ('--addresses', 'hello@example.com', '--addresses has "hello@example.com", which is not'),
+                                       ('--addresses', 'hello, hello', '--addresses has "hello" more than once'),
+                                       ('--addresses', 'hello,', '--addresses must be local parts separated by single commas'),
+                                       ('--destination', 'nobody', '--destination must be an email address such as'),
+                                       ('--domain', 'example', '--domain must be a domain name such as example.com')):
+            with self.subTest(option=option, value=value):
+                result = self.setup('--dry-run', option, value)
+                self.expect(result, 2, message, 'hint: cmail setup --help')
+                self.assertNotIn('config', result.stderr)
+
     def test_missing_config_is_created_privately(self):
         target = self.dir / 'new' / 'config.env'
         result = self.setup('--domain', 'example.com', '--destination', 'owner@example.net', '--addresses', 'hello,contact',
@@ -540,6 +564,9 @@ class Workflow(Flow):
         self.expect(result, 0, 'Receiving already', 'App passwords unavailable', 'Work/school policy', 'SMTP rejected',
                     'Confirmation missing', 'DIFFERENT mailbox', 'Send from Gmail', 'not automatically verified',
                     'hello@example.com', 'Open: https://myaccount.google.com/apppasswords')
+        notice = 'Google has announced it will remove third-party "Send as" starting January 2027.'
+        self.assertIn(notice, result.stderr.split('Send FROM your custom address')[0])
+        self.assertIn('https://support.google.com/mail/answer/22370', result.stderr)
         result = self.setup(command='send-as')
         self.expect(result, 1, 'Gmail guide paused without input', 'cmail send-as')
 
@@ -548,7 +575,7 @@ class Workflow(Flow):
 class TerminalProgress(Flow):
     """stdin, stdout and stderr all on one pseudo-terminal, as a person sees setup."""
 
-    def run_on_terminal(self, env=None):
+    def run_on_terminal(self, env=None, typed=b''):
         # The progress line this class pins needs a named terminal: drop the runner's
         # TERM and color switches so the verdict cannot depend on them, then name one.
         settings = {k: v for k, v in self.env.items() if k not in ('TERM', 'NO_COLOR', 'FORCE_COLOR')}
@@ -557,6 +584,7 @@ class TerminalProgress(Flow):
         proc = subprocess.Popen([str(BIN), 'setup', '--no-browser', '--wait-timeout', '60'],
                                 stdin=slave, stdout=slave, stderr=slave, env=settings)
         os.close(slave)
+        os.write(master, typed)
         output = b''
         try:
             while True:
@@ -573,6 +601,21 @@ class TerminalProgress(Flow):
         finally:
             os.close(master)
         return proc.returncode, output.decode('utf-8', 'replace')
+
+    def test_an_answer_that_is_not_valid_is_asked_again(self):
+        """Only here: with stderr captured nobody sees what was wrong, so setup stops as in test_prompts."""
+        self.write_config('CLOUDFLARE_API_TOKEN=' + TOKEN + '\n')
+        self.fixtures['/zones?name=example.com'] = ok([])
+        self.save()
+        code, out = self.run_on_terminal(typed=b'owner@example,net\n\nowner@example.net\nexample,com\nexample.com\n4\n\x04')
+        out = ' '.join(re.sub(r'\x1b\[[0-9;]*m', '', out).split())
+        self.assertEqual(code, 1, out)
+        for text, count in (('that is not valid: enter an email address such as you@example.net', 2),
+                            ('that is not valid: enter a domain name such as example.com', 1), ('enter a number from 1 to 3', 1),
+                            ('? email address to receive', 3), ('? domain you already own', 2), ('? what should setup do', 2),
+                            ('no choice was made, so nothing was created', 1)):  # the end of input still stops setup
+            self.assertEqual(out.count(text), count, text + ' in ' + out)
+        self.assertEqual(self.writes(), [])
 
     def activation_run(self):
         """Run setup on the terminal through one pending-then-active zone wait."""

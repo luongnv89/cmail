@@ -6,10 +6,11 @@
 //! token may have been pasted in the wrong place.
 
 use crate::config::{
-    address_list, domain_valid, field_valid, format_saved, local_valid, parse_saved, read_regular, replace_file,
-    token_name_byte, value_of,
+    accepted, address_list, domain_valid, field_valid, format_saved, local_valid, parse_saved, read_regular,
+    replace_file, token_name_byte, value_of,
 };
-use crate::error::{config_error, die, Input, Problem, Result, Step};
+use crate::error::{config_error, die, hinted, Input, Problem, Result, Step};
+use crate::forward::quoted;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -241,10 +242,12 @@ impl Store {
     /// Check the file is private, then parse it.
     pub fn read(path: &Path) -> Result<Store> {
         let Some((bytes, mode)) = read_regular(path, MAX_BYTES as u64 + 1) else {
-            return config_error("domains.json must be a readable user-owned regular file, not a symlink");
+            let problem = Problem::new("domains.json must be a readable user-owned regular file, not a symlink");
+            return config_error(problem.hint(format!("check {}", path.display())));
         };
         if mode != 0o600 {
-            return config_error(Problem::new("domains.json must have mode 600").next("; ", "run chmod 600 on it"));
+            let problem = Problem::new("domains.json must have mode 600").next("; ", "run chmod 600 on it");
+            return config_error(problem.hint(format!("chmod 600 {}", quoted(&path.display().to_string()))));
         }
         Store::parse(&bytes)
     }
@@ -477,6 +480,17 @@ impl Store {
         config_error(Problem::with(Input::Domain, message).next("; ", "to do without it, ").step(Step::DefaultDomain))
     }
 
+    /// The fields of `domain` that this version does not use, for a warning. A save keeps them, because another version
+    /// may. A name that no version would use is not shown: it can be anything that was pasted in the wrong place.
+    pub fn unknown_fields(&self, domain: &str) -> Vec<&str> {
+        let record = self.records().and_then(|records| records.get(&domain.to_ascii_lowercase()));
+        let known = Record::default().to_json().map(|(name, _)| name);
+        let like_a_field = |name: &str| name.len() <= 24 && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+        let names = record.and_then(Value::as_object).into_iter().flat_map(Map::keys).map(String::as_str);
+        let unknown = names.filter(|name| !known.contains(name));
+        unknown.map(|name| if like_a_field(name) { name } else { "a field" }).collect()
+    }
+
     fn records(&self) -> Option<&Map<String, Value>> {
         self.root.get("domains").and_then(Value::as_object)
     }
@@ -621,9 +635,28 @@ impl Record {
             ("godaddy_token", name(&self.godaddy_token)),
         ];
         match checks.into_iter().find(|(_, valid)| !valid) {
-            Some((field, _)) => bad_field(domain, field, "has an invalid value"),
+            Some((field, _)) => bad_field(domain, field, "has an invalid value").map_err(|error| match takes(field) {
+                Some(accepted) => hinted(error, format!("{field} takes {accepted}")),
+                None => error,
+            }),
             None => Ok(()),
         }
+    }
+}
+
+/// What a field takes, for a hint: the same as in `.env`, except for lists and the names of tokens.
+fn takes(field: &str) -> Option<&'static str> {
+    match field {
+        "destination" => accepted("DEST_EMAIL"),
+        "addresses" => Some(r#"a list of local parts, such as ["hello", "contact"], each once and without @DOMAIN"#),
+        "notify_from" => accepted("NOTIFY_FROM"),
+        "registrar" => accepted("REGISTRAR"),
+        "godaddy_env" => accepted("GDDY_ENV"),
+        "zone_id" | "account_id" => accepted("CF_ZONE_ID"),
+        "token" | "sending_token" | "godaddy_token" => {
+            Some("the name of a token in .env, in lowercase letters, digits and _, never the token itself")
+        }
+        _ => None,
     }
 }
 
