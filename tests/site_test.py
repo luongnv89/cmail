@@ -235,7 +235,9 @@ class SiteTests(unittest.TestCase):
         version = subprocess.run([str(BIN), '--version'], cwd=ROOT,
                                  text=True, capture_output=True, timeout=5)
         self.assertEqual(version.stdout.strip(), 'cmail ' + (ROOT / 'VERSION').read_text().strip())
-        self.assertIn(version.stdout.strip(), html)
+        # The site documents the stable release: a pre-release (0.9.0-beta.1) is not on it.
+        stable = re.search(r'^## v(\d+\.\d+\.\d+)(?= )', (ROOT / 'CHANGELOG.md').read_text(), re.M).group(1)
+        self.assertIn('cmail ' + stable, html)
 
     def test_cli_docs_cover_every_command_and_setting(self):
         help_result = subprocess.run([str(BIN), 'help'], cwd=ROOT,
@@ -255,7 +257,7 @@ class SiteTests(unittest.TestCase):
 
     def test_changelog_and_privacy_stay_in_sync(self):
         changelog = (ROOT / 'docs/changelog.html').read_text()
-        for version in re.findall(r'^## (v\d+\.\d+\.\d+)', (ROOT / 'CHANGELOG.md').read_text(), re.M):
+        for version in re.findall(r'^## (v\d+\.\d+\.\d+)(?= )', (ROOT / 'CHANGELOG.md').read_text(), re.M):
             self.assertIn('id="%s"' % version.replace('.', ''), changelog)
             self.assertIn('>%s</h2>' % version, changelog)
         privacy = (ROOT / 'docs/privacy.html').read_text()

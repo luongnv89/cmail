@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "cmail"
-version = "0.8.0"
+version = "0.9.0-beta.1"
 dependencies = [
  "clap",
  "clap_complete",

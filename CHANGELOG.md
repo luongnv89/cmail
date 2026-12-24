@@ -2,6 +2,88 @@
 
 ## Unreleased
 
+## v0.9.0-beta.1 — 2026-12-24
+
+- This is a pre-release of v0.9.0, for testing one Cloudflare token with many
+  domains from the command line. The app's screens are not yet adapted to
+  `domains.json` or to several domains, and the README, guides, website and
+  cmail-setup skill still describe v0.8.0 (#258).
+
+- cmail can keep the settings of every domain in one file, `domains.json`, with
+  the tokens apart in the `.env` beside it. One shared token serves every
+  domain, and a domain that needs its own names one, such as
+  `CLOUDFLARE_API_TOKEN__CLIENT`; if that token is missing, cmail stops instead
+  of using the shared one. Without `domains.json`, cmail reads the v0.8.0 files
+  as before (#259, #260, #261, #262).
+
+- `cmail config migrate` moves a v0.8.0 configuration to `domains.json`. It
+  shows the plan and asks first; `--dry-run` only shows it, and without a
+  terminal it needs `--yes`. The old files are copied to a private
+  `backup-DATE-TIME` directory beside them, with their tokens, and cmail prints
+  the command that brings them back. Every domain keeps its settings and
+  tokens, except `DRY_RUN=1`, which the plan names. A run that was stopped is
+  finished by running it again. Nothing migrates by itself: at a terminal, other
+  commands only mention the command (#268).
+
+- A `--config`, `CMAIL_CONFIG` or `ENV_FILE` path to `domains/<domain>.env`
+  keeps working after the migration, so cron lines need no change. Once the
+  domain is removed, commands that need it fail and name it (#269).
+
+- With `domains.json`, a command without `--domain` uses the exported `DOMAIN`,
+  else the default domain, else the only one; with several and no default it
+  exits 3 and lists them. In both layouts, an exported `CF_ZONE_ID` is no longer
+  used for a `--domain` that is not the exported `DOMAIN` (#264).
+
+- `cmail domains default [DOMAIN]` prints or changes the default domain. With
+  `domains.json`, `cmail domains add` needs no token, `list` names the token
+  each domain uses, and `remove` deletes no token but names those that no domain
+  uses any more (#266).
+
+- With `domains.json`, `cmail domains import` adds each file's settings there
+  and compares its tokens with the shared ones: the first of a kind becomes the
+  shared one, and a different one is saved for its domain only. Import on the
+  app's Settings screen does the same (#267).
+
+- `cmail config init` creates `.env` and `domains.json` on a fresh start in the
+  default location. With `domains.json`, `cmail config set` on a token changes
+  the shared one and says which domains use it; `--name NAME` changes a named
+  one, and with `--domain` that domain uses it from then on. `cmail config show`
+  says which token a domain uses, and `cmail config path --format json` gives
+  both paths (#265).
+
+- `cmail setup` saves the inbox, addresses and registrar together with the
+  domain, so stopping before the domain is known saves none of them, and setting
+  up a second domain leaves the first one alone. On a fresh start the first
+  domain creates `domains.json` and becomes the default. Without
+  `domains.json`, setup for an exported `DOMAIN` no longer writes its inbox,
+  addresses or registrar over those of the file's domain (#270).
+
+- With `domains.json`, setup reuses the shared Cloudflare token and checks that
+  it can see the domain. If not, it asks whether to add the domain to
+  Cloudflare, check again, or use another token for this domain, and creates
+  nothing before the answer. A new token replaces one in use only after a
+  question that says how many domains use it. When Cloudflare refuses a request
+  during setup, the error names the token, in both layouts (#271).
+
+- With `domains.json`, `cmail sending enable` offers a choice when Cloudflare
+  refuses the sending token for a domain: check again once the token has access,
+  or use another token for that domain only. A pasted token is saved only after
+  Cloudflare accepts it (#272).
+
+- With `domains.json`, a setup run in the app no longer clears or replaces the
+  shared GoDaddy token. If the GoDaddy environment or token changes after a
+  domain was chosen, the app asks to choose the domain again (#273).
+
+- Setup, `cmail sending enable` and the configuration templates give the same
+  token advice: one Zone Resources row for each domain that uses the token, and
+  a new row when a domain is added. All zones of one account is simpler but
+  wider; All accounts and All zones are still advised against (#274).
+
+- Commands that cmail suggests act on the file and domain of the run that
+  printed them: they name `--config FILE` or `--domain NAME` where plain
+  `cmail` would act on another one. Without `--domain`, the text for the default
+  file is unchanged (#263).
+
 - For a domain with its own configuration file, the commands on the Setup and
   Send as screens name that file, as on the Sending screen:
   `cmail --config FILE setup`. Before, they were plain `cmail` commands, which
