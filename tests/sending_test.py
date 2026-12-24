@@ -489,8 +489,15 @@ class Tokens(Sending):
                     'https://dash.cloudflare.com/profile/api-tokens')
         rows = result.stderr.split('Permissions (one row):\n')[1].split('\n  3.')[0]
         self.assertEqual([row.strip() for row in rows.splitlines() if row.strip()], ['Email Sending · Edit'])
-        self.assertIn('Account Resources: Include -> <the account that owns example.com>', result.stderr)
-        self.assertIn('Zone Resources:    Include -> Specific zone -> example.com', result.stderr)
+        # The advice of setup (#274), without the case in which cmail adds a domain.
+        advice = ' '.join(result.stderr.split())
+        for text in ('Account Resources: Include -> <the account that owns your domain>',
+                     'one row for each domain that uses this token (recommended) Include -> Specific zone -> <your domain>',
+                     'When you add a domain that uses this token, update the token: add a row for it and keep the others.',
+                     'Simpler but wider: Include -> All zones from an account -> <that account>',
+                     'Never choose All accounts or All zones.'):
+            self.assertIn(text, advice)
+        self.assertNotIn('To let cmail add a domain', advice)
         self.assertIn("CF_SENDING_TOKEN='" + SEND + "'", self.config.read_text())
         self.assertIn('CLOUDFLARE_API_TOKEN=' + MAIN, self.config.read_text())
         for line in self.read(self.auth):

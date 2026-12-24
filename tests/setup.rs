@@ -707,6 +707,10 @@ fn the_zone_is_looked_up_again_once_the_token_has_access() {
     let (result, said) = told(&fixture, None, Scripted::new([Answer::Pick(1), Answer::Pick(1)]));
     result.unwrap();
     assert_eq!(questions(&said), [CHOICES, CHOICES]);
+    // The hint comes before each choice: a token of several domains keeps its other rows.
+    let how = "warn: example.com was not found with CLOUDFLARE_API_TOKEN. Either it is not on Cloudflare yet, or the token has no access to it. To give it access, edit the token at https://dash.cloudflare.com/profile/api-tokens: add a row for example.com under Zone Resources and keep the others. The token itself stays the same";
+    assert_eq!(said.iter().filter(|line| *line == how).count(), 2, "{said:?}");
+    assert!(said.iter().position(|line| line == how) < said.iter().position(|line| line == CHOICES), "{said:?}");
     assert!(said.contains(&"done: zone already exists".to_string()), "{said:?}");
     assert_eq!((fixture.writes(), &fixture.files()[".env"]), (vec![], &tokens));
 }

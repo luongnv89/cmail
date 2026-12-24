@@ -4,7 +4,7 @@
 //! a program can refuse in between (the command line does, without a terminal). Every step looks at
 //! what is already there first, so a rerun skips what an earlier run finished.
 
-use crate::cloudflare::{account_recovery, nonempty_str, Cf, TokenName};
+use crate::cloudflare::{nonempty_str, Cf, TokenName, NEW_ZONE_RESOURCES, TOKEN_RESOURCES};
 use crate::config::{self, value_of, Config, NewToken, Overrides, TokenChoice};
 use crate::context::{Context, Nameservers, Trail, SETUP_STEPS};
 use crate::domains;
@@ -600,26 +600,23 @@ fn active_token(
 
 /// Explain how to create a token and ask for it.
 fn ask_token(ctx: &Context<'_>) -> Option<String> {
-    ctx.text(
+    ctx.text(&format!(
         "Cloudflare has no self-service OAuth for scripts — a scoped API token is
 needed once. Create it now (browser will open):
 
   1. \"Create token\" -> \"Custom token\" -> \"Get started\"
-     Token name: any label you will recognise (e.g. cmail <your domain>)
+     Token name: any label you will recognise (e.g. cmail)
   2. Permissions (four rows):
        Zone    | Zone                    | Read (Edit if cmail adds the domain)
        Zone    | Zone Settings           | Edit
        Zone    | Email Routing Rules     | Edit
        Account | Email Routing Addresses | Edit
-  3. Account Resources: Include -> <the account that owns your domain>
-     Zone Resources:
-       domain already on Cloudflare: Include -> Specific zone -> <your domain>
-       cmail adds the domain:        Include -> All zones from an account -> <that account>
-     Never choose All accounts or All zones.
+  3. {TOKEN_RESOURCES}
+     {NEW_ZONE_RESOURCES}
   4. Create token, copy it, paste below (input hidden).
 
-",
-    );
+"
+    ));
     ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
     ctx.prompts.ask("paste Cloudflare API token", true)
 }
@@ -800,7 +797,7 @@ fn choose_zone(
             return Ok(Some(zone));
         }
         ctx.warn(format!(
-            "{domain} was not found with {}. Either it is not on Cloudflare yet, or the token has no access to it. To give it access, edit the token at https://dash.cloudflare.com/profile/api-tokens and include {domain} under Zone Resources; the token itself stays the same",
+            "{domain} was not found with {}. Either it is not on Cloudflare yet, or the token has no access to it. To give it access, edit the token at https://dash.cloudflare.com/profile/api-tokens: add a row for {domain} under Zone Resources and keep the others. The token itself stays the same",
             cf.token_name()
         ));
         match ctx.prompts.choose(&format!("what should setup do for {domain}?"), &options) {
@@ -860,7 +857,7 @@ fn create_zone(ctx: &Context<'_>, config: &Config, cf: &Cf, domain: &str) -> Res
         };
         match accounts.len() {
             0 => {
-                account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
+                cf.account_recovery(ctx, domain);
                 if config.token_key(TOKEN).is_some() {
                     ctx.warn(cf.no_accounts(domain));
                 }
@@ -874,7 +871,7 @@ fn create_zone(ctx: &Context<'_>, config: &Config, cf: &Cf, domain: &str) -> Res
                     .map(|a| format!("  {}: {}\n", a["name"].as_str().unwrap_or(""), a["id"].as_str().unwrap_or("")))
                     .collect();
                 ctx.text(&listed);
-                account_recovery(ctx, domain, cf.cmail(), cf.setup_first("CF_ACCOUNT_ID").as_deref());
+                cf.account_recovery(ctx, domain);
                 return die("set CF_ACCOUNT_ID to the intended account — no zone created or nameservers changed");
             }
         }

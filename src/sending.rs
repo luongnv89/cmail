@@ -11,6 +11,7 @@
 
 use crate::cloudflare::{
     codes_text, nonempty_str, sending_hint, setup_first, stop, warn_transport, ApiError, Cf, Failure, ListError,
+    TOKEN_RESOURCES,
 };
 use crate::config::{value_of, Config, Source, TokenChoice};
 use crate::context::Context;
@@ -348,7 +349,7 @@ fn after_refusal(ctx: &Context<'_>, config: &mut Config, cf: &Cf, zone: &str, re
     // More access does not help a token that Cloudflare rejects (401): the hint above says what to do then.
     if error.status == 403 {
         ctx.warn(format!(
-            "to give {key} access to {domain}, edit the token at https://dash.cloudflare.com/profile/api-tokens; the token itself stays the same"
+            "to give {key} access to {domain}, edit the token at https://dash.cloudflare.com/profile/api-tokens: add a row for {domain} under Zone Resources and keep the others. The token itself stays the same"
         ));
     }
     let options =
@@ -798,12 +799,10 @@ fn ensure_token(
 (that token keeps its four receiving permissions). Create it now (browser will open):
 
   1. \"Create token\" -> \"Custom token\" -> \"Get started\"
-     Token name: any label you will recognise (e.g. cmail sending {domain})
+     Token name: any label you will recognise (e.g. cmail sending)
   2. Permissions (one row):
        Email Sending · Edit
-  3. Account Resources: Include -> <the account that owns {domain}>
-     Zone Resources:    Include -> Specific zone -> {domain}
-     Never choose All accounts or All zones.
+  3. {TOKEN_RESOURCES}
   4. Create token, copy it, paste below (input hidden).
 
 "

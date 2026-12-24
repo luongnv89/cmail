@@ -25,6 +25,23 @@ pub struct Cf {
     token_name: Option<TokenName>,
 }
 
+/// Which accounts and domains a token should cover, for the step that creates it. `.env.example` and
+/// `secrets.env.example` say the same.
+pub(crate) const TOKEN_RESOURCES: &str = "\
+Account Resources: Include -> <the account that owns your domain>
+     Zone Resources: one row for each domain that uses this token (recommended)
+       Include -> Specific zone -> <your domain>
+     When you add a domain that uses this token, update the token: add a row for
+     it and keep the others. The token itself stays the same.
+     Simpler but wider: Include -> All zones from an account -> <that account>
+       It covers every domain of that account, also those you add later.
+     Never choose All accounts or All zones.";
+
+/// What only CLOUDFLARE_API_TOKEN needs besides [`TOKEN_RESOURCES`].
+pub(crate) const NEW_ZONE_RESOURCES: &str = "\
+To let cmail add a domain to Cloudflare, choose All zones from an account:
+     a row cannot name a domain that is not there yet.";
+
 /// Which CLOUDFLARE_API_TOKEN a client sends, as errors name it: never its value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TokenName {
@@ -238,39 +255,6 @@ pub(crate) fn setup_first(unconfigured: bool, domain: &str, cmail: &Program, key
     cmail.missing_file(key)
 }
 
-/// `cmail` and `first` are as in [`sending_hint`].
-pub fn account_recovery(ctx: &Context<'_>, domain: &str, cmail: &Program, first: Option<&str>) {
-    let add = match first {
-        Some(first) => format!(
-            "Copy its Account ID (not Zone ID) from the dashboard.
-     {first}, so run {cmail} setup first,
-     then add the ID to your config as setup says."
-        ),
-        None => format!(
-            "Copy its Account ID (not Zone ID) from the dashboard and add it to your config:
-       {} config set CF_ACCOUNT_ID <32-character account ID>",
-            cmail.for_set("CF_ACCOUNT_ID")
-        ),
-    };
-    ctx.text(&format!(
-        "To unlock account discovery:
-  1. Open https://dash.cloudflare.com/profile/api-tokens and edit your token.
-     An active token is not proof of account/zone access. Under Account Resources,
-     include only the account that owns {domain} (not All accounts); under Zone
-     Resources, include {domain} (Specific zone) or, to let cmail add it, All
-     zones from that account. Zone lookup needs Zone > Zone > Read; zone creation
-     needs Zone > Zone > Edit. Destination registration needs
-     Account > Email Routing Addresses > Edit.
-  2. Open https://dash.cloudflare.com/ and select the intended account/domain.
-     {add}
-     This skips account listing; it does NOT grant zone read/create permissions.
-     If the domain already exists but was not found, fix its token scope first.
-  3. If you create a replacement token, update CLOUDFLARE_API_TOKEN in your config
-     locally (do not share it), then rerun {cmail} setup.
-"
-    ));
-}
-
 impl Cf {
     pub fn new(config: &Config) -> Result<Cf> {
         Ok(Cf {
@@ -315,6 +299,47 @@ impl Cf {
     pub(crate) fn no_accounts(&self, domain: &str) -> String {
         let name = self.token_name();
         format!("Cloudflare did not list the accounts with {name}. Its Account Resources must include the account that owns {domain}")
+    }
+
+    /// Explain how to give the token access to the account of `domain`, or to set its ID.
+    pub(crate) fn account_recovery(&self, ctx: &Context<'_>, domain: &str) {
+        let (cmail, token) = (&self.cmail, self.token_name());
+        let add = match self.setup_first("CF_ACCOUNT_ID") {
+            Some(first) => format!(
+                "Copy its Account ID (not Zone ID) from the dashboard.
+     {first}, so run {cmail} setup first,
+     then add the ID to your config as setup says."
+            ),
+            None => format!(
+                "Copy its Account ID (not Zone ID) from the dashboard and add it to your config:
+       {} config set CF_ACCOUNT_ID <32-character account ID>",
+                cmail.for_set("CF_ACCOUNT_ID")
+            ),
+        };
+        let replace = match &self.token_name {
+            Some(TokenName::Exported) => "export it as CLOUDFLARE_API_TOKEN".to_string(),
+            Some(TokenName::Unsaved) => "use it instead of this new one".to_string(),
+            Some(TokenName::Key(_)) | None => format!("update {token} in your config"),
+        };
+        ctx.text(&format!(
+            "To unlock account discovery:
+  1. Open https://dash.cloudflare.com/profile/api-tokens and edit the token in use:
+     {token}.
+     An active token is not proof of account/zone access. Under Account Resources,
+     include the account that owns {domain} (not All accounts) and keep the others
+     that this token needs. Under Zone Resources, add a row for {domain}
+     (Specific zone) and keep the others or, to let cmail add it, include All
+     zones from that account. Zone lookup needs Zone > Zone > Read; zone creation
+     needs Zone > Zone > Edit. Destination registration needs
+     Account > Email Routing Addresses > Edit.
+  2. Open https://dash.cloudflare.com/ and select the intended account/domain.
+     {add}
+     This skips account listing; it does NOT grant zone read/create permissions.
+     If the domain already exists but was not found, fix its token scope first.
+  3. If you create a replacement token, {replace}
+     (do not share it), then rerun {cmail} setup.
+"
+        ));
     }
 
     /// What to do about a token that Cloudflare does not accept at all.
@@ -500,10 +525,10 @@ impl Cf {
             } else if route.starts_with("/zones/") && route.contains("/email/routing") {
                 ctx.warn("check token access to this zone and grant Zone > Zone Settings > Edit");
             } else if route == "/accounts" {
-                account_recovery(ctx, domain, &self.cmail, self.setup_first("CF_ACCOUNT_ID").as_deref());
+                self.account_recovery(ctx, domain);
             } else if route == "/zones" && method == "POST" {
                 ctx.warn(format!(
-                    "this token cannot see {domain}. If it is already on Cloudflare, set Zone Resources -> Specific zone -> {domain} and Account Resources -> its owning account. Only to let cmail add it, grant Zone > Zone > Edit with Zone Resources: All zones from that account"
+                    "this token cannot see {domain}. If it is already on Cloudflare, add a row under Zone Resources, Include -> Specific zone -> {domain}, keep the others, and check that Account Resources includes its owning account. Only to let cmail add it, grant Zone > Zone > Edit with Zone Resources: All zones from that account"
                 ));
             } else if route == "/zones" || route.starts_with("/zones/") {
                 ctx.warn(format!("check Zone Resources includes {domain}; grant Zone > Zone > Read"));
@@ -1092,6 +1117,60 @@ mod tests {
             let error = ApiError { status: 401, codes: vec![], detail: String::new() };
             cf.explain(&Context::new(&prompts), "GET", "/user/tokens/verify", &error);
             assert_eq!(prompts.transcript()[0], hint);
+        }
+    }
+
+    #[test]
+    fn account_recovery_names_the_token_in_use_and_how_to_replace_it() {
+        let key = |key: &str| Some(TokenName::Key(key.into()));
+        for (name, token, replace) in [
+            (None, "CLOUDFLARE_API_TOKEN", "update CLOUDFLARE_API_TOKEN in your config"),
+            (
+                key("CLOUDFLARE_API_TOKEN__CLIENT"),
+                "CLOUDFLARE_API_TOKEN__CLIENT",
+                "update CLOUDFLARE_API_TOKEN__CLIENT in your config",
+            ),
+            (Some(TokenName::Exported), "the exported CLOUDFLARE_API_TOKEN", "export it as CLOUDFLARE_API_TOKEN"),
+            (Some(TokenName::Unsaved), "the new token, which is not saved yet", "use it instead of this new one"),
+        ] {
+            let mut cf = Cf::new(&Config::of_file(Vec::new(), "example.com")).unwrap();
+            cf.token_name = name;
+            let prompts = crate::support::Scripted::new([]);
+            cf.account_recovery(&Context::new(&prompts), "example.com");
+            let said = one_line(&prompts.transcript().join("\n"));
+            assert!(said.contains(&format!("edit the token in use: {token}. An active token")), "{said}");
+            assert!(
+                said.contains(
+                    "include the account that owns example.com (not All accounts) and keep the others that this token needs."
+                ),
+                "{said}"
+            );
+            assert!(said.contains("add a row for example.com (Specific zone) and keep the others"), "{said}");
+            assert!(
+                said.contains(&format!("If you create a replacement token, {replace} (do not share it)")),
+                "{said}"
+            );
+        }
+    }
+
+    /// The words of `text`, without its line breaks and comment signs.
+    fn one_line(text: &str) -> String {
+        text.split_whitespace().filter(|word| *word != "#").collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn the_templates_give_the_advice_of_the_token_instructions() {
+        use crate::config::{SECRETS_TEMPLATE, TEMPLATE};
+        for (template, key, new_zone) in [
+            (TEMPLATE, "CLOUDFLARE_API_TOKEN", true),
+            (TEMPLATE, "CF_SENDING_TOKEN", false),
+            (SECRETS_TEMPLATE, "CLOUDFLARE_API_TOKEN", true),
+            (SECRETS_TEMPLATE, "CF_SENDING_TOKEN", false),
+        ] {
+            let (before, _) = template.split_once(&format!("\n{key}=\n")).unwrap();
+            let comment = one_line(before.rsplit("\n\n").next().unwrap());
+            assert!(comment.contains(&one_line(TOKEN_RESOURCES)), "{key}: {comment}");
+            assert_eq!(comment.contains(&one_line(NEW_ZONE_RESOURCES)), new_zone, "{key}: {comment}");
         }
     }
 

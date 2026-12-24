@@ -312,7 +312,8 @@ class Zone(Flow):
         self.no_zone(ok([{'id': ACCOUNT, 'name': 'Main'}]))
         self.fixtures['POST /zones'] = {'success': False, 'errors': [{'message': 'denied'}], '_status': 403}
         self.save()
-        self.expect(self.setup(), 1, 'HTTP 403', 'Specific zone -> example.com', 'Only to let cmail add it',
+        self.expect(self.setup(), 1, 'HTTP 403', 'add a row under Zone Resources, Include -> Specific zone -> example.com, '
+                    'keep the others', 'Only to let cmail add it',
                     'Setup stopped at: Cloudflare zone: example.com')
 
     def test_account_problems_stop_before_writes(self):
@@ -349,9 +350,15 @@ class Zone(Flow):
         result = self.setup('--no-browser')
         self.expect(result, 1, "token is 'disabled'", 'Custom token', 'no token input')
         self.assertNotIn('browser', self.log())
-        # Least-privilege recipe (#36): four permissions, no DNS, one account and one zone.
+        # Least-privilege recipe (#36, #274): four permissions, no DNS, one account and one row for each domain.
         self.expect(result, 1, 'Permissions (four rows)', 'Specific zone -> <your domain>',
                     'Include -> <the account that owns your domain>', 'Never choose All accounts or All zones')
+        advice = ' '.join(result.stderr.split())
+        for text in ('one row for each domain that uses this token (recommended)',
+                     'When you add a domain that uses this token, update the token: add a row for it and keep the others.',
+                     'Simpler but wider: Include -> All zones from an account -> <that account>',
+                     'To let cmail add a domain to Cloudflare, choose All zones from an account'):
+            self.assertIn(text, advice)
         self.assertNotRegex(result.stdout + result.stderr, r'\|\s*DNS\s*\|')
 
     def test_pasted_token_is_verified_and_saved(self):
