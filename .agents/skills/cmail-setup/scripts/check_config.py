@@ -151,7 +151,16 @@ def validate(values):
             check_field(key, values[key])
 
 
+def refuse_split(path):
+    # Mirrors store_path in src/config.rs: with domains.json beside it, cmail reads only tokens from .env.
+    directory, name = os.path.split(os.path.abspath(path))
+    if name == ".env" and os.path.lexists(os.path.join(directory, "domains.json")):
+        raise ConfigError("domains.json is beside this file, so cmail ignores every setting in it that is not a token; "
+                          "use cmail config set and cmail config check instead of this helper")
+
+
 def read_private(path):
+    refuse_split(path)
     # Open without following the final symlink and check the opened file, not a
     # separate stat result. Parent directories still must be trusted by the user.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
