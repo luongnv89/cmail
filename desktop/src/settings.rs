@@ -176,6 +176,8 @@ pub struct Form {
     refused: Option<&'static str>,
     /// Give the field the keyboard on the next frame; the outcome is scrolled to instead of the field.
     refocus_field: bool,
+    /// The last outcome is not shown any more: another change, or other files to import, came after it.
+    dismissed: bool,
     /// An import has just ended: Import gets the keyboard back, or the field when nothing was imported.
     refocus_import: bool,
 }
@@ -192,6 +194,7 @@ impl Form {
             *self = Form { opened: self.opened, ..Form::default() };
         }
         self.reveal = true;
+        self.dismissed = false;
         self.refocus = !settings.import && self.editing.is_none();
         self.refused = if settings.import { None } else { self.editing.as_ref().map(|(key, _)| *key) };
         self.refocus_field = self.refused.is_some();
@@ -270,6 +273,7 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
                 );
                 if clicked {
                     form.refused = None;
+                    form.dismissed |= !settings.import;
                     form.editing = Some((setting.key, setting.start.clone()));
                     form.opened = Some(setting.key);
                     form.focus = true;
@@ -278,7 +282,7 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
         });
         form.refocus = false;
     }
-    if !settings.import {
+    if !settings.import && !form.dismissed {
         outcome(ui, settings, form);
     }
     if !settings.rows.is_empty() {
@@ -317,10 +321,13 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
                 form.import_error = None;
                 action = Some(Action::Import(sources));
             }
-            Err(error) => form.import_error = Some(error),
+            Err(error) => {
+                form.import_error = Some(error);
+                form.dismissed |= settings.import;
+            }
         }
     }
-    if settings.import {
+    if settings.import && !form.dismissed {
         outcome(ui, settings, form);
     }
     action
@@ -404,7 +411,7 @@ fn row<F: FnOnce(&mut egui::Ui) -> egui::Response>(ui: &mut egui::Ui, index: usi
         bounds = bounds.union(cell.rect);
     }
     let line = if role == Role::ColumnHeader { crate::theme::TEXT } else { crate::theme::LINE };
-    crate::theme::row_line(ui, bounds.max.y, line);
+    crate::theme::row_line(ui, bounds, line);
     ui.ctx().accesskit_node_builder(row, |node| {
         node.set_row_index(index);
         node.set_bounds(egui::accesskit::Rect::new(
@@ -808,6 +815,7 @@ mod tests {
         window.run();
         let field = window.get_by_role(Role::TextInput);
         assert_eq!(field.accesskit_node().description(), None, "the refusal is about another setting");
+        assert_eq!(window.query_all_by_label(refusal).count(), 0, "and is not shown beside this one");
         field.type_text(".au");
         window.run();
         window.get_by_label("Save").click();
@@ -832,6 +840,18 @@ mod tests {
         window.run();
         end(&mut window, &path, Some(Answer::No));
         assert!(window.get_by_role(Role::MultilineTextInput).is_focused(), "after No, so the files can be put right");
+
+        // An error about other files takes the place of the last outcome.
+        let cancelled = "Not saved: cancelled — nothing was imported";
+        window.get_by_label(cancelled);
+        let typed = std::mem::replace(&mut window.state_mut().1.import, "relative.env".into());
+        window.run();
+        window.get_by_label("Import").click();
+        window.run();
+        window.get_by_label_contains("relative.env is not a full path");
+        assert_eq!(window.query_all_by_label(cancelled).count(), 0);
+        window.state_mut().1.import = typed;
+        window.run();
 
         window.get_by_label("Import").click();
         window.run();

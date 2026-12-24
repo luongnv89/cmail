@@ -5,14 +5,14 @@ use super::config_cmd::at_default;
 use crate::cli::SetupArgs;
 use crate::config::{self, Config, Overrides, Place, Source};
 use crate::context::{Context, Trail};
-use crate::error::{config_error, die, usage, Error, Result};
+use crate::error::{config_error, die, usage, Error, Input, Problem, Result};
 use crate::output::{self, checks_json, checks_text, envelope};
 use crate::style::{boxed, clean, span, table, Role};
 use crate::term;
 use crate::ui::Ui;
 use cmail::domains;
 use cmail::program::Program;
-use cmail::send_as::SendAs;
+use cmail::send_as::{SendAs, NOTICE};
 use cmail::setup::{self, Plan, Recovery, Setup, Stopped, ZONE_CHOICES};
 use serde_json::json;
 use std::sync::Arc;
@@ -93,6 +93,7 @@ pub fn setup(
     file_note: Option<String>,
     args: &SetupArgs,
 ) -> Result<()> {
+    check_options(source.domain.as_deref(), args)?;
     ctx.step_silently("Configuration file");
     let trail = Arc::clone(ctx.trail());
     // The run can create the files, so look when it stops.
@@ -126,6 +127,37 @@ pub fn overrides(domain: Option<String>, args: &SetupArgs) -> Overrides {
         godaddy_env: None,
         godaddy_pat: None,
     }
+}
+
+/// Refuse a value that the configuration cannot hold by the name of its option: the configuration is not wrong.
+fn check_options(domain: Option<&str>, args: &SetupArgs) -> Result<()> {
+    let wrong = |key: &str, value: Option<&str>| value.is_some_and(|value| !config::field_valid(key, value));
+    if wrong("DOMAIN", domain) {
+        return usage(Problem::with(Input::Domain, "must be a domain name such as example.com"));
+    }
+    if wrong("DEST_EMAIL", args.destination.as_deref()) {
+        return usage(Problem::with(
+            Input::Destination,
+            "must be an email address such as you@example.net, with only letters, digits and . _ + - before the @",
+        ));
+    }
+    match args.addresses.as_deref().filter(|list| wrong("ADDRESSES", Some(list))) {
+        Some(list) => usage(format!("--addresses {}", addresses_problem(list))),
+        None => Ok(()),
+    }
+}
+
+/// The rule that a list of addresses breaks, for a sentence that begins with the name of the list.
+fn addresses_problem(list: &str) -> String {
+    let items: Vec<&str> = list.split(',').map(|item| item.trim_matches(' ')).collect();
+    if items.contains(&"") {
+        return "must be local parts separated by single commas, such as hello,contact".into();
+    }
+    if let Some(item) = items.iter().find(|item| !config::local_valid(item)) {
+        return format!("has \"{item}\", which is not a local part such as hello (cmail adds @DOMAIN): use up to 64 letters, digits and . _ + -, begin with a letter or digit, and put a dot only between other characters");
+    }
+    let twice = items.iter().enumerate().find(|(at, item)| items[..*at].contains(item));
+    format!("has \"{}\" more than once", twice.map_or("an address", |(_, item)| item))
 }
 
 /// The configuration cannot be read: say why, then what to correct.
@@ -220,11 +252,11 @@ impl Screen<'_> {
             text.push_str(&format!("\nElapsed time: {elapsed}\n"));
             print!("{text}");
         }
-        println!(
-        "Test it: from a DIFFERENT mailbox (not {dest}), send to {first}@{domain} and check delivery (including Spam)."
-    );
+        self.ui.result(&format!(
+            "Test it: from a DIFFERENT mailbox (not {dest}), send to {first}@{domain} and check delivery (including Spam)."
+        ));
         let cmail = &self.ui.options.program;
-        println!("Delivery is not verified automatically. Sending is optional: {cmail} send-as");
+        self.ui.result(&format!("Delivery is not verified automatically. Sending is optional: {cmail} send-as"));
     }
 }
 
@@ -232,7 +264,8 @@ fn print_plan(ctx: &Context<'_>, ui: &Ui, plan: &Plan) {
     let Plan { domain, destination, registrar, actions } = plan;
     let seconds = ctx.trail().elapsed_seconds();
     if ui.options.json {
-        let blockers: Vec<&str> = actions.iter().filter(|a| a.state == "blocked").map(|a| a.message.as_str()).collect();
+        let blocked = actions.iter().filter(|a| a.state == "blocked");
+        let blockers: Vec<String> = blocked.map(|a| format!("{}: {}", a.name, a.message)).collect();
         let data = json!({"dry_run": true, "domain": domain, "destination": destination, "registrar": registrar,
                           "actions": checks_json(actions), "blockers": blockers, "elapsed_seconds": seconds});
         ui.print(&envelope("setup", data));
@@ -257,6 +290,7 @@ pub fn guide(ctx: &Context<'_>, ui: &Ui, send_as: SendAs) -> Result<()> {
     if !term::stdin_is_tty() {
         return usage("send-as requires terminal input; run it interactively to follow the manual guide");
     }
+    ui.warn(NOTICE);
     let cmail = &ui.options.program;
     if !send_as.with_cmail(cmail).run_in(ctx) {
         let command = ui.whole(&format!("{cmail} send-as"));

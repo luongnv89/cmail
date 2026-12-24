@@ -114,17 +114,20 @@ check_url() {
 }
 
 download() {
-  local url="$1" out="$2"
+  local url="$1" out="$2" progress=(--silent --show-error)
   check_url "$url"
   if command -v curl >/dev/null 2>&1; then
+    [ ! -t 2 ] || progress=(--progress-bar)
+    # A transfer under 1000 bytes/s for 15 s has stalled: with the retries it is
+    # given up after about a minute.
     # Apple curl 8.14.1 exits 0 on an HTTP 404 when --fail and --retry are
     # combined, so a missing output file also counts as a failed download.
-    curl --fail --silent --show-error --location --proto '=https,http' --proto-redir '=https' \
-      --connect-timeout 15 --max-time 300 --retry 2 -o "$out" "$url" \
+    curl --fail "${progress[@]}" --location --proto '=https,http' --proto-redir '=https' \
+      --connect-timeout 15 --speed-limit 1000 --speed-time 15 --max-time 300 --retry 2 -o "$out" "$url" \
       && [ -f "$out" ]
   elif command -v wget >/dev/null 2>&1; then
-    wget --quiet --https-only --tries=3 --timeout=60 -O "$out" "$url" 2>/dev/null \
-      || wget --quiet --tries=3 --timeout=60 -O "$out" "$url"
+    wget --quiet --https-only --tries=3 --timeout=15 -O "$out" "$url" 2>/dev/null \
+      || wget --quiet --tries=3 --timeout=15 -O "$out" "$url"
   else
     die "curl or wget is required to download cmail"
   fi
@@ -191,16 +194,18 @@ expected_sum() {
 }
 
 fetch_release() {
-  local target="$1" work="$2" asset base expected actual
+  local target="$1" work="$2" asset base expected actual retry
   asset="cmail-$target.tar.gz"
   base="$(release_base)"
+  retry="check your connection and run the installer again"
+  [ -z "$VERSION" ] || retry="check that $VERSION is listed at $REPO_URL/releases and that you are online, then run the installer again"
   info "Downloading $asset (${VERSION:-latest release})"
-  download "$base/$asset" "$work/$asset" || die "download failed: $base/$asset (nothing was installed)"
-  download "$base/SHA256SUMS" "$work/SHA256SUMS" || die "checksum download failed: $base/SHA256SUMS (nothing was installed)"
+  download "$base/$asset" "$work/$asset" || die "download failed: $base/$asset (nothing was installed); $retry"
+  download "$base/SHA256SUMS" "$work/SHA256SUMS" || die "checksum download failed: $base/SHA256SUMS (nothing was installed); $retry"
   expected="$(expected_sum "$asset" "$work/SHA256SUMS")"
   [ -n "$expected" ] || die "SHA256SUMS has no entry for $asset (nothing was installed)"
   actual="$(sha256_of "$work/$asset")"
-  [ "$actual" = "$expected" ] || die "checksum mismatch for $asset (expected $expected, got $actual); nothing was installed"
+  [ "$actual" = "$expected" ] || die "checksum mismatch for $asset (expected $expected, got $actual); nothing was installed. Run the installer again; if it repeats, report it at $REPO_URL/issues"
   ok "Checksum verified ($asset)"
   mkdir "$work/unpacked"
   tar -xzf "$work/$asset" -C "$work/unpacked" cmail 2>/dev/null \
@@ -258,7 +263,9 @@ build_local() {
   command -v cargo >/dev/null 2>&1 || die "--local needs cargo; install Rust from https://rustup.rs"
   [ -f "$source_dir/Cargo.toml" ] || die "--local must run from a cmail checkout (no Cargo.toml in $source_dir)"
   info "Building this checkout with cargo"
-  cargo build --release --locked --manifest-path "$source_dir/Cargo.toml" \
+  # --target-dir overrides CARGO_TARGET_DIR and cargo's own configuration, so the
+  # binary installed below is the one this build wrote.
+  cargo build --release --locked --manifest-path "$source_dir/Cargo.toml" --target-dir "$source_dir/target" \
     || die "cargo build failed (nothing was installed)"
   BUILT="$source_dir/target/release/cmail"
   [ "$CLI_ONLY" = 0 ] || return 0
@@ -267,7 +274,8 @@ build_local() {
     return 0
   fi
   info "Building the desktop app with cargo"
-  if cargo build --release --locked --manifest-path "$source_dir/desktop/Cargo.toml"; then
+  if cargo build --release --locked --manifest-path "$source_dir/desktop/Cargo.toml" \
+    --target-dir "$source_dir/desktop/target"; then
     BUILT_APP="$source_dir/desktop/target/release/$APP_NAME"
   else
     warn "the desktop app did not build; installing the cmail command only"
@@ -315,6 +323,27 @@ activate_app() {
   APP_INSTALLED=1
 }
 
+# When this run installed no app, one from an earlier install stays: say so if its
+# version is not cmail's.
+warn_kept_app() {
+  local bin_dir="$1" app="$1/$APP_NAME" version app_version
+  if [ -L "$app" ] || ! is_cmail_app "$app"; then return 0; fi
+  version="$("$bin_dir/$TOOL_NAME" --version 2>/dev/null)" || return 0
+  app_version="$("$app" --version 2>/dev/null)" || app_version="$APP_NAME (unknown version)"
+  [ "${app_version#"$APP_NAME "}" != "${version#"$TOOL_NAME "}" ] || return 0
+  warn "$app_version was kept at $app and does not match $version; to update it, install a release that has the desktop app, without --cli-only; to remove it, delete that file"
+}
+
+# True when a PATH entry is this directory, also through a symlink or with a trailing slash.
+on_path() {
+  local dir rest="${PATH:-}:"
+  while [ -n "$rest" ]; do
+    dir="${rest%%:*}" rest="${rest#*:}"
+    case "$dir" in /*) [ ! "$dir" -ef "$1" ] || return 0 ;; esac
+  done
+  return 1
+}
+
 # The app loads its window libraries only when it opens, so --version cannot
 # find missing ones; ask the dynamic linker's cache instead.
 check_app_libraries() {
@@ -340,7 +369,7 @@ check_app_libraries() {
 }
 
 main() {
-  local mode=release arg bin_dir os arch target script_path source_dir
+  local mode=release arg bin_dir real writable os arch target script_path source_dir
   VERSION="${CMAIL_VERSION:-}"
   CLI_ONLY=0
   while [ "$#" -gt 0 ]; do
@@ -351,9 +380,11 @@ main() {
       --from-source) mode=source ;;
       --cli-only) CLI_ONLY=1 ;;
       --version)
-        [ "$#" -gt 0 ] || die "--version needs a release tag such as v0.4.0"
+        [ -n "${1:-}" ] || die "--version needs a release tag such as v0.4.0"
         VERSION="$1"; shift ;;
-      --version=*) VERSION="${arg#*=}" ;;
+      --version=*)
+        VERSION="${arg#*=}"
+        [ -n "$VERSION" ] || die "--version needs a release tag such as v0.4.0" ;;
       *) die "unknown argument: $arg (see --help)" ;;
     esac
   done
@@ -365,8 +396,19 @@ main() {
   [ -n "${HOME:-}" ] || die "HOME must be set"
   bin_dir="${CMAIL_BIN_DIR:-$HOME/.local/bin}"
   case "$bin_dir" in /*) ;; *) die "CMAIL_BIN_DIR must be an absolute path" ;; esac
-  [ ! -L "$bin_dir" ] || die "refusing symlinked install directory: $bin_dir"
+  while [ "$bin_dir" != / ] && [ "${bin_dir%/}" != "$bin_dir" ]; do bin_dir="${bin_dir%/}"; done
+  if [ -L "$bin_dir" ]; then
+    real="$(cd "$bin_dir" 2>/dev/null && pwd -P)" || real="a directory that is not a symlink"
+    die "refusing symlinked install directory: $bin_dir; set CMAIL_BIN_DIR to $real (nothing was installed)"
+  fi
   [ ! -e "$bin_dir" ] || [ -d "$bin_dir" ] || die "not a directory: $bin_dir"
+  # Find out before a download or a build that the directory, or the nearest
+  # existing one it would be created in, cannot be written.
+  writable="$bin_dir"
+  while [ ! -e "$writable" ]; do writable="$(dirname "$writable")"; done
+  if [ ! -d "$writable" ] || [ ! -w "$writable" ] || [ ! -x "$writable" ]; then
+    die "cannot write to $writable; set CMAIL_BIN_DIR to a directory you own (nothing was installed)"
+  fi
   check_destination "$bin_dir/$TOOL_NAME"
 
   info "Installing $TOOL_NAME"
@@ -411,23 +453,23 @@ main() {
       check_app_libraries
     fi
   fi
+  [ "$APP_INSTALLED" = 1 ] || warn_kept_app "$bin_dir"
 
   if [ -d "$HOME/.local/share/cmail" ] && [ -f "$HOME/.local/share/cmail/.cmail-install" ]; then
     info "The old 0.3 runtime store $HOME/.local/share/cmail is no longer used; you may delete it"
   fi
-  case ":${PATH:-}:" in
-    *":$bin_dir:"*)
-      found="$(command -v cmail 2>/dev/null || true)"
-      if [ -n "$found" ] && [ "$found" != "$bin_dir/cmail" ]; then
-        warn "another cmail comes first on PATH: $found"
-      fi
-      info "PATH: $bin_dir is already on your PATH; run: cmail --version" ;;
-    *)
-      warn "$bin_dir is not on your PATH. Add this to ~/.zshrc or ~/.bashrc:"
-      # Print a command for the user's shell without expanding this process's PATH.
-      # shellcheck disable=SC2016
-      printf '  export PATH=%q:"$PATH"\n' "$bin_dir" ;;
-  esac
+  if on_path "$bin_dir"; then
+    found="$(command -v cmail 2>/dev/null || true)"
+    if [ -n "$found" ] && ! [ "$found" -ef "$bin_dir/cmail" ]; then
+      warn "another cmail comes first on PATH: $found"
+    fi
+    info "PATH: $bin_dir is already on your PATH; run: cmail --version"
+  else
+    warn "$bin_dir is not on your PATH. Add this to ~/.zshrc or ~/.bashrc:"
+    # Print a command for the user's shell without expanding this process's PATH.
+    # shellcheck disable=SC2016
+    printf '  export PATH=%q:"$PATH"\n' "$bin_dir"
+  fi
   proxy_note="Proxy: cmail does not use HTTPS_PROXY or ALL_PROXY yet; it needs direct HTTPS access to api.cloudflare.com"
   if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
     warn "$proxy_note"

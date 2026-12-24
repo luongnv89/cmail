@@ -386,6 +386,7 @@ class Domains(unittest.TestCase):
                'value': ('DOMAIN=example.net\nDEST_EMAIL=secret-value\n', 3, 'DEST_EMAIL has an invalid value'),
                'default': (config('example.com', 'token-x'), 1, f'example.com is already configured in {self.default}'),
                'twice': (config('EXAMPLE.org', 'token-x'), 1, '.env-example.org is for example.org too'),
+               'crlf': ('DOMAIN=example.net\r\n', 3, 'line 1: Windows line endings (CRLF); save the file with LF line endings'),
                'link': (None, 3, 'not a symlink'), 'missing': (None, 3, 'must be a readable')}
         for name, (text, code, message) in bad.items():
             with self.subTest(name=name):
@@ -396,6 +397,8 @@ class Domains(unittest.TestCase):
                 self.assertIn(message, err)
                 self.assertNotIn('secret-value', err)
                 self.assertFalse(self.own.parent.exists())
+        self.assertIn('missing: the file does not exist; it must be', self.domains('import', 'missing', code=3))
+        self.assertIn('hint: cmail domains import --help\n', self.domains('import', 'value', code=3))
         self.assertEqual([row['domain'] for row in self.domains('import', good, other)['imported']], ['example.org', 'example.net'])
         # An existing file is never replaced.
         self.private(self.own, config('example.org', 'token-new'))
@@ -665,6 +668,7 @@ class Domains(unittest.TestCase):
                             env={'CLOUDFLARE_API_TOKEN': 'token-org'})
         self.assertIn(f'example.org gets its own configuration file; {self.default} is not changed', err)
         self.assertIn(f'created {self.own}', err)
+        self.assertIn('Cloudflare token verified and saved to domains/example.org.env\n', err)
         self.assertIn(f'CLOUDFLARE_API_TOKEN is exported and used instead of the value in {self.own}', err)
         self.assertNotIn('token-org', err)
         text = self.own.read_text()
@@ -800,6 +804,33 @@ class Domains(unittest.TestCase):
         self.assertIn("DOMAIN='example.org'\n", self.own.read_text())
         self.assertMode(self.own, 0o600)
         self.assertEqual(self.default.read_bytes(), before[str(self.default.relative_to(self.home))])
+
+    def test_a_missing_token_is_named_with_its_file(self):
+        self.cmail('domains', 'add', 'example.org')
+        for command in ('list', 'status'):
+            with self.subTest(command=command):
+                _, err = self.cmail(command, '--domain', 'example.org', code=3)
+                self.assertIn(f"CLOUDFLARE_API_TOKEN is not set in {self.own}; run cmail --config '{self.own}' setup first\n", err)
+
+    def test_a_configuration_without_a_domain_leads_to_setup(self):
+        self.default.unlink()
+        self.cmail('config', 'init')
+        cmail = 'cmail --domain DOMAIN'
+        for args, again in ((('doctor', '--offline'), ''), (('config', 'check'), 'rerun ')):
+            with self.subTest(args=args):
+                out, err = self.cmail(*args, '--format', 'json', code=3)
+                self.assertEqual(json.loads(out)['data']['checks'][0]['next'], f'Run {cmail} setup, then {again}{cmail} config check.')
+                self.assertIn(f'DOMAIN is required; run {cmail} setup first\n', err)
+
+    def test_config_init_says_when_the_file_that_is_there_is_not_for_the_domain(self):
+        path = self.home / 'one.env'
+        init = lambda *args: self.cmail('config', 'init', '--config', path, *args)[0]
+        init()
+        out = init('--domain', 'Example.org')
+        self.assertIn(f'Configuration already exists: {path}\nIt has no DOMAIN and was not changed.', out)
+        self.cmail(*shlex.split(out.split('run: cmail ')[1]))
+        self.assertEqual(init('--domain', 'example.org'), f'Configuration already exists: {path}\n')
+        self.assertIn('\nIt is for example.org, not for example.net, and was not changed.\n', init('--domain', 'example.net'))
 
     def test_config_set_changes_only_the_domains_file(self):
         self.private(self.own, self.ORG)
@@ -979,6 +1010,42 @@ class Domains(unittest.TestCase):
         self.default.unlink()
         self.assertEqual(self.domains('list')['domains'][0]['message'], 'CLOUDFLARE_API_TOKEN is required')
         self.assertFalse(self.calls.exists())
+
+    def test_a_file_with_the_wrong_mode_gets_the_command_that_corrects_it(self):
+        self.default.chmod(0o644)
+        for path in (self.default, self.default.with_name('domains.json')):
+            with self.subTest(path=path):
+                err = self.cmail('list', code=3)[1]
+                self.shell(f"chmod 600 '{path}'", err)
+                self.assertMode(path, 0o600)
+                self.records('example.org', example_org=self.READY)[0].chmod(0o644)
+        # A narrow terminal shows it on one line too, also with spaces in the path.
+        path = self.home / 'a directory with a long name/and a file with a long name too.env'
+        self.private(path, config('example.org', 'token-org'))
+        path.chmod(0o644)
+        _, err = self.cmail('list', '--config', path, env={'FORCE_COLOR': '1', 'NO_COLOR': '1', 'COLUMNS': '40'}, code=3)
+        self.shell(f"chmod 600 '{path}'", err)
+        self.assertMode(path, 0o600)
+
+    def test_a_field_that_cmail_does_not_know_is_named(self):
+        self.records('example.org', example_org={**self.READY, 'adresses': ['hello'], 'Pasted-Secret': 'x'})
+        for args in (('config', 'check'), ('config', 'show'), ('domains', 'list')):
+            with self.subTest(args=args):
+                out, err = self.cmail(*args)
+                self.assertIn('domains.json: adresses of example.org is not a setting this cmail knows, so it is ignored\n', err)
+                self.assertIn('domains.json: a field of example.org is not a setting', err)
+                self.assertNotIn('Pasted-Secret', out + err)
+        self.assertNotIn('adresses', self.cmail('list')[1])
+
+    def test_an_error_in_the_shared_env_names_that_file(self):
+        self.records('example.org', example_org=self.READY)
+        with self.default.open('a') as file:
+            file.write('oops this is wrong\n')
+        reason = re.compile(re.escape(str(self.default)) + r': line \d+: use NAME=value')
+        self.assertRegex(self.domains('list')['domains'][0]['message'], reason)
+        for args in (('list',), ('status',), ('config', 'check')):
+            with self.subTest(args=args):
+                self.assertRegex(self.cmail(*args, code=3)[1], reason)
 
     def test_domains_add_creates_a_record_that_uses_the_shared_token(self):
         path, read = self.records()
@@ -1353,6 +1420,7 @@ class Domains(unittest.TestCase):
         several = 'several domains and no default (example.org, example.com); to do without it, run cmail domains default DOMAIN'
         for args in (('domains', 'default'), ('list',)):
             self.assertIn(several, ' '.join(self.cmail(*args, code=3)[1].split()))
+        self.assertNotIn('--domain is required', self.cmail('domains', 'default', code=3)[1])  # it does not take the option
         env = self.default.read_bytes()
         self.assertEqual(self.domains('default', 'Example.com'), {'domain': 'example.com', 'changed': True})
         self.assertEqual(self.domains('default'), {'domain': 'example.com', 'changed': False})
@@ -1608,6 +1676,15 @@ class Domains(unittest.TestCase):
         self.assertEqual(self.set_token(key, '--name', 'spare', value=''), f'Updated {key}__SPARE (value hidden).\nIt is a named token; no domain uses it yet.\n')
         self.assertEqual(self.default.read_text(), f"{key}__CLIENT=old-client\n{key}=''\n{key}__SPARE=''\n")
         self.assertEqual(path.read_bytes(), store)
+
+    def test_config_set_says_that_an_empty_value_cleared_a_token(self):
+        key = 'CLOUDFLARE_API_TOKEN'
+        empty = lambda *args: subprocess.run([str(BIN), 'config', 'set', key, '--stdin', *map(str, args)], input='', capture_output=True,
+                                             text=True, env=self.env, cwd=self.home, timeout=20).stderr
+        self.assertIn(f'the value was empty, so {key} is cleared\n', empty())
+        self.split(example={}, other={})
+        self.assertIn(f'so {key} is cleared, and these domains have none now: example.org, other.org\n', empty())
+        self.assertEqual(self.cmail('config', 'set', 'NOTIFY_FROM', '', '--domain', 'example.org')[1], '')
 
     def test_config_show_names_the_token_that_each_kind_uses(self):
         path, _ = self.split(example={'destination': OWNER, 'sending_token': 'client', 'godaddy_token': 'client'}, other={})
@@ -2120,6 +2197,15 @@ class Domains(unittest.TestCase):
         self.private(single, config('example.org', 'token-org') + f'CF_ZONE_ID={org}\n')
         self.assertEqual(zones('--config', single, '--domain', 'example.org', env=exported), {org})
         self.assertEqual(zones('--config', single, env={'DOMAIN': 'example.com'}), {com})
+
+    def test_an_exported_zone_id_of_another_domain_is_named(self):
+        self.choose('example.com', 'example.com', 'example.org')
+        exported = {'CF_ZONE_ID': 'a' * 32}
+        told = 'unset CF_ZONE_ID, which is exported and used for this domain, or check '
+        for args in (('list',), ('status',), ('forward', 'hello', '--destination', 'new@example.net')):
+            with self.subTest(args=args):
+                self.assertIn(told, self.typed(*args, '--domain', 'example.org', env=exported, code=1)[1])
+        self.assertIn('hello@example.com', self.cmail('list', env=exported)[0])
 
     def told(self):
         return (f'setup is for example.org, because DOMAIN is exported; {self.default} is for example.com, and its inbox, addresses, registrar '

@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import pty
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -113,6 +116,65 @@ class Notify(unittest.TestCase):
         self.expect(result, code, *texts)
         self.assertEqual(result.stdout, '')
         self.assertEqual(self.requests(), [])
+
+
+class Interrupted(Notify):
+    def stopped(self, held, full, code, number=signal.SIGTERM, answered=False):
+        """Send the signal while Cloudflare holds its answer to `held`; stderr is full, or nobody reads it any more."""
+        reached, release, answer = threading.Event(), threading.Event(), self.api.answer
+
+        def hold(method, path, *args):
+            result = answer(method, path, *args)
+            if method == held:
+                reached.set()
+                release.wait(10)
+            return result
+        self.api.answer = hold
+        self.addCleanup(setattr, self.api, 'answer', answer)
+        read, write = os.pipe()
+        if full:
+            os.set_blocking(write, False)
+            for size in (4096, 1):
+                try:
+                    while True:
+                        os.write(write, b'x' * size)
+                except BlockingIOError:
+                    pass
+            os.set_blocking(write, True)
+        else:
+            os.close(read)
+        try:
+            proc = subprocess.Popen([str(BIN), 'notify', 'it works'], stdin=subprocess.DEVNULL, stdout=write, stderr=write, env=self.env)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            self.assertTrue(reached.wait(10))
+            if held == 'GET':
+                release.set()
+                time.sleep(0.5)  # until its warning waits for a reader
+            started = time.monotonic()
+            proc.send_signal(number)
+            if answered:
+                time.sleep(0.2)
+                release.set()
+            self.assertEqual(proc.wait(timeout=5), code)
+            self.assertLess(time.monotonic() - started, 3)
+        finally:
+            release.set()
+            os.close(write)
+            if full:
+                os.close(read)
+
+    def test_a_signal_ends_it_even_when_nothing_can_be_printed(self):
+        for number, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+            for full in (False, True):
+                with self.subTest(code=code, full=full):
+                    self.stopped('POST', full, code, number)
+        with self.subTest('the answer comes while the signal still waits to say something'):
+            self.stopped('POST', True, 143, answered=True)
+        self.fixtures[LIST] = ok([])  # which gives a warning before it sends
+        self.save()
+        with self.subTest('the command itself waits for a reader'):
+            self.stopped('GET', True, 143)
 
 
 class Success(Notify):
@@ -387,6 +449,20 @@ class Errors(Notify):
         self.expect(result, 1, 'HTTP 400 with error code 10001')
         self.assertNotIn('suppressed', result.stderr)
 
+    def test_a_rejected_main_token_is_named_with_how_to_replace_it(self):
+        saved = 'token rejected: replace CLOUDFLARE_API_TOKEN in your config with an active API token'
+        exported = 'token rejected: unset the exported CLOUDFLARE_API_TOKEN, or replace it with an active API token'
+        for answer in (fail(401, 10000), fail(403, 9109, message='Invalid access token'), fail(400, 6003)):
+            for env, hint in (({}, saved), ({'CLOUDFLARE_API_TOKEN': 'expired-token'}, exported)):
+                with self.subTest(answer=answer, hint=hint):
+                    self.fixtures[ADDRESSES] = answer
+                    self.save()
+                    result = self.run_notify('hi', env=env)
+                    self.expect(result, 1, hint)
+                    self.assertEqual('config set CLOUDFLARE_API_TOKEN --stdin' in result.stderr, not env)
+                    self.assertNotIn('expired-token', result.stderr)
+                    self.assertEqual(self.posts(), [])
+
     def test_dropped_connection_is_a_failure_with_unknown_outcome(self):
         result = self.send_fails({'_drop': True})
         self.expect(result, 1, 'Cloudflare request failed: POST ' + SEND_PATH, 'write outcome is unknown')
@@ -518,6 +594,11 @@ class Refusals(Notify):
                     result, 3, 'stdin must be UTF-8 text without NUL, at most 262144 bytes; nothing was sent',
                     'hint: pipe plain UTF-8 text without NUL bytes, at most 262144 bytes')
                 self.assertNotIn('correct the private config', result.stderr)
+
+    def test_a_refused_message_gets_no_config_hint(self):
+        result = self.run_notify('   ')
+        self.refused_before_any_request(result, 3, 'the message is empty — pass MESSAGE or pipe text to --stdin; nothing was sent')
+        self.assertNotIn('hint:', result.stderr)
 
 
 class OldPaths(Notify):

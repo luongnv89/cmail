@@ -8,14 +8,15 @@ use cmail::program::Program;
 pub struct Commands<'a>(pub &'a Program);
 
 impl Commands<'_> {
-    /// What `problem` says. While the file of this run does not exist, setup goes before a setting.
+    /// What `problem` says. While the file of this run does not exist, it says so, and setup goes before a setting.
     pub fn sentence(&self, problem: &Problem) -> String {
         self.sentence_in(self, problem)
     }
 
     /// [`Commands::sentence`] with `words` for what the program offers.
     pub fn sentence_in(&self, words: &dyn Words, problem: &Problem) -> String {
-        match problem.sets().and_then(|key| self.0.missing_file(key)) {
+        let needs = (problem.input == Some(Input::DomainAndToken)).then_some("CLOUDFLARE_API_TOKEN");
+        match problem.sets().or(needs).and_then(|key| self.0.missing_file(key)) {
             Some(why) => problem.setup_first(&why).sentence(words),
             None => problem.sentence(words),
         }

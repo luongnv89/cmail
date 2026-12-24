@@ -10,14 +10,15 @@
 //! a program can refuse in between (the command line does, without a terminal).
 
 use crate::cloudflare::{
-    codes_text, nonempty_str, sending_hint, setup_first, stop, warn_transport, ApiError, Cf, Failure, ListError,
-    TOKEN_RESOURCES,
+    codes_text, nonempty_str, sending_hint, setup_first, stop, transport_reason, warn_transport, ApiError, Cf, Failure,
+    ListError, TOKEN_RESOURCES,
 };
 use crate::config::{value_of, Config, Source, TokenChoice};
 use crate::context::Context;
 use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
 use crate::output::{check, Check};
 use crate::program::Program;
+use crate::prompt::link_note;
 use crate::setup::{save_new_token, warn_if_exported};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -28,7 +29,10 @@ const DOH: &str = "https://cloudflare-dns.com/dns-query";
 /// Consecutive unreadable DoH answers the none-mode wait rides out before it stops.
 const DOH_RETRIES: u32 = 3;
 
-const NONE_EXPLANATION: &str = "Gmail \"Send mail as\" delivers through Google's servers, which can't sign with your domain's Cloudflare DKIM key, and your SPF only lists Cloudflare. That mail fails DMARC alignment; with `p=reject` receivers would bounce it. `p=none` only monitors. After Gmail removes third-party Send-as (January 2027), you can raise it to `p=quarantine` or `p=reject`.";
+/// How the reason ends when a domain has more than one DMARC record: the lookup worked, and the user has to act.
+const SEVERAL_RECORDS: &str = "DMARC records — receivers ignore them all; keep exactly one";
+
+const NONE_EXPLANATION: &str = "Gmail \"Send mail as\" delivers through Google's servers, which can't sign with your domain's Cloudflare DKIM key, and your SPF only lists Cloudflare. That mail fails DMARC alignment; with p=reject receivers would bounce it. p=none only monitors. After Gmail removes third-party Send-as (January 2027), you can raise it to p=quarantine or p=reject.";
 
 /// What to do when `_dmarc.DOMAIN` has no record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +120,8 @@ impl Enable {
             let problem = Problem::new("DOMAIN and CF_ZONE_ID are required");
             return config_error(problem.next(" — ", "run ").step(Step::Setup).and(" first"));
         }
-        if config.get("CF_SENDING_TOKEN").is_empty() {
+        let given = config.get("CF_SENDING_TOKEN").to_string();
+        if given.is_empty() {
             ensure_token(ctx, &mut config, &domain, &zone, &cmail, TokenChoice::Ask)
                 .map_err(|error| add_domain_first(error, &config))?;
         }
@@ -124,7 +129,10 @@ impl Enable {
         loop {
             let mut cf = Cf::sending(&config)?; // again after a refusal, as the token may be another one
             cf.set_cmail(&cmail);
-            let Some(refused) = enable(ctx, &cf, &zone, &domain, &mut dmarc, &mut approved)? else { return Ok(()) };
+            let saved = config.get("CF_SENDING_TOKEN") != given;
+            let Some(refused) = enable(ctx, &cf, &zone, &domain, &mut dmarc, &mut approved, saved)? else {
+                return Ok(());
+            };
             after_refusal(ctx, &mut config, &cf, &zone, refused)?;
         }
     }
@@ -174,6 +182,14 @@ impl Enable {
             cf.set_cmail(cmail);
             let entries = match list_before_write(ctx, &cf, zone)? {
                 Ok(entries) => entries,
+                Err(Refused { method, path, error }) if error.status == 401 && !error.codes.contains(&10103) => {
+                    ctx.note(format!("Cloudflare answered {method} {path} with HTTP 401: {}", error.detail));
+                    let grants = format!("one that is active and grants Email Sending · Edit for {domain}");
+                    let problem = Problem::new("Cloudflare refused CF_SENDING_TOKEN")
+                        .next(" — ", format!("save {grants} with "))
+                        .step(Step::Set("CF_SENDING_TOKEN"));
+                    return Err(add_domain_first(Error::Fail(problem), config));
+                }
                 Err(Refused { method, path, error }) => return cf.fail(ctx, method, &path, error),
             };
             let state = find(&entries, domain).map_err(unchanged)?.map(|(_, enabled)| enabled);
@@ -267,7 +283,7 @@ pub(crate) fn add_domain_first(error: Error, config: &Config) -> Error {
 }
 
 /// Onboard DOMAIN with the token of `cf`, or hand back what Cloudflare refused. `dmarc` and `approved` keep the
-/// user's answers, so that another try asks only about what is new.
+/// user's answers, so that another try asks only about what is new. `saved`: this run saved a sending token.
 fn enable(
     ctx: &Context<'_>,
     cf: &Cf,
@@ -275,6 +291,7 @@ fn enable(
     domain: &str,
     dmarc: &mut Dmarc,
     approved: &mut Option<String>,
+    saved: bool,
 ) -> Result<Option<Refused>> {
     ctx.step(&format!("Cloudflare Email Sending: {domain}"));
     let entries = match list_before_write(ctx, cf, zone)? {
@@ -307,12 +324,29 @@ fn enable(
             }
         }
     };
-    ctx.text(&dmarc_preview(domain, &state, outcome));
+    let preview = dmarc_preview(domain, &state, outcome);
+    ctx.text(&preview);
     if outcome == Outcome::AddNone {
         ctx.text(&none_instructions(domain));
-        wait_for_dmarc(ctx, domain)?;
+        let (policy, record) = wait_for_dmarc(ctx, domain)?;
         outcome = Outcome::Keep;
+        let found = DmarcState::Present { policy: policy.clone(), record };
+        ctx.prompts.outdated(&preview, &dmarc_preview(domain, &found, outcome));
+        let policy = policy.map(|policy| policy.to_ascii_lowercase());
         ctx.done(&format!("_dmarc.{domain} found — Cloudflare keeps an existing DMARC record unchanged"));
+        let others = format!("mail that Gmail or other services send as @{domain}");
+        let risk = match policy.as_deref() {
+            Some("none") => None,
+            Some("reject") => Some(format!("receivers will bounce {others}")),
+            Some("quarantine") => Some(format!("receivers will treat {others} as spam")),
+            _ => Some("receivers may ignore the record".into()),
+        };
+        if let Some(risk) = risk {
+            ctx.warn(format!(
+                "_dmarc.{domain} has {} instead of p=none: {risk}. To only monitor, answer no, change the record to v=DMARC1; p=none; and rerun",
+                policy_text(&policy)
+            ));
+        }
     }
     let question = if outcome == Outcome::Reject {
         format!("Onboard {domain} to Cloudflare Email Sending (Cloudflare adds v=DMARC1; p=reject;)?")
@@ -321,7 +355,10 @@ fn enable(
     };
     if approved.as_ref() != Some(&question) {
         if !ctx.prompts.confirm(&question) {
-            return die(format!("cancelled — nothing was changed; {domain} is not onboarded for sending"));
+            let token = if saved { "the sending token is saved, but " } else { "" };
+            return die(format!(
+                "cancelled — nothing was changed at Cloudflare; {token}{domain} is not onboarded for sending"
+            ));
         }
         *approved = Some(question);
     }
@@ -442,7 +479,7 @@ fn onboard(ctx: &Context<'_>, cf: &Cf, zone: &str, domain: &str) -> Result<Optio
 
 /// A malformed answer before the POST.
 fn unchanged(reason: String) -> Error {
-    Error::Fail(format!("{reason} — nothing was changed").into())
+    Error::Fail(format!("{reason} — nothing was changed at Cloudflare").into())
 }
 
 /// A failure after the POST: Cloudflare may already have onboarded DOMAIN (and, in reject mode,
@@ -471,7 +508,7 @@ fn list_before_write(ctx: &Context<'_>, cf: &Cf, zone: &str) -> Result<std::resu
             Ok(Err(Refused { method: "GET", path, error }))
         }
         Err(ListError::Failed { path, failure: Failure::Transport(kind) }) => {
-            warn_transport(ctx, "GET");
+            warn_transport(ctx, "GET", &kind);
             die(format!("Cloudflare request failed: GET {path} ({kind})"))
         }
         Err(ListError::Malformed(reason)) => Err(unchanged(reason)),
@@ -501,7 +538,7 @@ fn list_after_write(
             die(unconfirmed(&reason, posted))
         }
         Err(ListError::Failed { path, failure: Failure::Transport(kind) }) => {
-            warn_transport(ctx, "GET");
+            warn_transport(ctx, "GET", &kind);
             die(unconfirmed(&format!("Cloudflare request failed: GET {path} ({kind})"), posted))
         }
         Err(ListError::Malformed(reason)) => die(unconfirmed(&reason, posted)),
@@ -611,8 +648,8 @@ Public DNS can cache the missing answer for up to 30 minutes after you add it.
 /// Re-check every 15 s until the record appears or `--wait-timeout` passes (exit 3). The last
 /// re-check runs at the deadline, so even `--wait-timeout 1` re-checks once. Up to DOH_RETRIES
 /// consecutive unreadable answers are ridden out; only a readable answer showing the record ends
-/// the wait, so an error never counts as found (fail closed).
-fn wait_for_dmarc(ctx: &Context<'_>, domain: &str) -> Result<()> {
+/// the wait, so an error never counts as found (fail closed). Returns the policy and the text of the record.
+fn wait_for_dmarc(ctx: &Context<'_>, domain: &str) -> Result<(Option<String>, String)> {
     let limit = ctx.wait_timeout;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(limit);
@@ -630,7 +667,7 @@ fn wait_for_dmarc(ctx: &Context<'_>, domain: &str) -> Result<()> {
             ctx.wait("_dmarc record", started, "missing", left.min(15))?;
         }
         match read_dmarc(ctx, domain)? {
-            Ok(DmarcState::Present { .. }) => return Ok(()),
+            Ok(DmarcState::Present { policy, record }) => return Ok((policy, record)),
             Ok(DmarcState::Missing) => {
                 errors = 0;
                 last_error = None;
@@ -694,9 +731,16 @@ fn lookup_dmarc(ctx: &Context<'_>, domain: &str) -> Result<DmarcState> {
 }
 
 fn unreadable<T>(domain: &str, reason: &str) -> Result<T> {
-    die(Problem::new(format!("could not read _dmarc.{domain} from public DNS ({reason}) — nothing was changed"))
-        .next("; ", "check your connection and rerun ")
-        .step(Step::EnableSending))
+    let next = if reason.ends_with(SEVERAL_RECORDS) {
+        format!("delete all but one of the _dmarc TXT records in Cloudflare > {domain} > DNS > Records, then rerun ")
+    } else {
+        "check your connection and rerun ".into()
+    };
+    die(Problem::new(format!(
+        "could not read _dmarc.{domain} from public DNS ({reason}) — nothing was changed at Cloudflare"
+    ))
+    .next("; ", next)
+    .step(Step::EnableSending))
 }
 
 /// One DoH lookup. The outer error is a bad CMAIL_DOH_URL; the inner one an unreadable answer.
@@ -709,7 +753,7 @@ fn read_dmarc(ctx: &Context<'_>, domain: &str) -> Result<std::result::Result<Dma
     let answer = match agent.get(&url).set("Accept", "application/dns-json").call() {
         Ok(response) => response.into_string().map_err(|e| e.to_string()),
         Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
-        Err(ureq::Error::Transport(t)) => Err(t.kind().to_string()),
+        Err(ureq::Error::Transport(t)) => Err(transport_reason(&t, seconds)),
     };
     Ok(answer.and_then(|body| parse_doh(&body)))
 }
@@ -745,7 +789,7 @@ fn parse_doh(body: &str) -> std::result::Result<DmarcState, String> {
             let record = records.remove(0);
             Ok(DmarcState::Present { policy: policy(&record), record })
         }
-        n => Err(format!("{n} DMARC records — receivers ignore them all; keep exactly one")),
+        n => Err(format!("{n} {SEVERAL_RECORDS}")),
     }
 }
 
@@ -796,7 +840,7 @@ fn ensure_token(
     ctx.step("Cloudflare sending token");
     ctx.text(&format!(
         "Email Sending needs its own Cloudflare API token, separate from CLOUDFLARE_API_TOKEN
-(that token keeps its four receiving permissions). Create it now (browser will open):
+(that token keeps its four receiving permissions). Create it now ({}):
 
   1. \"Create token\" -> \"Custom token\" -> \"Get started\"
      Token name: any label you will recognise (e.g. cmail sending)
@@ -805,7 +849,8 @@ fn ensure_token(
   3. {TOKEN_RESOURCES}
   4. Create token, copy it, paste below (input hidden).
 
-"
+",
+        link_note(ctx.prompts)
     ));
     ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
     let path = format!("/zones/{zone}/email/sending/subdomains?per_page=50&page=1");

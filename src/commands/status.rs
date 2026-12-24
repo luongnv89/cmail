@@ -3,23 +3,35 @@
 use crate::cloudflare::{describe_targets, Cf};
 use crate::config::{Config, Source};
 use crate::context::Context;
-use crate::error::{config_error, Problem, Result, Step};
+use crate::error::{config_error, Input, Problem, Result, Step};
 use crate::output::{envelope, record};
 use crate::style::{
     self, boxed, clean, col, grid, span, stack, status as mark, wrap_col, Level, Line, Mode, Record, Role,
 };
 use crate::ui::Ui;
+use cmail::program::Program;
 use serde_json::Value;
 
-fn load(source: Source, ui: &Ui, missing: impl Into<Problem>) -> Result<(Config, Cf)> {
+fn load(source: Source, ui: &Ui) -> Result<(Config, Cf)> {
     let overrides = source.overrides();
     let config = Config::load(source.path, &overrides)?;
     if config.get("DOMAIN").is_empty() || config.get("CLOUDFLARE_API_TOKEN").is_empty() {
-        return config_error(missing);
+        return config_error(missing(&config, &ui.options.program).next("; ", "run ").step(Step::Setup).and(" first"));
     }
     let mut cf = Cf::new(&config)?;
     cf.set_cmail(&ui.options.program);
     Ok((config, cf))
+}
+
+/// What is missing: only the token, in the file it belongs in, when there is a domain and that file, and no variable
+/// hides it. The words for both say that a file does not exist.
+fn missing(config: &Config, cmail: &Program) -> Problem {
+    const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+    let hidden = std::env::var_os(TOKEN).is_some() || cmail.missing_file(TOKEN).is_some();
+    if config.get("DOMAIN").is_empty() || hidden {
+        return Problem::with(Input::DomainAndToken, "are required");
+    }
+    Problem::new(format!("{TOKEN} is not set in {}", config.path.display()))
 }
 
 fn text(value: &Value) -> String {
@@ -44,8 +56,7 @@ fn cell(role: Role, value: &str) -> Line {
 }
 
 pub fn status(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
-    let missing = Problem::new("DOMAIN and CLOUDFLARE_API_TOKEN are required").next("; ", "run ").step(Step::Setup);
-    let (config, cf) = load(source, ui, missing)?;
+    let (config, cf) = load(source, ui)?;
     let zone = cf.zone_id_for_domain(ctx, &config)?;
     let data = cf.status_data(ctx, &zone, config.get("DOMAIN"))?;
     if ui.options.json {
@@ -212,15 +223,40 @@ pub fn default_list(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
 }
 
 pub fn list(ctx: &Context<'_>, ui: &Ui, source: Source) -> Result<()> {
-    let (config, cf) = load(source, ui, "a domain (DOMAIN or --domain) and CLOUDFLARE_API_TOKEN are required")?;
+    let (config, cf) = load(source, ui)?;
     let zone = cf.zone_id_for_domain(ctx, &config)?;
     let data = cf.list_data(ctx, &zone, config.get("DOMAIN"))?;
     if ui.options.json {
         ui.print(&envelope("list", data));
     } else {
         ui.print(&render_list(&ui.options.out, &data));
+        if ui.options.out.styled {
+            not_forwarding(ctx, &cf, &zone, &data).into_iter().for_each(|problem| ctx.warn(problem));
+        }
     }
     Ok(())
+}
+
+/// Why no mail is forwarded although the rules are enabled, for a reader of the list. It needs a request that the
+/// list itself does not, so a script does not wait for it, and without an answer nothing is said.
+fn not_forwarding(ctx: &Context<'_>, cf: &Cf, zone: &str, data: &Value) -> Option<Problem> {
+    let domain = text(&data["domain"]);
+    match data["zone_status"].as_str() {
+        None | Some("active") => {}
+        Some(status @ ("pending" | "initializing")) => {
+            let problem = Problem::new(format!("no mail is forwarded yet: {domain} is {status} at Cloudflare"));
+            return Some(problem.next(" — ", "run ").step(Step::Setup).and(" to finish"));
+        }
+        Some(status) => {
+            let problem = Problem::new(format!("no mail is forwarded: {domain} is {status} at Cloudflare"));
+            return Some(problem.next(" — ", "open the domain Overview in the Cloudflare dashboard"));
+        }
+    }
+    let routing = cf.attempt(ctx, "GET", &format!("/zones/{zone}/email/routing"), None, None).ok()?;
+    (routing["result"]["enabled"] == false).then(|| {
+        let problem = Problem::new(format!("no mail is forwarded: Email Routing is disabled for {domain}"));
+        problem.next(" — ", "run ").step(Step::Setup).and(" to enable it")
+    })
 }
 
 pub fn render_list(mode: &Mode, data: &Value) -> String {

@@ -6,6 +6,7 @@
 use crate::error::{Error, Problem, Result};
 use crate::prompt::{Progress, Prompts, Wait, Waited};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -16,6 +17,9 @@ pub struct Context<'a> {
     pub prompts: &'a dyn Prompts,
     /// How long one request to a provider may take, in seconds.
     pub timeout: u32,
+    /// The option that changes `timeout`, for the advice after a request that reached it; `None` for a program
+    /// that has none.
+    pub timeout_option: Option<&'static str>,
     /// How long one wait for something outside cmail may take in all, in seconds.
     pub wait_timeout: u64,
     /// Where to look for a tool such as `gddy` after PATH. The app fills it: opened from Finder, it
@@ -32,7 +36,7 @@ pub struct Context<'a> {
 /// How far a run has come with the nameservers of its domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nameservers {
-    /// No nameserver step yet.
+    /// No nameserver step yet, or one that sent no change.
     NotReached,
     /// The GoDaddy update was reached, so they may have changed.
     Update,
@@ -45,6 +49,19 @@ pub enum Nameservers {
 pub struct Trail {
     started: Instant,
     reached: Mutex<(String, Nameservers)>,
+    /// How many [`Writing`] there are.
+    writing: AtomicUsize,
+    /// A change was sent, and whether it was made is not known.
+    unknown: AtomicBool,
+}
+
+/// A change was sent to a provider, or is about to be, and is not confirmed until this is dropped.
+pub(crate) struct Writing(Arc<Trail>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.writing.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Trail {
@@ -64,6 +81,21 @@ impl Trail {
         self.reached().1
     }
 
+    /// Whether the outcome of a change would be unknown if the run ended now.
+    pub fn is_writing(&self) -> bool {
+        self.writing.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether a change was sent to a provider that did not answer, failed, or does not read back as changed: it may
+    /// have been made, so what was read before it can be out of date.
+    pub fn outcome_unknown(&self) -> bool {
+        self.unknown.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_outcome_unknown(&self, unknown: bool) {
+        self.unknown.store(unknown, Ordering::SeqCst);
+    }
+
     pub fn elapsed_seconds(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
@@ -73,10 +105,16 @@ impl<'a> Context<'a> {
     /// A run that starts now, with the default time limits.
     pub fn new(prompts: &'a dyn Prompts) -> Context<'a> {
         let reached = Mutex::new((String::new(), Nameservers::NotReached));
-        let trail = Arc::new(Trail { started: Instant::now(), reached });
+        let trail = Arc::new(Trail {
+            started: Instant::now(),
+            reached,
+            writing: AtomicUsize::new(0),
+            unknown: AtomicBool::new(false),
+        });
         Context {
             prompts,
             timeout: 30,
+            timeout_option: None,
             wait_timeout: 1200,
             tool_dirs: Vec::new(),
             capture_tool_output: false,
@@ -87,6 +125,12 @@ impl<'a> Context<'a> {
 
     pub fn trail(&self) -> &Arc<Trail> {
         &self.trail
+    }
+
+    /// Mark a change as not confirmed for as long as the caller keeps the result.
+    pub(crate) fn writing(&self) -> Writing {
+        self.trail.writing.fetch_add(1, Ordering::SeqCst);
+        Writing(Arc::clone(&self.trail))
     }
 
     /// Start a named step; recovery guidance reports the step a run stopped at.

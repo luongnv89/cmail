@@ -2,9 +2,10 @@
 
 use crate::cli::DomainsCommand;
 use crate::commands::config_cmd::shown_path;
+use crate::commands::warn_unknown_of;
 use crate::config::{self, Place};
 use crate::context::Context;
-use crate::error::{config_error, usage, Problem, Result};
+use crate::error::{config_error, usage, Error, Input, Problem, Result, Step};
 use crate::output::{envelope, record};
 use crate::style::{self, boxed, clean, span, stack, status, Level, Mode, Record, Role};
 use crate::term;
@@ -13,7 +14,7 @@ use crate::wording::Commands;
 use cmail::domains::{self, Entry, RemovedRecord, State};
 use cmail::forward::quoted;
 use cmail::program::Program;
-use cmail::store::TOKEN_FIELDS;
+use cmail::store::{shown, TOKEN_FIELDS};
 use serde_json::json;
 use std::path::Path;
 
@@ -78,9 +79,12 @@ fn removed_record(ui: &Ui, default: &Path, domain: &str, path: &str, record: &Re
 fn default_domain(ui: &Ui, default: &Path, name: Option<&str>) -> Result<()> {
     let (domain, changed) = match name {
         Some(name) => domains::set_default(default, name)?,
-        None => match domains::default_domain(default)? {
-            Some(domain) => (domain, false),
-            None => {
+        None => match domains::default_domain(default) {
+            Ok(Some(domain)) => (domain, false),
+            // Only the other commands take --domain.
+            Err(Error::Config(problem)) if problem.input == Some(Input::Domain) => return no_default(default),
+            Err(error) => return Err(error),
+            Ok(None) => {
                 return config_error(
                     Problem::new("domains.json has no domain").next("; ", "add one: cmail domains add DOMAIN"),
                 )
@@ -99,11 +103,23 @@ fn default_domain(ui: &Ui, default: &Path, name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The error of `domains default` when there are several domains and none is the default one.
+fn no_default(default: &Path) -> Result<()> {
+    let store = config::store_beside(default)?.unwrap_or_default();
+    let names = shown(&store.domains().collect::<Vec<_>>());
+    let message =
+        format!("the other commands need --domain, because domains.json has several domains and no default ({names})");
+    config_error(Problem::new(message).next("; ", "to do without it, ").step(Step::DefaultDomain))
+}
+
 fn list(ui: &Ui, default: &Path) -> Result<()> {
     let entries = domains::list(default)?;
     let split = matches!(Place::at(default), Ok(Place::Split { .. }));
-    if let Ok(Some(Err(error))) = config::store_beside(default).map(|store| store.map(|store| store.default_domain())) {
-        error.problem().into_iter().for_each(|problem| ui.warn(&sentence(problem)));
+    if let Ok(Some(store)) = config::store_beside(default) {
+        if let Err(error) = store.default_domain() {
+            error.problem().into_iter().for_each(|problem| ui.warn(&sentence(problem)));
+        }
+        store.domains().for_each(|domain| warn_unknown_of(ui, &store, domain));
     }
     if ui.options.json {
         let rows: Vec<_> = entries

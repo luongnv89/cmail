@@ -62,7 +62,9 @@ fn run() -> i32 {
     }));
     term::install_signal_handlers(Arc::clone(&ui));
     let mut ctx = context::Context::new(&*ui);
+    ui.follow(ctx.trail());
     ctx.timeout = invocation.timeout;
+    ctx.timeout_option = Some("--timeout");
     match &invocation.cli.command {
         Some(cli::Command::Setup(setup)) => ctx.wait_timeout = setup.wait_timeout,
         Some(cli::Command::Sending { command: Some(cli::SendingCommand::Enable(args)) }) => {
@@ -78,6 +80,7 @@ fn run() -> i32 {
 
 fn main() {
     let code = run();
+    term::leave_to_signal();
     use std::io::Write;
     let _ = std::io::stdout().flush();
     std::process::exit(code);

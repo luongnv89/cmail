@@ -8,18 +8,18 @@ use crate::cloudflare::{nonempty_str, Cf, TokenName, NEW_ZONE_RESOURCES, TOKEN_R
 use crate::config::{self, value_of, Config, NewToken, Overrides, TokenChoice};
 use crate::context::{Context, Nameservers, Trail, SETUP_STEPS};
 use crate::domains;
-use crate::error::{config_error, die, usage, Error, Problem, Result, Step};
+use crate::error::{config_error, die, usage, Error, Input, Problem, Result, Step};
 use crate::find_tool;
 use crate::godaddy::{self, normalize_nameservers, Io};
 use crate::output::{check, Check};
 use crate::program::Program;
+use crate::prompt::link_note;
 use crate::store::shown;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
-const TOKEN_SAVED: &str = "Cloudflare token verified and saved to .env";
 
 /// What setup beside `domains.json` offers when the token cannot see the domain, for a sentence.
 pub const ZONE_CHOICES: &str =
@@ -150,11 +150,12 @@ impl Setup {
         if config.get("DOMAIN").is_empty() {
             config.check_saveable()?; // before the user answers anything
         } else {
+            check_inbox(config.get("DEST_EMAIL"), config.get("DOMAIN"))?;
             config.settle(ctx, given.domain.as_ref().is_some_and(|domain| !domain.is_empty()))?;
         }
         // Collect what we're building early, so all prompts happen up front.
-        require(ctx, &mut config, "DEST_EMAIL", "email address to receive forwarded mail (any provider)", false)?;
-        require(ctx, &mut config, "ADDRESSES", "addresses to create, comma-separated (e.g. hello,contact,me)", false)?;
+        require(ctx, &mut config, "DEST_EMAIL", "email address to receive forwarded mail (any provider)")?;
+        require(ctx, &mut config, "ADDRESSES", "addresses to create, comma-separated (e.g. hello,contact,me)")?;
         // The domain that may be bought next is saved, and so is what later steps create (CF_ZONE_ID); find out
         // now that they cannot be, not after.
         config.check_saveable()?;
@@ -165,7 +166,7 @@ impl Setup {
             godaddy::pick_domain(ctx, &mut config)?;
         } else {
             // Default: an existing domain at any registrar; no gddy or GoDaddy login.
-            require(ctx, &mut config, "DOMAIN", "domain you already own, at any registrar (e.g. example.com)", false)?;
+            require(ctx, &mut config, "DOMAIN", "domain you already own, at any registrar (e.g. example.com)")?;
         }
         let mut cf = Cf::new(&config)?;
         cf.set_cmail(cmail);
@@ -216,6 +217,8 @@ impl Setup {
             "Setup will save explicit settings and discovered resource IDs in private configuration.",
             "",
         );
+        // Each read is recorded under the step that makes it in a real run, so that a failure names that step.
+        ctx.step_silently("Cloudflare API token");
         let token = cf.get(ctx, "/user/tokens/verify")?;
         let Some(state) = token["result"]["status"].as_str() else { return die("Cloudflare token status missing") };
         if state != "active" {
@@ -233,9 +236,11 @@ impl Setup {
                 "",
             );
         } else if !config.get("GDDY_PAT").is_empty() {
+            ctx.step_silently("Dependencies");
             if find_tool(ctx, "gddy").is_none() {
                 return die(Problem::new("gddy missing").next("; ", "install it before checking GoDaddy domain access"));
             }
+            ctx.step_silently(&format!("GoDaddy: point {domain} nameservers at Cloudflare"));
             let env = config.get("GDDY_ENV").to_string();
             let (ok, out) =
                 godaddy::gddy(ctx, config, &["domain", "get", &domain, "--env", &env, "--json"], Io::Capture);
@@ -265,6 +270,7 @@ impl Setup {
                 "Set GDDY_PAT privately, or check current nameservers in the dashboard. Guided setup supports browser OAuth.",
             );
         }
+        ctx.step_silently(&format!("Cloudflare zone: {domain}"));
         let listing = cf.get(ctx, &format!("/zones?name={domain}"))?;
         let named: Option<Vec<&Value>> = listing["result"]
             .as_array()
@@ -292,11 +298,13 @@ impl Setup {
             };
             zone_state = z["status"].as_str().unwrap().to_string();
             act("zone", "ready", "Reuse the existing Cloudflare zone.", "");
+            ctx.step_silently("Enable Cloudflare Email Routing");
             let routing = cf.get(ctx, &format!("/zones/{zone_id}/email/routing"))?;
             enabled = match routing["result"]["enabled"].as_bool() {
                 Some(enabled) => enabled,
                 None => return die("Cloudflare returned invalid Email Routing state"),
             };
+            ctx.step_silently("Forwarding addresses");
             rules = cf.rules(ctx, &zone_id)?;
         } else {
             if !config.get("CF_ACCOUNT_ID").is_empty() {
@@ -367,7 +375,15 @@ impl Setup {
         } else {
             act("routing", "planned", "Enable Email Routing after reviewing existing mail DNS records.", "");
         }
-        if !account.is_empty() {
+        if is_on(&dest, &domain) {
+            act(
+                "destination",
+                "blocked",
+                &format!("{}.", own_inbox(&dest, &domain)),
+                "Use an inbox on another domain that you can already open.",
+            );
+        } else if !account.is_empty() {
+            ctx.step_silently(&format!("Destination address: {dest}"));
             let destinations = cf.addresses(ctx, &account, None)?;
             let found = destinations.iter().find(|d| d["email"].as_str() == Some(&dest));
             match found {
@@ -479,11 +495,40 @@ fn gddy_install_hint(ctx: &Context<'_>) -> String {
     format!("{install}put it in {} or on PATH, then re-run ", dirs.join(", "))
 }
 
-fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secret: bool) -> Result<()> {
+fn is_on(inbox: &str, domain: &str) -> bool {
+    inbox.rsplit_once('@').is_some_and(|(_, of)| of.eq_ignore_ascii_case(domain))
+}
+
+/// Why an inbox on the domain itself is refused: Email Routing takes over the mail of the whole domain, so a rule
+/// would forward to an address that has no mailbox.
+fn own_inbox(inbox: &str, domain: &str) -> String {
+    format!("{inbox} is on {domain}, whose mail is to be forwarded, so it cannot be the inbox that receives it")
+}
+
+pub(crate) fn check_inbox(inbox: &str, domain: &str) -> Result<()> {
+    if !is_on(inbox, domain) {
+        return Ok(());
+    }
+    config_error(
+        Problem::new(own_inbox(inbox, domain))
+            .next(" — ", "to use one on another domain that you can already open, ")
+            .step(Step::Give(Input::Destination))
+            .and(" and rerun ")
+            .step(Step::Setup),
+    )
+}
+
+fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str) -> Result<()> {
     if !config.get(key).is_empty() {
         return Ok(());
     }
-    let Some(value) = ctx.prompts.ask(prompt, secret) else {
+    let domain = config.get("DOMAIN");
+    let wrong = |value: &str| {
+        let accepted = config::accepted(key).unwrap_or_default();
+        let own = || (key == "DEST_EMAIL" && is_on(value, domain)).then(|| own_inbox(value, domain));
+        (!config::field_valid(key, value)).then(|| format!("that is not valid: enter {accepted}")).or_else(own)
+    };
+    let Some(value) = ctx.prompts.ask_valid(prompt, &wrong) else {
         return die(Problem::new(format!("{key} input unavailable"))
             .next(" — ", "run ")
             .step(Step::AnswerSetup)
@@ -501,6 +546,11 @@ fn require(ctx: &Context<'_>, config: &mut Config, key: &str, prompt: &str, secr
         } else {
             config_error(format!("{key} has an invalid value"))
         };
+    }
+    match key {
+        "DEST_EMAIL" => check_inbox(&value, domain)?,
+        "DOMAIN" => check_inbox(config.get("DEST_EMAIL"), &value)?,
+        _ => {}
     }
     config.answer(ctx, key, &value)
 }
@@ -562,7 +612,7 @@ fn ensure_token(ctx: &Context<'_>, config: &mut Config, cf: &mut Cf, given: bool
         if origin != Origin::Saved {
             config.set(TOKEN, &token)?;
         }
-        ctx.done(TOKEN_SAVED);
+        ctx.done(&token_saved(config));
         None
     };
     ctx.note("Token is active; account/zone permissions are checked by the following steps.");
@@ -598,24 +648,33 @@ fn active_token(
     }
 }
 
+/// The permissions of the Cloudflare API token setup needs: scope, group and access, as the dashboard lists them.
+pub const TOKEN_PERMISSIONS: [[&str; 3]; 4] = [
+    ["Zone", "Zone", "Read (Edit if cmail adds the domain)"],
+    ["Zone", "Zone Settings", "Edit"],
+    ["Zone", "Email Routing Rules", "Edit"],
+    ["Account", "Email Routing Addresses", "Edit"],
+];
+
 /// Explain how to create a token and ask for it.
 fn ask_token(ctx: &Context<'_>) -> Option<String> {
+    let permissions: String = TOKEN_PERMISSIONS
+        .iter()
+        .map(|[scope, group, access]| format!("       {scope:<7} | {group:<23} | {access}\n"))
+        .collect();
     ctx.text(&format!(
         "Cloudflare has no self-service OAuth for scripts — a scoped API token is
-needed once. Create it now (browser will open):
+needed once. Create it now ({}):
 
   1. \"Create token\" -> \"Custom token\" -> \"Get started\"
      Token name: any label you will recognise (e.g. cmail)
   2. Permissions (four rows):
-       Zone    | Zone                    | Read (Edit if cmail adds the domain)
-       Zone    | Zone Settings           | Edit
-       Zone    | Email Routing Rules     | Edit
-       Account | Email Routing Addresses | Edit
-  3. {TOKEN_RESOURCES}
+{permissions}  3. {TOKEN_RESOURCES}
      {NEW_ZONE_RESOURCES}
   4. Create token, copy it, paste below (input hidden).
 
-"
+",
+        link_note(ctx.prompts)
     ));
     ctx.prompts.open_link("https://dash.cloudflare.com/profile/api-tokens");
     ctx.prompts.ask("paste Cloudflare API token", true)
@@ -648,7 +707,7 @@ fn keep_token(
     origin: Origin,
 ) -> Result<Option<String>> {
     if origin == Origin::Saved {
-        ctx.done(TOKEN_SAVED);
+        ctx.done(&token_saved(config));
         return Ok(None);
     }
     let saved = saved_token(config)?;
@@ -656,7 +715,7 @@ fn keep_token(
     let first = saved.is_empty() && (origin == Origin::Typed || config.token_key(TOKEN).as_deref() == Some(TOKEN));
     if first || saved == token {
         if let NewToken::Saved { key, .. } = config.save_token(TOKEN, &token, &TokenChoice::Ask)? {
-            ctx.done(TOKEN_SAVED);
+            ctx.done(&token_saved(config));
             token_is_saved(ctx, cf, &token, key);
             return Ok(None);
         }
@@ -671,6 +730,14 @@ fn keep_token(
         config.get("DOMAIN")
     ));
     Ok(Some(token))
+}
+
+/// Says that the token is saved, and where: a domain with its own file has it there, not in `.env`.
+fn token_saved(config: &Config) -> String {
+    match config.path.file_name().filter(|_| config::is_own_file(&config.path)) {
+        Some(own) => format!("Cloudflare token verified and saved to domains/{}", own.to_string_lossy()),
+        None => "Cloudflare token verified and saved to .env".into(),
+    }
 }
 
 /// Name the token by its `key` in `.env` from now on, and say so if later commands will not use it.
@@ -800,7 +867,7 @@ fn choose_zone(
             "{domain} was not found with {}. Either it is not on Cloudflare yet, or the token has no access to it. To give it access, edit the token at https://dash.cloudflare.com/profile/api-tokens: add a row for {domain} under Zone Resources and keep the others. The token itself stays the same",
             cf.token_name()
         ));
-        match ctx.prompts.choose(&format!("what should setup do for {domain}?"), &options) {
+        match ctx.prompts.choose_one(&format!("what should setup do for {domain}?"), &options) {
             Some(0) => {
                 save_waiting(ctx, config, cf, waiting)?; // first, so that a new zone never needs a lost token
                 return Ok(None);
@@ -1103,7 +1170,10 @@ pub fn destination_ensure(ctx: &Context<'_>, config: &Config, cf: &Cf, zone_id: 
             return die(Problem::new(format!("{dest} not verified after {limit}s"))
                 .next(" — ", "check Inbox/Spam in the correct mailbox, resend an expired/missing link from Cloudflare Email Routing > Destination addresses, then rerun ")
                 .step(Step::Setup)
-                .and(" after clicking it")
+                .and(" after clicking it; to use another inbox, ")
+                .step(Step::Give(Input::Destination))
+                .and(" and rerun ")
+                .step(Step::Setup)
                 .then(". The pending destination is kept"));
         }
     }

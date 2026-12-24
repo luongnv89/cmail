@@ -233,6 +233,23 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(self.invoke(text).returncode, 0)
         self.assertEqual(self.invoke(text + "a").returncode, 1)
 
+    def test_a_file_beside_domains_json_is_refused_and_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text(FIXTURE)
+            path.chmod(0o600)
+            commands = [[str(SCRIPT), str(path)], [str(SCRIPT), "--summary", str(path)], [str(SETTER), str(path), "REGISTRAR=godaddy"]]
+            run = lambda args: subprocess.run([sys.executable, *args], text=True, capture_output=True)
+            self.assertEqual([run(args).returncode for args in commands], [0, 0, 0])
+            before = path.read_bytes()
+            (Path(tmp) / "domains.json").write_text("{}")
+            for args in commands:
+                with self.subTest(args=args):
+                    result = run(args)
+                    self.assertEqual((result.returncode, result.stdout), (1, ""))
+                    self.assertIn("use cmail config set and cmail config check instead", result.stderr)
+            self.assertEqual(path.read_bytes(), before)
+
     def test_mode_is_not_changed(self):
         result = self.invoke(mode=0o644)
         self.assertEqual(result.returncode, 1)

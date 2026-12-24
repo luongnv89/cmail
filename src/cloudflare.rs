@@ -23,6 +23,8 @@ pub struct Cf {
     unconfigured: bool,
     /// How errors name the token. Only setup, which may use one that is not saved, says it.
     token_name: Option<TokenName>,
+    /// Where CLOUDFLARE_API_TOKEN of this run comes from, for the advice when Cloudflare does not accept it.
+    source: TokenName,
 }
 
 /// Which accounts and domains a token should cover, for the step that creates it. `.env.example` and
@@ -72,6 +74,14 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    /// Whether Cloudflare does not accept the token at all, so that no permission can help: HTTP 401, a header it
+    /// cannot read (6003), or 403 with this message, as its code (9109) also stands for missing access.
+    fn token_rejected(&self) -> bool {
+        self.status == 401
+            || self.codes.contains(&6003)
+            || self.detail.to_ascii_lowercase().contains("invalid access token")
+    }
+
     /// Whether another token, or more access for this one, may fix a refused Email Sending call. Neither helps
     /// when the account may not send at all: not entitled (10105), or sending disabled or paused (10203, 10207).
     pub(crate) fn token_may_fix(&self) -> bool {
@@ -80,7 +90,7 @@ impl ApiError {
 }
 
 /// Why a call produced no answer: Cloudflare said no, or the request never completed
-/// (the `ureq` transport error kind; for a write, its outcome is unknown).
+/// (the [`transport_reason`]; for a write, its outcome is unknown).
 #[derive(Debug)]
 pub enum Failure {
     Api(ApiError),
@@ -134,15 +144,18 @@ fn whole_number(value: &Value) -> Option<u64> {
 
 /// Hint for a failed `/email/sending/` call: Cloudflare's documented codes first, then a generic
 /// message that names the HTTP status and code, so an unknown answer is never mistaken for a known one.
+/// HTTP 401 with any other code is a rejected token.
 /// `cmail` is how the hint names this program. With `first` ([`setup_first`]) it says to run setup before a
 /// setting is changed.
 pub fn sending_hint(status: u16, codes: &[i64], domain: &str, cmail: &Program, first: Option<&str>) -> String {
-    documented_sending_hint(status, codes, domain, cmail, first).unwrap_or_else(|| {
+    // Whatever the code, HTTP 401 says that Cloudflare does not accept the token.
+    let rejected = || documented_sending_hint(status, &[10101], domain, cmail, first).filter(|_| status == 401);
+    documented_sending_hint(status, codes, domain, cmail, first).or_else(rejected).unwrap_or_else(|| {
         let code = codes_text(codes);
         let mut hint = format!(
             "Cloudflare answered HTTP {status} with {code}, which cmail does not recognise for Email Sending — see https://developers.cloudflare.com/email-service/reference/troubleshooting/"
         );
-        if status == 401 || status == 403 {
+        if status == 403 {
             hint.push_str(&format!("; check CF_SENDING_TOKEN is active and grants Email Sending · Edit for {domain}"));
         }
         hint
@@ -237,10 +250,36 @@ pub fn codes_text(codes: &[i64]) -> String {
     }
 }
 
-/// What printed before a transport failure stops a call: the network checklist, plus the
-/// unknown-outcome warning for a write.
-pub fn warn_transport(ctx: &Context<'_>, method: &str) {
-    ctx.warn("check your connection, DNS, proxy and https://www.cloudflarestatus.com/; this is not evidence of an invalid token");
+/// How [`transport_reason`] begins for a request that reached its time limit.
+const NO_ANSWER: &str = "no answer within ";
+
+/// Why a request got no answer: the time limit of `seconds`, or else the kind of the failure.
+pub(crate) fn transport_reason(failure: &ureq::Transport, seconds: u64) -> String {
+    let mut cause = std::error::Error::source(failure);
+    while let Some(error) = cause {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) {
+            return format!("{NO_ANSWER}{seconds}s");
+        }
+        cause = error.source();
+    }
+    failure.kind().to_string()
+}
+
+/// What printed before a transport failure stops a call: the network checklist or, for `reason` a time limit,
+/// that limit; plus the unknown-outcome warning for a write.
+pub fn warn_transport(ctx: &Context<'_>, method: &str, reason: &str) {
+    match reason.strip_prefix(NO_ANSWER) {
+        Some(limit) => {
+            // A bounded wait shortens the limit, and then the option does not change it.
+            let option = ctx.timeout_option.filter(|_| limit == format!("{}s", ctx.timeout.max(1)));
+            let more = option.map(|option| format!("; {option} gives each request more time")).unwrap_or_default();
+            let again = if method == "GET" { " — try again" } else { "" };
+            ctx.warn(format!(
+                "Cloudflare did not answer within {limit}{again}{more}. If this goes on, check your connection and https://www.cloudflarestatus.com/"
+            ));
+        }
+        None => ctx.warn("check your connection, DNS, proxy and https://www.cloudflarestatus.com/; this is not evidence of an invalid token"),
+    }
     if method != "GET" {
         ctx.warn("the write outcome is unknown — inspect the Cloudflare dashboard before retrying");
     }
@@ -257,7 +296,11 @@ pub(crate) fn setup_first(unconfigured: bool, domain: &str, cmail: &Program, key
 
 impl Cf {
     pub fn new(config: &Config) -> Result<Cf> {
+        const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+        let exported = std::env::var(TOKEN).is_ok_and(|token| !token.is_empty() && token == config.get(TOKEN));
+        let key = || config.token_key(TOKEN).unwrap_or(TOKEN.into());
         Ok(Cf {
+            source: if exported { TokenName::Exported } else { TokenName::Key(key()) },
             token: config.get("CLOUDFLARE_API_TOKEN").to_string(),
             other_secret: config.get("CF_SENDING_TOKEN").to_string(),
             base: base_url()?,
@@ -271,6 +314,7 @@ impl Cf {
     /// Client for `/email/sending/*`: it carries CF_SENDING_TOKEN only, never CLOUDFLARE_API_TOKEN.
     pub fn sending(config: &Config) -> Result<Cf> {
         Ok(Cf {
+            source: TokenName::Key("CF_SENDING_TOKEN".into()),
             token: config.get("CF_SENDING_TOKEN").to_string(),
             other_secret: config.get("CLOUDFLARE_API_TOKEN").to_string(),
             base: base_url()?,
@@ -345,17 +389,15 @@ impl Cf {
     /// What to do about a token that Cloudflare does not accept at all.
     fn rejected_hint(&self) -> String {
         let active = "an active API token from https://dash.cloudflare.com/profile/api-tokens";
-        match &self.token_name {
-            Some(TokenName::Unsaved) => format!(
+        match self.token_name.as_ref().unwrap_or(&self.source) {
+            TokenName::Unsaved => format!(
                 "token rejected: the new token is not saved, and the tokens in .env stay as they are. Run {} setup again with {active}",
                 self.cmail
             ),
-            Some(TokenName::Exported) => {
+            TokenName::Exported => {
                 format!("token rejected: unset the exported CLOUDFLARE_API_TOKEN, or replace it with {active}")
             }
-            Some(TokenName::Key(_)) | None => {
-                format!("token rejected: replace {} in your config with {active}", self.token_name())
-            }
+            TokenName::Key(key) => format!("token rejected: replace {key} in your config with {active}"),
         }
     }
 
@@ -393,7 +435,7 @@ impl Cf {
         match response {
             Ok(r) => Ok((r.status(), r.into_string().unwrap_or_default())),
             Err(ureq::Error::Status(code, r)) => Ok((code, r.into_string().unwrap_or_default())),
-            Err(ureq::Error::Transport(t)) => Err(t.kind().to_string()),
+            Err(ureq::Error::Transport(t)) => Err(transport_reason(&t, seconds.max(1))),
         }
     }
 
@@ -442,7 +484,7 @@ impl Cf {
             Ok(value) => Ok(Ok(value)),
             Err(Failure::Api(error)) => Ok(Err(error)),
             Err(Failure::Transport(kind)) => {
-                warn_transport(ctx, method);
+                warn_transport(ctx, method, &kind);
                 die(format!("Cloudflare request failed: {method} {path} ({kind})"))
             }
         }
@@ -461,7 +503,12 @@ impl Cf {
         let configured = ctx.timeout as u64;
         let seconds = limit.map_or(configured, |l| l.min(configured));
         ctx.prompts.request(&format!("Request: Cloudflare {method} {path} (timeout {configured}s)"));
-        let (status, body) = self.send(method, path, body, seconds).map_err(Failure::Transport)?;
+        let _writing = (method != "GET").then(|| ctx.writing());
+        let sent = self.send(method, path, body, seconds);
+        if method != "GET" && !matches!(sent, Ok((..=499, _))) {
+            ctx.trail().set_outcome_unknown(true);
+        }
+        let (status, body) = sent.map_err(Failure::Transport)?;
         let parsed: Option<Value> = serde_json::from_str(&body).ok();
         let success = parsed.as_ref().is_some_and(|v| v.get("success") == Some(&Value::Bool(true)));
         if (200..300).contains(&status) && success {
@@ -517,8 +564,19 @@ impl Cf {
             ctx.warn(sending_hint(status, codes, domain, &self.cmail, self.setup_first("CF_SENDING_TOKEN").as_deref()));
             return;
         }
-        if status == 401 || status == 403 {
-            if route.starts_with("/accounts/") && route.contains("/email/routing/addresses") {
+        let rejected = error.token_rejected();
+        if rejected || status == 403 {
+            // No permission helps a token that Cloudflare does not accept at all.
+            if rejected || route == "/user/tokens/verify" {
+                ctx.warn(self.rejected_hint());
+                if self.token_name.is_none() && self.source != TokenName::Exported {
+                    ctx.warn(
+                        Problem::new("a rejected token has expired, was deleted or is mistyped")
+                            .next(" — ", "save the new one with ")
+                            .step(Step::Set("CLOUDFLARE_API_TOKEN")),
+                    );
+                }
+            } else if route.starts_with("/accounts/") && route.contains("/email/routing/addresses") {
                 ctx.warn("check token access to this account and grant Account > Email Routing Addresses > Edit");
             } else if route.starts_with("/zones/") && route.contains("/email/routing/rules") {
                 ctx.warn("check token access to this zone and grant Zone > Email Routing Rules > Edit");
@@ -532,13 +590,11 @@ impl Cf {
                 ));
             } else if route == "/zones" || route.starts_with("/zones/") {
                 ctx.warn(format!("check Zone Resources includes {domain}; grant Zone > Zone > Read"));
-            } else if route == "/user/tokens/verify" {
-                ctx.warn(self.rejected_hint());
             } else {
                 ctx.warn(format!("check token resource access and permissions for {path}"));
             }
             match &self.token_name {
-                Some(_) if route == "/accounts" => ctx.warn(self.no_accounts(domain)),
+                Some(_) if route == "/accounts" && !rejected => ctx.warn(self.no_accounts(domain)),
                 Some(name) => ctx.warn(format!("Cloudflare refused this request with {name}")),
                 None => {}
             }
@@ -714,7 +770,9 @@ impl Cf {
         }
         payload.insert("actions".into(), json!([{"type": "forward", "value": [destination]}]));
         let payload = Value::Object(payload);
+        let _writing = ctx.writing(); // until it is read back
         self.request(ctx, "PUT", &format!("/zones/{zone}/email/routing/rules/{id}"), Some(&payload), None)?;
+        ctx.trail().set_outcome_unknown(true); // until it is read back
         let response = self.get(ctx, &format!("/zones/{zone}/email/routing/rules/{id}"))?;
         let result = &response["result"];
         if result["actions"] != payload["actions"] || result["matchers"] != payload["matchers"] {
@@ -727,6 +785,7 @@ impl Cf {
                 format!("open Cloudflare > {domain} > Email > Email Routing > Routing rules and check where the address forwards"),
             ));
         }
+        ctx.trail().set_outcome_unknown(false);
         Ok(())
     }
 
@@ -736,7 +795,7 @@ impl Cf {
         let z = &zone["result"];
         if z["name"].as_str() != Some(domain) || !z["status"].is_string() || nonempty_str(&z["account"]["id"]).is_none()
         {
-            return die(mismatch("saved zone does not match DOMAIN or returned malformed data"));
+            return die(mismatch("saved zone does not match DOMAIN or returned malformed data", zone_id));
         }
         let account = z["account"]["id"].as_str().unwrap();
         let routing = self.get(ctx, &format!("/zones/{zone_id}/email/routing"))?;
@@ -761,7 +820,7 @@ impl Cf {
         let zone = self.get(ctx, &format!("/zones/{zone_id}"))?;
         let z = &zone["result"];
         if z["name"].as_str() != Some(domain) || nonempty_str(&z["account"]["id"]).is_none() {
-            return die(mismatch("zone does not match DOMAIN or returned malformed data"));
+            return die(mismatch("zone does not match DOMAIN or returned malformed data", zone_id));
         }
         let destinations = self.addresses(ctx, z["account"]["id"].as_str().unwrap(), None)?;
         let rules = self.rules(ctx, zone_id)?;
@@ -835,8 +894,17 @@ impl Cf {
 }
 
 /// The zone is not the configured one: what to check.
-fn mismatch(message: &str) -> Problem {
-    Problem::new(message).next("; ", "check ").step(Step::Settings).and(" and the Cloudflare dashboard")
+fn mismatch(message: &str, zone_id: &str) -> Problem {
+    let check = format!("{}check ", unset_first(zone_id));
+    Problem::new(message).next("; ", check).step(Step::Settings).and(" and the Cloudflare dashboard")
+}
+
+/// What goes before the check of a zone that is not the domain's, when it is the one a variable gives.
+pub(crate) fn unset_first(zone_id: &str) -> &'static str {
+    match std::env::var("CF_ZONE_ID") {
+        Ok(exported) if exported == zone_id => "unset CF_ZONE_ID, which is exported and used for this domain, or ",
+        _ => "",
+    }
 }
 
 /// The account's destination entry for `email`, if it is registered. The last entry wins
@@ -1037,6 +1105,7 @@ mod tests {
                 Some(sending_hint(status, &codes, "x", "cmail"))
             );
         }
+        assert_eq!(sending_hint(401, &[10000], "x", "cmail"), sending_hint(401, &[10101], "x", "cmail"));
         // Unknown answers have no documented hint; sending_hint gives the generic one.
         for (status, codes) in [(403, vec![10999]), (404, vec![10000]), (418, vec![])] {
             assert_eq!(send_hint(status, &codes, "", "x", "me@example.net", "cmail"), None);
@@ -1055,6 +1124,7 @@ mod tests {
             cmail: "cmail".into(),
             unconfigured: false,
             token_name: None,
+            source: TokenName::Exported,
         };
         // The token starts 10 characters before the 500-character cut, so a cut taken first would keep
         // its first 10 characters.
@@ -1189,6 +1259,7 @@ mod tests {
                 cmail: "cmail".into(),
                 unconfigured: false,
                 token_name: None,
+                source: TokenName::Exported,
             };
             let detail = cf.error_detail(&format!("echo {long} and {short}"), None);
             assert_eq!(detail, "non-JSON response: echo [redacted] and [redacted]");

@@ -1,6 +1,6 @@
 # cmail desktop trial
 
-A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with six screens.
+A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with eight screens.
 **Addresses** shows what `cmail list` reports for the domain in your config: each
 address, where it forwards and whether it is enabled. A panel beside the list shows
 where the chosen address forwards, whether each inbox is verified, and the inboxes

@@ -73,6 +73,9 @@ impl Words for SetupWords {
     fn step(&self, step: &Step) -> String {
         match step {
             Step::CreateSettings => format!("{} config init in a terminal", self.0),
+            Step::Give(Input::Destination) => {
+                "enter it in the form (for a saved domain: DEST_EMAIL on the Settings screen)".into()
+            }
             _ => AppWords.step(step),
         }
     }
@@ -148,6 +151,8 @@ pub struct Wizard {
     running: Option<Operation<Outcome>>,
     /// The operation in progress, for the busy block's words; None once it ended.
     running_kind: Option<Running>,
+    /// The domain of the operation started last: the form may hold another one by the time its result is read.
+    started: String,
     /// The lines of the last run, once it ended.
     log: Vec<String>,
     outcome: Option<Outcome>,
@@ -190,6 +195,7 @@ impl Default for Wizard {
             filled: false,
             running: None,
             running_kind: None,
+            started: String::new(),
             log: Vec::new(),
             outcome: None,
             problem: None,
@@ -206,6 +212,7 @@ impl Wizard {
             return;
         }
         (self.log, self.outcome) = (Vec::new(), None);
+        self.started = self.domain.trim().to_ascii_lowercase();
         self.running_kind = Some(match &action {
             Action::Preview(_) => Running::Preview,
             Action::Run(_) => Running::Run,
@@ -277,6 +284,11 @@ impl Wizard {
 
     pub fn busy(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Every line of the run in progress, or of the last one.
+    fn log(&self) -> Vec<String> {
+        self.running.as_ref().map_or_else(|| self.log.clone(), Operation::log)
     }
 
     /// What the run in progress is waiting for.
@@ -469,8 +481,8 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
     let status = match (&wizard.running, &wizard.outcome) {
         (Some(_), _) => wizard.running.as_ref().and_then(Operation::step).unwrap_or_else(|| "Starting…".into()),
         (None, Some(Outcome::Plan(_))) => "Preview ready: nothing was changed".into(),
-        (None, Some(Outcome::Finished(_))) => "Setup finished".into(),
-        (None, Some(Outcome::Stopped { .. })) => "Setup did not finish".into(),
+        (None, Some(Outcome::Finished(_))) => format!("Setup finished: {}", wizard.started),
+        (None, Some(Outcome::Stopped { .. })) => format!("Setup did not finish: {}", wizard.started),
         (None, Some(Outcome::Failed(_))) => "Nothing was changed".into(),
         (None, Some(Outcome::Chosen(chosen))) => format!("GoDaddy domain chosen: {}", chosen.domain),
         (None, Some(Outcome::NotChosen(_))) => "No GoDaddy domain chosen".into(),
@@ -528,6 +540,14 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
                 saved("DEST_EMAIL"),
                 saved("ADDRESSES")
             ));
+            // The Settings screen edits only the app's own file.
+            ui.label(match target.map(|target| &target.path).filter(|path| *path != config) {
+                None => "To change them first, set DEST_EMAIL or ADDRESSES on the Settings screen.".to_string(),
+                Some(path) => format!(
+                    "To change them first, run {} config set DEST_EMAIL you@example.net (or ADDRESSES hello,contact) in a terminal.",
+                    program(path)
+                ),
+            });
         } else {
             field(ui, "Inbox that receives the mail", &mut wizard.inbox, "you@example.net", false);
             field(ui, "Addresses to create, separated by commas", &mut wizard.addresses, "hello,contact", false);
@@ -561,6 +581,12 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
             _ => ("The form is off until setup ends.", CANCEL),
         };
         ui.label(label);
+        // The log shows its end, and the nameservers are at the start of a long entry. They stay while the
+        // wait stops for each check of the zone.
+        let step = wizard.running.as_ref().and_then(Operation::step).unwrap_or_default();
+        if let Some(nameservers) = nameservers(&step, &wizard.log()) {
+            ui.label(nameservers);
+        }
         // Shown here, beside the stop button: the app's own Stop waiting is not drawn on this screen.
         if let Some(waiting) = wizard.waiting() {
             ui.label(waiting);
@@ -626,6 +652,7 @@ fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: O
     if wizard.reuse.is_none() {
         field(ui, "Cloudflare API token", &mut wizard.token, "", true);
         ui.label("The token is kept in memory until setup has checked it with Cloudflare and saved it.");
+        ui.label(token_help());
     } else {
         let domain = wizard.domain.trim();
         ui.label(format!(
@@ -634,16 +661,37 @@ fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: O
     }
 }
 
-/// One labelled field; a `secret` is never shown.
+/// Where to create the token and what it needs, as `cmail setup` says at a terminal.
+fn token_help() -> String {
+    let rows: String = setup::TOKEN_PERMISSIONS.iter().map(|row| format!("  {}\n", row.join(" > "))).collect();
+    format!(
+        "No token yet? Create a custom token at https://dash.cloudflare.com/profile/api-tokens with four permissions:\n{rows}Account Resources: the account that owns the domain. Zone Resources: the domain, or all zones from that account if cmail adds the domain."
+    )
+}
+
+/// One labelled field; a `secret` is never shown. Its id is its name, not its place: a domain being typed
+/// adds and removes rows above it, and the field keeps the keyboard focus.
 fn field(ui: &mut egui::Ui, name: &str, text: &mut String, hint: &str, secret: bool) {
     let label = ui.label(name);
-    let edit = egui::TextEdit::singleline(text).hint_text(hint).password(secret).desired_width(f32::INFINITY);
-    ui.add(edit).labelled_by(label.id);
+    let edit = egui::TextEdit::singleline(text).id_salt(name).hint_text(hint).password(secret);
+    ui.add(edit.desired_width(f32::INFINITY)).labelled_by(label.id);
+}
+
+/// The nameservers to set at the registrar, while `step` is the wait for that change: from the instructions
+/// setup printed in `log`. None at another step, or when setup changes them itself at GoDaddy.
+fn nameservers(step: &str, log: &[String]) -> Option<String> {
+    if !step.contains("Waiting for zone activation") {
+        return None;
+    }
+    let entry = log.iter().rfind(|line| line.contains("Cloudflare assigned these nameservers to "))?;
+    let listed = entry.lines().skip_while(|line| !line.starts_with("Cloudflare assigned")).skip(1);
+    let names: Vec<&str> = listed.map_while(|line| line.strip_prefix("  ")).collect();
+    (!names.is_empty()).then(|| format!("Set these Cloudflare nameservers at your registrar: {}", names.join(", ")))
 }
 
 /// What the run in progress, or the last one, reported. The step it is at is the screen's status.
 fn progress(ui: &mut egui::Ui, wizard: &Wizard) {
-    let log = wizard.running.as_ref().map_or_else(|| wizard.log.clone(), Operation::log);
+    let log = wizard.log();
     if log.is_empty() {
         return;
     }
@@ -712,6 +760,9 @@ fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
             crate::subheading(ui, "Setup stopped");
             said(ui, &format!("Stopped: {message}"));
             ui.label(format!("Setup stopped at: {}", recovery.step));
+            if let Some(nameservers) = nameservers(&recovery.step, &wizard.log) {
+                ui.label(nameservers);
+            }
             // A stop the user asked for needs no fix.
             if !matches!(error, Error::Cancelled(_)) {
                 ui.label(app_next(recovery));
@@ -979,6 +1030,21 @@ pub mod tests {
     }
 
     #[test]
+    fn an_inbox_on_the_domain_itself_stops_setup_before_anything_is_sent() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "active");
+        fill(&mut window, "mail.example.net");
+        window.state_mut().wizard.inbox = "me@mail.example.net".into();
+        press(&mut window, START);
+        press(&mut window, "Yes");
+        window.get_by_label("Setup stopped at: Configuration");
+        let how = "to use one on another domain that you can already open, enter it in the form (for a saved domain: DEST_EMAIL on the Settings screen) and rerun setup on the Setup screen";
+        assert!(shown(&window, how), "{}", tree_text(&window).join("\n"));
+        assert_eq!(requests(&window), []);
+    }
+
+    #[test]
     fn a_step_that_fails_shows_where_setup_stopped_and_how_to_go_on() {
         let directory = TempDir::new();
         let config = directory.0.join("config.env");
@@ -1094,6 +1160,88 @@ pub mod tests {
         shown_app.get_by_label(CANCEL);
         shown_app.get_by_label(&waiting);
         assert_eq!(shown_app.query_all_by_label("Stop waiting").count(), 0, "no second Stop waiting");
+    }
+
+    #[test]
+    fn a_new_token_is_asked_for_with_the_page_that_creates_it_and_its_permissions() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "active");
+        let help = window.get_by_label_contains("https://dash.cloudflare.com/profile/api-tokens").value().unwrap();
+        for row in [
+            "Zone > Zone > Read (Edit if cmail adds the domain)",
+            "Zone > Zone Settings > Edit",
+            "Zone > Email Routing Rules > Edit",
+            "Account > Email Routing Addresses > Edit",
+        ] {
+            assert!(help.contains(row), "{row}: {help}");
+        }
+        directory.config(&settings("example.com", REUSED)); // the same file, now with a token
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        assert!(!shown(&window, "No token yet?"), "a domain with a saved token needs none");
+    }
+
+    #[test]
+    fn a_saved_domain_says_where_its_inbox_and_addresses_are_changed() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("other.example", REUSED));
+        let own = domain_file(&config, "example.com", &settings("example.com", REUSED));
+        let mut window = open(&config, "active");
+        window.get_by_label("To change them first, set DEST_EMAIL or ADDRESSES on the Settings screen.");
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        window.get_by_label(&format!(
+            "To change them first, run cmail --config '{}' config set DEST_EMAIL you@example.net (or ADDRESSES hello,contact) in a terminal.",
+            own.display()
+        ));
+        window.state_mut().wizard.domain = "new.example".into();
+        window.run();
+        assert!(!shown(&window, "To change them first"), "a new domain has the fields");
+    }
+
+    #[test]
+    fn the_status_names_the_domain_of_the_run_not_the_one_typed_since() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "moved");
+        let another_typed = |window: &mut Harness<'_, Window>, status: &str| {
+            window.get_by_label(status);
+            window.state_mut().wizard.domain = "brand-new.example".into();
+            window.run();
+            window.get_by_label(status);
+        };
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        press(&mut window, "Yes");
+        another_typed(&mut window, "Setup did not finish: example.com");
+
+        let (url, ..) = recording(cloudflare("active"));
+        std::env::set_var("CMAIL_CF_API", url);
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        press(&mut window, CONTINUE);
+        press(&mut window, "Yes");
+        another_typed(&mut window, "Setup finished: example.com");
+    }
+
+    /// The names are at the start of a long log entry, whose end is what the log shows.
+    #[test]
+    fn the_nameservers_to_set_are_shown_beside_the_wait_and_after_it_was_cancelled() {
+        let directory = TempDir::new();
+        let config = directory.0.join("config.env");
+        let mut window = open(&config, "pending");
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        window.get_by_label("Yes").click();
+        settle_until(&mut window, |window| window.wizard.waiting().is_some());
+        window.run();
+        let names =
+            "Set these Cloudflare nameservers at your registrar: alice.ns.cloudflare.com, bob.ns.cloudflare.com";
+        assert!(window.get_by_label(names).rect().bottom() <= window.get_by_label(CANCEL).rect().top());
+        press(&mut window, CANCEL);
+        window.get_by_label("Setup stopped");
+        window.get_by_label(names);
     }
 
     #[test]
@@ -1216,6 +1364,28 @@ pub mod tests {
         window.get_by_label("Setup stopped");
         let command = format!("cmail --config '{}' --domain example.com config init in a terminal", own.display());
         assert!(shown(&window, &command), "{command}: {}", tree_text(&window).join("\n"));
+    }
+
+    #[test]
+    fn a_domain_typed_over_another_keeps_the_focus_while_the_form_changes() {
+        let directory = TempDir::new();
+        let config = directory.config(&settings("example.com", REUSED));
+        let mut window = open(&config, "active");
+        let domain = |window: &Harness<'_, Window>| window.state().wizard.domain.clone();
+        window.get_by_label(CONTINUE); // example.com has a file, so the form has fewer rows
+        window.get_by_role_and_label(Role::TextInput, "Domain").focus();
+        window.run();
+        // As a user types: the form gains the rows of a new domain after the first character.
+        for typed in ["demo.example", "example.com.au"] {
+            window.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            window.run();
+            for letter in typed.chars() {
+                window.event(egui::Event::Text(letter.to_string()));
+                window.run();
+            }
+            assert_eq!(domain(&window), typed);
+            assert!(window.get_by_role_and_label(Role::TextInput, "Domain").is_focused());
+        }
     }
 
     /// A token saved for other domains, never shown.

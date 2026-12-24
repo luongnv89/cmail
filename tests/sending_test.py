@@ -218,6 +218,7 @@ class Responses(Sending):
             (fail(403, 10102), 'sending token lacks permission — grant Email Sending · Edit for the account that '
                                'owns example.com, with Zone Resources including example.com'),
             (fail(401, 10101), 'sending token rejected — replace CF_SENDING_TOKEN'),
+            (fail(401, 10000), 'sending token rejected — replace CF_SENDING_TOKEN'),
             (fail(429, 10004), 'Cloudflare sending limit reached (rate or daily quota)'),
             (fail(503, 10100), 'Cloudflare service error'),
             (fail(403, 10777), 'grants Email Sending · Edit'),
@@ -334,6 +335,7 @@ class Dmarc(Sending):
         result = self.run_tty('--dmarc', 'none', '--wait-timeout', '30', answer='y\n')
         self.expect(result, 3, NONE_RECORD, EXPLANATION, 'add the record, then rerun cmail sending enable',
                     'never onboards while _dmarc is missing')
+        self.assertNotIn('`', result.stderr)
         self.assertEqual(self.read(self.sleeps), ['sleep 15', 'sleep 15'])
         self.assertEqual(len(self.read(self.doh_calls)), 3)
         self.assertEqual(self.writes(), [])
@@ -352,6 +354,20 @@ class Dmarc(Sending):
         self.expect(result, 0, NONE_RECORD, '_dmarc.example.com found', 'Email Sending enabled for example.com')
         self.assertEqual(self.read(self.sleeps), ['sleep 15', 'sleep 15'])
         self.assertEqual(self.writes(), [POST])
+
+    def test_none_mode_warns_when_the_record_that_appears_has_another_policy(self):
+        for record, said in (('p=reject;', 'policy p=reject instead of p=none: receivers will bounce mail that Gmail or other services send as @example.com'),
+                             ('p=Quarantine;', 'policy p=quarantine instead of p=none: receivers will treat mail'),
+                             ('p=none;', None)):
+            with self.subTest(record=record):
+                self.dns[DOH] = {'_sequence': [MISSING, {'Status': 0, 'Answer': [{'type': 16, 'data': '"v=DMARC1; %s"' % record}]}]}
+                self.doh.counts.clear()
+                self.save()
+                result = self.run_tty('--dmarc', 'none', answer='n\n')
+                self.expect(result, 1, '_dmarc.example.com found', 'nothing was changed')
+                self.assertEqual('instead of p=none' in result.stderr, said is not None, result.stderr)
+                self.assertIn(said or '', result.stderr)
+        self.assertEqual(self.writes(), [])
 
     def test_wait_timeout_one_still_rechecks_once(self):
         self.dns[DOH] = MISSING
@@ -404,6 +420,8 @@ class Dmarc(Sending):
                        'TXT   cf-bounce._domainkey.example.com'):
             self.assertLess(result.stderr.index(record), question)
         self.assertEqual(self.writes(), [])
+        # A yes with spaces around it is not a no, which would add p=reject.
+        self.expect(self.run_tty('--wait-timeout', '15', answer=' Y \n'), 3, NONE_RECORD)
         self.fixtures[LIST] = {'_sequence': [ok([]), ok([entry(True)])]}
         self.save()
         result = self.run_tty(answer='n\ny\n')
@@ -443,6 +461,9 @@ class Dmarc(Sending):
                     self.save()
                     result = self.run_tty('--dmarc', mode, answer='y\ny\n')
                     self.expect(result, 1, 'could not read _dmarc.example.com from public DNS', 'nothing was changed')
+                    several = len(answer.get('Answer', ())) > 1
+                    self.assertEqual('delete all but one of the _dmarc TXT records' in result.stderr, several)
+                    self.assertEqual('check your connection' in result.stderr, not several)
         self.assertEqual(self.writes(), [])
 
     def test_doh_override_is_loopback_only(self):
@@ -608,6 +629,12 @@ class ReceiveHints(Sending):
         self.expect(self.status(**{zone + '/email/routing/rules?per_page=50&page=1': fail(403, 10000)}), 1,
                     'check token access to this zone and grant Zone > Email Routing Rules > Edit',
                     'Cloudflare API error: GET ' + zone + '/email/routing/rules?per_page=50&page=1 (HTTP 403)')
+
+    def test_a_rejected_token_is_to_be_replaced_not_given_permissions(self):
+        result = self.status(**{'/zones/' + ZONE: fail(401, 1000)})
+        self.expect(result, 1, 'token rejected: replace CLOUDFLARE_API_TOKEN in your config with an active API token',
+                    'save the new one with cmail config set CLOUDFLARE_API_TOKEN --stdin')
+        self.assertNotIn('Zone Resources', result.stderr)
 
     def test_transport_failure_hint(self):
         result = self.run_pipe('status', env={'CMAIL_CF_API': 'http://127.0.0.1:9/client/v4'})

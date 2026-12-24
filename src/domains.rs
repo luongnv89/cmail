@@ -461,6 +461,10 @@ type Checked = (Imported, Vec<u8>, Vec<(String, String)>);
 /// Where a file goes without `domains.json`, and what is in it. It must be one that commands would accept at mode
 /// 600, for a domain that is not configured yet.
 fn checked(default: &Path, source: &Path, imported: &[Imported]) -> Result<Checked> {
+    if !config::exists_or_link(source) {
+        let problem = Problem::new("the file does not exist");
+        return config_error(problem.next("; ", "it must be a readable user-owned regular file"));
+    }
     let (bytes, mode) = config::read_owned(source)?;
     let saved = config::parse(&bytes)?;
     for (key, value) in &saved {

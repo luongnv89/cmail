@@ -284,6 +284,21 @@ fn only_the_typed_domain_name_buys_it() {
 }
 
 #[test]
+fn an_inbox_on_the_chosen_domain_is_refused_before_anything_is_bought_or_saved() {
+    for domain in ["new.example", "owned.example"] {
+        let config = CONFIG.replace("owner@example.net", &format!("owner@{domain}"));
+        let godaddy = GoDaddy::new(&config, domain);
+        // Every answer that would buy it.
+        let answers = [Answer::Typed(domain), Answer::Yes, Answer::Typed(domain), Answer::Yes];
+        let result = godaddy.setup(&Scripted::new(answers));
+        let Err(Stopped::Failed(Error::Config(problem))) = result else { panic!("{domain}: {result:?}") };
+        assert!(problem.message.starts_with(&format!("owner@{domain} is on {domain}, ")), "{problem:?}");
+        assert_eq!(godaddy.calls(), ["auth status --json", "auth login --env ote", "domain list --env ote --json"]);
+        assert_eq!((godaddy.fixture.requests(), godaddy.fixture.config()), (0, config));
+    }
+}
+
+#[test]
 fn a_stop_during_sign_in_ends_setup_before_the_domain_list() {
     let godaddy = GoDaddy::new(CONFIG, "new.example");
     let prompts = Scripted::new([]).stop_after("done: gddy authenticated");

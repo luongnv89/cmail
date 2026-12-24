@@ -1,10 +1,11 @@
 //! `cmail config init|show|check|set|migrate|path`.
 
+use super::doctor::create_command;
 use super::unconfigured;
 use crate::cli::ConfigCommand;
 use crate::config::{self, Config, Place, Source, TokenSet, KEYS};
 use crate::context::Context;
-use crate::error::{config_error, usage, Error, Problem, Result};
+use crate::error::{config_error, usage, Error, Problem, Result, Step};
 use crate::output::{check, envelope, record};
 use crate::style::{self, boxed, clean, col, grid, span, status, Level, Line, Mode, Role};
 use crate::term;
@@ -18,15 +19,15 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 /// `domain` is why the configuration cannot be used for a domain, if so, for the command that checks it.
-/// `chosen` is whether --config gave the file.
-pub fn run(ui: &Ui, command: &ConfigCommand, source: Source, domain: Result<()>, chosen: bool) -> Result<()> {
+/// `chosen` is the file given with --config, if any.
+pub fn run(ui: &Ui, command: &ConfigCommand, source: Source, domain: Result<()>, chosen: Option<&str>) -> Result<()> {
     if source.domain.as_ref().is_some_and(|domain| !config::domain_valid(domain)) {
-        return config_error("DOMAIN has an invalid value"); // before it can name the wrong file
+        return domain.and(config_error("DOMAIN has an invalid value")); // before it can name the wrong file
     }
     match command {
-        ConfigCommand::Init => init(ui, &source, chosen),
-        ConfigCommand::Show => show(ui, source),
-        ConfigCommand::Check => check_ready(ui, source, domain),
+        ConfigCommand::Init => init(ui, &source, chosen.is_some()),
+        ConfigCommand::Show => show(ui, source, chosen),
+        ConfigCommand::Check => check_ready(ui, source, domain, chosen),
         ConfigCommand::Set { key, value, stdin, name } => {
             set(ui, source, key, value.as_deref(), *stdin, name.as_deref())
         }
@@ -145,7 +146,8 @@ fn init(ui: &Ui, source: &Source, chosen: bool) -> Result<()> {
     if !config::init(place.path(), source.domain.as_deref())? {
         // Nothing is created for a domain in the split layout, so say what adds it.
         let next = unconfigured(source).map(|_| format!("\nNext: {} setup", ui.options.program)).unwrap_or_default();
-        ui.print(&format!("Configuration already exists: {path}{next}"));
+        let kept = kept_for(ui, &place, source.domain.as_deref())?;
+        ui.print(&format!("Configuration already exists: {path}{next}{kept}"));
         return Ok(());
     }
     let setup = match &source.domain {
@@ -167,8 +169,31 @@ fn init(ui: &Ui, source: &Source, chosen: bool) -> Result<()> {
     Ok(())
 }
 
-fn show(ui: &Ui, source: Source) -> Result<()> {
+/// What `config init` says of a single file that is there already and is not for the `domain` that was given.
+fn kept_for(ui: &Ui, place: &Place, domain: Option<&str>) -> Result<String> {
+    let (Place::File(path), Some(domain)) = (place, domain) else { return Ok(String::new()) };
+    let (saved, domain) = (config::read_file(path)?, domain.to_ascii_lowercase());
+    Ok(match config::value_of(&saved, "DOMAIN") {
+        "" => {
+            let cmail = ui.options.program.without_domain();
+            format!("\nIt has no DOMAIN and was not changed. To use it for {domain}, run: {cmail} config set DOMAIN {domain}")
+        }
+        saved if saved.eq_ignore_ascii_case(&domain) => String::new(),
+        saved => format!("\nIt is for {saved}, not for {domain}, and was not changed."),
+    })
+}
+
+/// The path of the file of this run, if it does not exist.
+fn missing_file(source: &Source) -> Option<String> {
+    let place = source.place().ok()?;
+    (!config::exists_or_link(place.path())).then(|| place.path().display().to_string())
+}
+
+fn show(ui: &Ui, source: Source, chosen: Option<&str>) -> Result<()> {
     let config = Config::load(source.path.clone(), &source.overrides())?;
+    if let Some(path) = missing_file(&source) {
+        ui.warn(&format!("{path} does not exist; to create it, run {}", create_command(ui, &source, chosen)));
+    }
     let c = &ui.options;
     let mut settings = Map::new();
     let mut secrets = Map::new();
@@ -336,29 +361,46 @@ fn render_show(mode: &Mode, rows: &[Vec<Line>], path: &str) -> String {
     boxed(mode, "cmail config", Some(&footer), &[body])
 }
 
-fn check_ready(ui: &Ui, source: Source, domain: Result<()>) -> Result<()> {
+fn check_ready(ui: &Ui, source: Source, domain: Result<()>, chosen: Option<&str>) -> Result<()> {
     let cmail = &ui.options.program;
-    let load = || Config::load(source.path.clone(), &source.overrides());
-    let ready = domain.and_then(|()| load()).and_then(|config| config.ready());
-    let checks = match &ready {
-        Ok(()) => {
-            let next = format!("Use {cmail} setup --dry-run to inspect provider state.");
-            vec![check("config", "pass", "configuration ready", &next)]
-        }
-        Err(error) => {
-            if let Error::Config(message) = error {
-                ui.print_config_error(message);
-            }
-            vec![check(
-                "config",
-                "fail",
-                "configuration invalid or incomplete",
-                &format!("Correct the fields reported on stderr, then rerun {cmail} config check."),
-            )]
-        }
+    // As in doctor: the file of a domain that was removed is not to be created again.
+    let missing = missing_file(&source).filter(|_| domain.is_ok());
+    let read = domain.and_then(|()| Config::read(source.path.clone(), &source.overrides()));
+    let mut problems = match &read {
+        Ok(config) => config.problems(),
+        Err(error) => error.problem().into_iter().cloned().collect(),
     };
-    ui.print_checks("config check", "cmail config check", &checks);
-    ready.map_err(|_| Error::Exit(3))
+    // As in doctor: setup adds the domain, and asks for what else is missing.
+    let no_domain = read.as_ref().is_ok_and(|config| config.get("DOMAIN").is_empty() && config.validate().is_ok());
+    let next = format!("then rerun {cmail} config check.");
+    let row = if read.is_ok() && problems.is_empty() {
+        let next = format!("Use {cmail} setup --dry-run to inspect provider state.");
+        check("config", "pass", "configuration ready", &next)
+    } else if let Some(path) = missing {
+        let create = create_command(ui, &source, chosen);
+        let why = problems.first().map(|why| format!("{why}, and ")).unwrap_or_default();
+        let problem = Problem::new(format!("{why}{path} does not exist"));
+        ui.print_config_error(&problem.next("; ", format!("to create it, run {create}")));
+        check("config", "fail", "configuration missing", &format!("Run {create}, {next}"))
+    } else {
+        let reasons: Vec<String> = problems.iter().map(|problem| ui.worded(problem)).collect();
+        let message = format!("configuration invalid or incomplete: {}", reasons.join("; "));
+        let next = if no_domain {
+            problems[0] = problems[0].clone().next("; ", "run ").step(Step::Setup).and(" first");
+            format!("Run {cmail} setup, {next}")
+        } else {
+            format!("Correct what the message names, {next}")
+        };
+        ui.print_config_errors(&problems);
+        check("config", "fail", &message, &next)
+    };
+    let ready = row.state == "pass";
+    ui.print_checks("config check", "cmail config check", &[row]);
+    if ready {
+        Ok(())
+    } else {
+        Err(Error::Exit(3))
+    }
 }
 
 fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool, name: Option<&str>) -> Result<()> {
@@ -406,7 +448,20 @@ fn set(ui: &Ui, source: Source, key: &str, value: Option<&str>, stdin: bool, nam
     let read = || Config::read(source.path.clone(), &source.overrides());
     config::set_checked(read, domain, key, &value)?;
     ui.print(&format!("Updated {key} (value hidden)."));
+    if config::is_secret(key) && value.is_empty() {
+        ui.warn(&cleared(key, &[]));
+    }
     Ok(())
+}
+
+/// What an empty token did: the command that should have given it can have failed without a word.
+fn cleared(key: &str, users: &[String]) -> String {
+    let without = match users.len() {
+        0 => String::new(),
+        1 => format!(", and {} has none now", shown(users)),
+        _ => format!(", and these domains have none now: {}", shown(users)),
+    };
+    format!("the value was empty, so {key} is cleared{without}")
 }
 
 /// Refuse the settings that the split layout does not save, and say what to use instead.
@@ -450,6 +505,9 @@ fn set_token(ui: &Ui, env: &Path, key: &str, name: Option<&str>, domain: Option<
                 count => format!("{count} domains use it: {}", shown(&users)),
             };
             ui.print(&format!("Updated {saved} (value hidden).\nIt is {which}; {used}."));
+            if value.is_empty() {
+                ui.warn(&cleared(&saved, &users));
+            }
             Ok(())
         }
         TokenSet::Shared { others, free } => {

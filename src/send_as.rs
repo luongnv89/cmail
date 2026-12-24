@@ -8,6 +8,11 @@ use crate::program::Program;
 /// The title `cmail send-as` shows above the guide.
 pub const TITLE: &str = "Send FROM your custom address (optional, manual, ~5 min)";
 
+/// Google's notice, as the README and docs/setup.md give it. Each program shows it before the guide.
+pub const NOTICE: &str = "Google has announced it will remove third-party \"Send as\" starting January 2027. \
+     Check Google's help before relying on it: https://support.google.com/mail/answer/22370. \
+     Receiving through Cloudflare forwarding is separate.";
+
 /// The pages the guide opens: where to create an App Password, and Gmail's accounts settings.
 pub const LINKS: [&str; 2] =
     ["https://myaccount.google.com/apppasswords", "https://mail.google.com/mail/u/0/#settings/accounts"];

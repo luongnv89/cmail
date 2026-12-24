@@ -92,6 +92,16 @@ run env PATH="$TMP/home/.local/bin:$PATH" "$SHELL_UNDER_TEST" "$ROOT/install.sh"
 grep -q 'already on your PATH' "$TMP/out" || fail 'PATH detected'
 pass 'reinstall over an existing cmail'
 
+# A trailing slash on the PATH entry or on CMAIL_BIN_DIR is the same directory.
+run env PATH="$TMP/home/.local/bin/:$PATH" "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'PATH entry with a trailing slash'
+grep -q 'already on your PATH' "$TMP/out" || fail 'PATH entry with a trailing slash detected'
+if grep -q 'another cmail' "$TMP/out"; then fail 'trailing slash is not another cmail'; fi
+run env PATH="$TMP/home/.local/bin:$PATH" CMAIL_BIN_DIR="$TMP/home/.local/bin/" "$SHELL_UNDER_TEST" "$ROOT/install.sh" \
+  || fail 'CMAIL_BIN_DIR with a trailing slash'
+grep -q 'already on your PATH' "$TMP/out" || fail 'CMAIL_BIN_DIR with a trailing slash detected'
+if grep -q 'bin//cmail' "$TMP/out"; then fail 'doubled slash in the installed path'; fi
+pass 'a trailing slash does not hide the install directory on PATH'
+
 # The loopback release stays reachable because NO_PROXY exempts it.
 run env HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'install with proxy set'
 grep -q '^\[WARN\]  Proxy: cmail does not use HTTPS_PROXY' "$TMP/out" || fail 'proxy warning'
@@ -115,12 +125,16 @@ if cmp -s "$TMP/sums" "$RELEASE/SHA256SUMS"; then fail 'checksums corrupted'; fi
 run "$SHELL_UNDER_TEST" "$ROOT/install.sh" && fail 'checksum mismatch must fail'
 cp "$TMP/sums" "$RELEASE/SHA256SUMS"
 grep -q 'checksum mismatch' "$TMP/out" || fail 'mismatch message'
+grep -q 'Run the installer again; if it repeats, report it' "$TMP/out" || fail 'mismatch next step'
 [ ! -e "$installed" ] || fail 'mismatch installed something'
 pass 'checksum mismatch installs nothing'
 
 fresh
 run env CMAIL_RELEASE_URL="$URL/missing" "$SHELL_UNDER_TEST" "$ROOT/install.sh" && fail 'missing asset must fail'
 grep -q "download failed: $URL/missing/cmail-.*nothing was installed" "$TMP/out" || fail 'download failure message'
+grep -q 'check your connection' "$TMP/out" || fail 'download failure next step'
+run env CMAIL_RELEASE_URL="$URL/missing" "$SHELL_UNDER_TEST" "$ROOT/install.sh" --version v9.9.9 && fail 'missing tag must fail'
+grep -q 'check that v9.9.9 is listed at https://github.com/luongnv89/cmail/releases' "$TMP/out" || fail 'missing tag next step'
 [ ! -e "$installed" ] || fail 'missing asset installed something'
 pass 'missing release asset fails cleanly'
 
@@ -173,7 +187,38 @@ run env CMAIL_BIN_DIR="$TMP/custom bin" "$SHELL_UNDER_TEST" "$ROOT/install.sh" -
 run env CMAIL_BIN_DIR=relative "$SHELL_UNDER_TEST" "$ROOT/install.sh" && fail 'relative dir must fail'
 run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --version latest && fail 'bad tag must fail'
 grep -q 'invalid release tag' "$TMP/out" || fail 'bad tag message'
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --version '' && fail 'empty tag must fail'
+grep -q -- '--version needs a release tag' "$TMP/out" || fail 'empty tag message'
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --version= && fail 'empty --version= must fail'
+grep -q -- '--version needs a release tag' "$TMP/out" || fail 'empty --version= message'
 pass 'CMAIL_BIN_DIR, --version and validation'
+
+# An install directory that cannot be written stops before the download. Root can write anywhere.
+if [ "$(id -u)" != 0 ]; then
+  for dir in .local/bin .local; do
+    fresh
+    mkdir -p "$TMP/home/$dir"; chmod 555 "$TMP/home/$dir"
+    status=0
+    run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || status=$?
+    chmod 755 "$TMP/home/$dir"
+    [ "$status" = 1 ] || fail "read-only $dir must fail"
+    grep -q "cannot write to $TMP/home/$dir; set CMAIL_BIN_DIR.*nothing was installed" "$TMP/out" || fail "read-only $dir message"
+    if grep -q 'Downloading' "$TMP/out"; then fail "read-only $dir downloaded first"; fi
+  done
+  pass 'an install directory that cannot be written stops before the download'
+fi
+
+# A symlinked install directory names the real one, and following that advice
+# finds it on PATH through the symlink.
+fresh
+mkdir -p "$TMP/home/dotfiles/bin" "$TMP/home/.local"
+ln -s ../dotfiles/bin "$TMP/home/.local/bin"
+real_bin="$(cd "$TMP/home/dotfiles/bin" && pwd -P)"
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" && fail 'symlinked install directory must fail'
+grep -qF "set CMAIL_BIN_DIR to $real_bin (nothing was installed)" "$TMP/out" || fail 'symlinked install directory next step'
+run env PATH="$TMP/home/.local/bin:$PATH" CMAIL_BIN_DIR="$real_bin" "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'real directory installs'
+grep -q 'already on your PATH' "$TMP/out" || fail 'PATH entry through a symlink detected'
+pass 'a symlinked install directory names the real one'
 
 # Platform mapping: a macOS arm64 machine downloads the aarch64-apple-darwin asset.
 fresh
@@ -200,6 +245,16 @@ run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --cli-only || fail 'cli-only install'
 grep -q 'cli-only: the desktop app was not installed' "$TMP/out" || fail 'cli-only message'
 if grep -q 'cmail-app-' "$TMP/out"; then fail 'cli-only downloaded the app'; fi
 pass '--cli-only installs only the CLI'
+
+# The stub app's version (0.0.0-test) never matches the cmail under test.
+fresh
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" || fail 'install before cli-only'
+if grep -q 'was kept at' "$TMP/out"; then fail 'a new app is not a kept one'; fi
+run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --cli-only || fail 'cli-only over an existing app'
+grep -q "cmail-app 0.0.0-test was kept at $installed_app and does not match $("$BIN" --version);" "$TMP/out" || fail 'kept app warning'
+[ -x "$installed_app" ] || fail 'cli-only removed the app'
+[ "$(tail -n 1 "$TMP/out")" = '[ OK ]  Installation complete!' ] || fail 'kept app last line'
+pass 'an app left from an earlier install at another version gets a warning'
 
 # Releases before 0.8.0 have no app: SHA256SUMS without an app line.
 fresh
@@ -343,6 +398,36 @@ run "$SHELL_UNDER_TEST" "$ROOT/install.sh" --bogus && fail 'unknown argument'
 run "$SHELL_UNDER_TEST" -c "cat '$ROOT/install.sh' | $SHELL_UNDER_TEST -s -- --local" && fail 'piped --local must fail'
 grep -q 'needs a cloned checkout' "$TMP/out" || fail 'piped --local message'
 pass 'help, argument errors and piped --local'
+
+# --local installs what this build wrote, not an older binary left in target/,
+# when CARGO_TARGET_DIR points elsewhere. A fake cargo stands in for the builds.
+fresh
+CHECKOUT="$TMP/checkout"
+mkdir -p "$TMP/fake-cargo" "$CHECKOUT/desktop/target/release" "$CHECKOUT/target/release"
+cp "$ROOT/install.sh" "$CHECKOUT/install.sh"
+touch "$CHECKOUT/Cargo.toml" "$CHECKOUT/desktop/Cargo.toml"
+printf '#!/bin/sh\necho cmail 0.0.0-old\n' > "$CHECKOUT/target/release/cmail"
+printf '#!/bin/sh\necho cmail-app 0.0.0-old\n' > "$CHECKOUT/desktop/target/release/cmail-app"
+cat > "$TMP/fake-cargo/cargo" <<'EOF'
+#!/bin/sh
+out="$CARGO_TARGET_DIR" name=cmail
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --target-dir) out="$2"; shift ;;
+    */desktop/Cargo.toml) name=cmail-app ;;
+  esac
+  shift
+done
+mkdir -p "$out/release"
+printf '#!/bin/sh\necho %s 0.0.0-new\n' "$name" > "$out/release/$name"
+chmod 755 "$out/release/$name"
+EOF
+chmod 755 "$TMP/fake-cargo/cargo" "$CHECKOUT/target/release/cmail" "$CHECKOUT/desktop/target/release/cmail-app"
+TEST_PATH="$TMP/fake-cargo:$PATH" run env CARGO_TARGET_DIR="$TMP/shared-target" \
+  "$SHELL_UNDER_TEST" "$CHECKOUT/install.sh" --local || fail 'local install with CARGO_TARGET_DIR'
+[ "$("$installed" --version)" = 'cmail 0.0.0-new' ] || fail 'CARGO_TARGET_DIR: old cmail installed'
+[ "$("$installed_app" --version)" = 'cmail-app 0.0.0-new' ] || fail 'CARGO_TARGET_DIR: old app installed'
+pass '--local installs the new build when CARGO_TARGET_DIR is set'
 
 if [ "${INSTALL_TEST_LOCAL:-1}" = 1 ] && command -v cargo >/dev/null; then
   fresh

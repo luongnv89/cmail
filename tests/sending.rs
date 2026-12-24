@@ -95,6 +95,21 @@ fn a_no_or_no_answer_onboards_nothing() {
             assert_eq!(fixture.writes(), []);
         }
 
+        // A no after a token was pasted keeps the token, and says so.
+        for (config, token) in
+            [(CONFIG, "the sending token is saved, but "), (&format!("{CONFIG}CF_SENDING_TOKEN=sending-token\n"), "")]
+        {
+            let fixture = fixture(layout, config);
+            let answers = [Answer::Typed("sending-token"), Answer::No].into_iter().skip(usize::from(token.is_empty()));
+            assert_eq!(
+                failure(enable(&fixture, Dmarc::Reject, &Scripted::new(answers))),
+                format!(
+                    "cancelled — nothing was changed at Cloudflare; {token}example.com is not onboarded for sending"
+                )
+            );
+            assert_eq!((fixture.writes(), fixture.saved("CF_SENDING_TOKEN")), (vec![], "sending-token".into()));
+        }
+
         // Without a token there is nothing to go on with, and none is saved.
         let fixture = fixture(layout, CONFIG);
         let before = fixture.files();
