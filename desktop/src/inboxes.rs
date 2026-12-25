@@ -5,7 +5,8 @@
 //! The domains are the configuration file and the domain files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
 
-use crate::runner::{describe_for, sentence_for, with_hints};
+use crate::list;
+use crate::runner::{describe_for, with_hints};
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
@@ -81,22 +82,17 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
     let entries = domains::list(&path)?;
     if entries.is_empty() {
         // No file at all: say what the addresses screen says.
-        crate::list::required(&Config::saved(path)?)?;
+        list::required(&Config::saved(path)?)?;
     }
     let (mut zones, mut skipped, mut destinations) = (Vec::new(), Vec::new(), HashMap::new());
     for entry in entries {
-        let name = if entry.domain.is_empty() { entry.path.display().to_string() } else { entry.domain.clone() };
-        match entry.state {
-            FileState::Unused => continue,
-            FileState::Invalid => {
-                let reason = entry
-                    .problem
-                    .as_ref()
-                    .map_or_else(|| "the file is not valid".into(), |problem| sentence_for(&entry, problem));
-                skipped.push((name, reason));
-                continue;
-            }
-            FileState::Ready | FileState::Incomplete => {}
+        if entry.state == FileState::Unused {
+            continue;
+        }
+        let name = list::name(&entry);
+        if let Some(reason) = list::invalid(&entry) {
+            skipped.push((name, reason));
+            continue;
         }
         let mark = ctx.warnings_mark();
         match zone(ctx, &entry, &mut destinations) {
@@ -110,7 +106,7 @@ pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
 /// One domain's account and rules. Its account's inboxes go into `destinations`, read once per account.
 fn zone(ctx: &Context<'_>, entry: &Entry, destinations: &mut HashMap<String, Vec<Value>>) -> Result<Zone> {
     let config = entry.config()?;
-    crate::list::required(&config)?;
+    list::required(&config)?;
     let domain = config.get("DOMAIN").to_string();
     let cf = Cf::new(&config)?;
     let id = cf.zone_id_for_domain(ctx, &config)?;
@@ -218,13 +214,7 @@ pub fn view(ui: &mut egui::Ui, inboxes: &Inboxes) {
             table(ui, account);
         }
     }
-    if !inboxes.skipped.is_empty() {
-        ui.add_space(8.0);
-        crate::subheading(ui, "Not loaded");
-        for (domain, reason) in &inboxes.skipped {
-            ui.label(format!("{domain}: {reason}"));
-        }
-    }
+    crate::not_loaded(ui, &inboxes.skipped);
 }
 
 fn table(ui: &mut egui::Ui, account: &Account) {
