@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="cmail">
+  <path d="M8 1 H24 A7 7 0 0 1 31 8 V24 A7 7 0 0 1 24 31 H8 A7 7 0 0 1 1 24 V8 A7 7 0 0 1 8 1 Z" fill="#000000"/>
+  <g transform="translate(5 5) scale(1.375)">
+    <path d="M10.5 14.54 A7 7 0 1 1 15 8 A2 2 0 0 1 13 10 H12" fill="none" stroke="#FFFFFF" stroke-width="2"/>
+    <path d="M4 6 L8 9 L12 6 V11 H4 Z" fill="#FFFFFF"/>
+    <path d="M5 4 H11 L8 6.25 Z" fill="#22C55E"/>
+  </g>
+</svg>

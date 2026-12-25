@@ -341,6 +341,17 @@ class SiteTests(unittest.TestCase):
                 self.assertNotIn(forbidden, js, script)
         self.assertIn('prefers-reduced-motion', (ROOT / 'docs/assets/terminal.js').read_text())
 
+    def test_site_logo_and_favicon_match_the_brand_files(self):
+        # Pages publishes only docs/, so the site holds copies of the files in assets/logo.
+        for copy, original in [('logo.svg', 'logo-full.svg'), ('favicon.svg', 'favicon.svg')]:
+            self.assertEqual((ROOT / 'docs/assets' / copy).read_bytes(),
+                             (ROOT / 'assets/logo' / original).read_bytes(), copy)
+        for filename in PAGES:
+            elements = Page(ROOT / 'docs' / filename).elements
+            self.assertTrue(any(t == 'link' and a.get('rel') == 'icon' for t, a in elements), filename)
+            self.assertTrue(any(t == 'img' and a.get('src') == 'assets/logo.svg' and a.get('alt') == 'cmail'
+                                for t, a in elements), filename)
+
     def test_palette_contrast_and_focus(self):
         css = (ROOT / 'docs/assets/styles.css').read_text()
         def luminance(rgb):

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- cmail has a logo: an @ sign whose letter a is an envelope. It is the icon of the
+  app's window, of the `cmail.app` launcher and of the Homebrew app bundle, and it
+  heads the README and every page of the website, which also has a favicon. Run `cmail app --install-launcher` again to give an existing
+  launcher the icon.
+
 ## v0.9.0-beta.1 — 2026-12-24
 
 - This is a pre-release of v0.9.0, for testing one Cloudflare token with many

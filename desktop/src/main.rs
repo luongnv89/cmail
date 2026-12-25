@@ -1236,6 +1236,17 @@ fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Box<
     Ok(writer.finish()?)
 }
 
+/// The icon of the window and, on macOS, of the Dock. macOS shows it exactly as given, so its
+/// tile keeps the margin of Apple's icon grid; elsewhere the tile fills the image.
+fn window_icon() -> egui::IconData {
+    let png: &[u8] = if cfg!(target_os = "macos") {
+        include_bytes!("../assets/icon/icon-macos.png")
+    } else {
+        include_bytes!("../assets/icon/icon.png")
+    };
+    eframe::icon_data::from_png_bytes(png).expect("the built-in icon is a valid PNG")
+}
+
 fn main() {
     // First, while this is the only thread: removing a variable races with any other thread
     // that reads the environment.
@@ -1263,6 +1274,7 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("cmail")
+            .with_icon(window_icon())
             // Room for the sidebar beside a screen and its panel; 720×420 is the least that still fits.
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([720.0, 420.0]),
@@ -1305,6 +1317,14 @@ mod tests {
         kittest::{NodeT, Queryable},
         Harness,
     };
+
+    #[test]
+    fn the_window_icon_is_square_with_clear_corners() {
+        let icon = window_icon();
+        assert_eq!(icon.width, icon.height);
+        assert_eq!(icon.width % 4, 0, "egui asks for a multiple of 4");
+        assert_eq!(icon.rgba[3], 0, "the corner outside the tile is transparent");
+    }
 
     fn args(list: &[&str]) -> Result<Args, String> {
         parse_args(list.iter().map(|arg| arg.to_string()))

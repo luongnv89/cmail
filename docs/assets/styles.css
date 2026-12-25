@@ -19,7 +19,9 @@ a:hover { text-decoration-thickness: 2px; }
 /* Layout shell */
 header, main, footer { width: min(1120px, calc(100% - 3rem)); margin-inline: auto; }
 header { padding: 1.2rem 0; display: flex; align-items: center; justify-content: space-between; gap: 1rem; border-bottom: 1px solid var(--ink); flex-wrap: wrap; }
-.brand { font-weight: 800; font-size: 1.4rem; text-decoration: none; border-left: 4px solid var(--accent); padding-left: .75rem; }
+.brand { font-weight: 800; font-size: 1.4rem; text-decoration: none; }
+/* The file has a margin around the mark; this lines the mark up with the text below it. */
+.brand img { display: block; margin-left: -5px; }
 nav { display: flex; gap: 1.25rem; flex-wrap: wrap; font-size: .95rem; }
 nav a { text-decoration: none; padding: .2rem 0; border-bottom: 2px solid transparent; }
 nav a:hover { border-bottom-color: var(--ink); }

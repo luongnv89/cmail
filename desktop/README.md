@@ -73,7 +73,9 @@ button; while setup runs, its nine steps also show as a strip of segments. Headi
 use Source Serif 4 Display, the rest IBM Plex Sans, and commands and records IBM Plex
 Mono. All three are under the SIL Open Font License and built into the app
 ([`assets/fonts`](assets/fonts)), so it looks the same on every system; they add
-0.9 MB to it. The colours, type and spacing are in [`src/theme.rs`](src/theme.rs). The
+0.9 MB to it. The colours, type and spacing are in [`src/theme.rs`](src/theme.rs). The app icon is
+drawn from [`assets/icon`](assets/icon) and [`assets/logo`](../assets/logo); the macOS bundles use
+[`cmail.icns`](../src/commands/cmail.icns), made from the same files. The
 window opens at 1040×680 and can be made as small as 720×420: under 900 points wide
 the sidebar narrows, and in a narrow window the Addresses panel moves below the table.
 

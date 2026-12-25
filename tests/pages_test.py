@@ -16,7 +16,8 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = ['index.html', 'setup.html', 'docs.html', 'changelog.html', 'privacy.html']
 FILES = {*PAGES, 'setup.md', 'distribution.md',
-         'assets/styles.css', 'assets/checklist.js', 'assets/terminal.js'}
+         'assets/styles.css', 'assets/checklist.js', 'assets/terminal.js',
+         'assets/logo.svg', 'assets/favicon.svg'}
 
 
 class Links(HTMLParser):
