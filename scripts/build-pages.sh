@@ -8,7 +8,7 @@ if [[ -e _site || -L _site ]]; then
 fi
 
 files=(index.html setup.html setup.md docs.html changelog.html privacy.html distribution.md
-  assets/styles.css assets/checklist.js assets/terminal.js)
+  assets/styles.css assets/checklist.js assets/terminal.js assets/logo.svg assets/favicon.svg)
 for file in "${files[@]}"; do
   if [[ ! -f "docs/$file" || -L "docs/$file" ]]; then
     printf 'Missing or symlinked public site input: %s\n' "$file" >&2

@@ -1,4 +1,9 @@
-# cmail
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/logo-white.svg">
+    <img src="assets/logo/logo-full.svg" alt="cmail" width="260">
+  </picture>
+</h1>
 
 Turn a domain you own into a free `hello@your-domain` address that Cloudflare Email Routing forwards to the Gmail, Outlook or iCloud inbox you already use.
 

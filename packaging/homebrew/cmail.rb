@@ -49,6 +49,8 @@ class Cmail < Formula
     contents = prefix/"cmail-app.app/Contents"
     (contents/"MacOS").mkpath
     cp [bin/"cmail-app", bin/"cmail"], contents/"MacOS" # the app runs the cmail next to it
+    icon = buildpath/"src/commands/cmail.icns" # not in the source of v0.8.0
+    (contents/"Resources").install icon if icon.exist?
     (contents/"Info.plist").write <<~XML
       <?xml version="1.0" encoding="UTF-8"?>
       <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -56,6 +58,7 @@ class Cmail < Formula
       <dict>
         <key>CFBundleExecutable</key><string>cmail-app</string>
         <key>CFBundleIdentifier</key><string>io.github.luongnv89.cmail-app</string>
+        <key>CFBundleIconFile</key><string>cmail.icns</string>
         <key>CFBundleName</key><string>cmail-app</string>
         <key>CFBundlePackageType</key><string>APPL</string>
       </dict>

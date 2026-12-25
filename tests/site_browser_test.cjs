@@ -15,7 +15,7 @@ before(async () => {
       const relative = decodeURIComponent(new URL(req.url, 'http://localhost').pathname).replace(/^\/cmail\//, '');
       const file = path.resolve(root, relative === '' ? 'index.html' : relative);
       if (!file.startsWith(root + path.sep)) throw new Error('Outside docs');
-      const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.md': 'text/plain' };
+      const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.md': 'text/plain', '.svg': 'image/svg+xml' };
       res.setHeader('Content-Type', types[path.extname(file)] || 'application/octet-stream');
       res.end(await fs.readFile(file));
     } catch { res.statusCode = 404; res.end('Not found'); }

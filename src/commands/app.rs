@@ -19,6 +19,11 @@ const PROGRAM: &str = "cmail-app";
 const LAUNCHER: &str = "cmail-launcher";
 const BUNDLE: &str = "cmail.app";
 
+/// The bundle's icon, which Finder and the Dock show. The Homebrew formula copies the same file;
+/// it is in src/ because the published crate holds nothing else.
+const ICON: &str = "cmail.icns";
+const ICON_BYTES: &[u8] = include_bytes!("cmail.icns");
+
 /// The launcher script. It resolves cmail when it runs — on PATH, then in the Homebrew prefixes and
 /// last where install.sh puts it, which a GUI session's PATH may not carry — and stores no versioned install path, so a
 /// brew upgrade never invalidates the bundle, and an old copy of install.sh does not hide a newer one of Homebrew. It opens cmail through `cmail app`, so how the
@@ -42,6 +47,7 @@ const INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <dict>
   <key>CFBundleExecutable</key><string>cmail-launcher</string>
   <key>CFBundleIdentifier</key><string>io.github.luongnv89.cmail</string>
+  <key>CFBundleIconFile</key><string>cmail.icns</string>
   <key>CFBundleName</key><string>cmail</string>
   <key>CFBundlePackageType</key><string>APPL</string>
 </dict>
@@ -102,7 +108,7 @@ pub fn install_launcher() -> Result<()> {
 }
 
 /// Write the launcher bundle under `applications`, creating what is missing; re-running
-/// overwrites the launcher and the property list. Platform-neutral — the macOS gate and the
+/// overwrites the launcher, the icon and the property list. Platform-neutral — the macOS gate and the
 /// signing live in [`install_launcher`] — so this is unit-tested on every platform.
 fn write_launcher_bundle(applications: &Path) -> Result<PathBuf> {
     let bundle = applications.join(BUNDLE);
@@ -113,6 +119,10 @@ fn write_launcher_bundle(applications: &Path) -> Result<PathBuf> {
     fs::write(&launcher, LAUNCHER_SCRIPT).map_err(|error| io_failure("write", &launcher, error))?;
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))
         .map_err(|error| io_failure("make executable", &launcher, error))?;
+    let resources = contents.join("Resources");
+    fs::create_dir_all(&resources).map_err(|error| io_failure("create", &resources, error))?;
+    let icon = resources.join(ICON);
+    fs::write(&icon, ICON_BYTES).map_err(|error| io_failure("write", &icon, error))?;
     let plist = contents.join("Info.plist");
     fs::write(&plist, INFO_PLIST).map_err(|error| io_failure("write", &plist, error))?;
     Ok(bundle)
@@ -161,6 +171,9 @@ mod tests {
         assert!(plist.contains("<key>CFBundleExecutable</key><string>cmail-launcher</string>"));
         assert!(plist.contains("<key>CFBundleIdentifier</key><string>io.github.luongnv89.cmail</string>"));
         assert!(plist.contains("<key>CFBundlePackageType</key><string>APPL</string>"));
+        assert!(plist.contains(&format!("<key>CFBundleIconFile</key><string>{ICON}</string>")));
+        let icon = fs::read(bundle.join("Contents").join("Resources").join(ICON)).unwrap();
+        assert!(icon.starts_with(b"icns"), "the icon the property list names is in the bundle");
     }
 
     #[test]
