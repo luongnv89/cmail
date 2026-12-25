@@ -1,13 +1,16 @@
-//! The data behind the window: the addresses `cmail list` reports, and the inboxes saved for
-//! each one, loaded in this process.
+//! The data behind the window: the addresses `cmail list` reports for every configured domain, and
+//! the inboxes each can forward to, loaded in this process.
 //!
 //! Only the configuration file counts: exported settings are dropped when the app starts, and
 //! [`Config::saved`] ignores the environment too.
 
-use cmail::cloudflare::Cf;
+use crate::runner::{describe_for, sentence_for, with_hints};
+use cmail::cloudflare::{destination_state, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
+use cmail::domains::{self, Entry, State as FileState};
 use cmail::error::{config_error, die, Input, Problem, Result, Step};
+use cmail::style::count;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -18,18 +21,17 @@ pub struct Row {
     pub enabled: bool,
 }
 
-/// An address the Addresses screen can choose to change: where it forwards and what is saved for it.
+/// An address the Addresses screen can choose to change: where it forwards.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Forwarding {
     pub address: String,
     /// Each inbox it forwards to, with `verified`, `unverified` or `unregistered`.
     pub inboxes: Vec<(String, String)>,
-    /// The inboxes saved for it in SAVED_INBOXES, to switch between.
-    pub saved: Vec<String>,
     /// Whether the core would edit its rule; a no is marked in the panel and not offered.
     pub changeable: bool,
 }
 
+/// The addresses of one domain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listing {
     pub domain: String,
@@ -38,6 +40,8 @@ pub struct Listing {
     pub catch_all: Option<Row>,
     /// Each address a rule names, once. The catch-all and custom matchers name none.
     pub addresses: Vec<Forwarding>,
+    /// Every inbox registered in the domain's Cloudflare account, by name, and whether it is verified.
+    pub inboxes: Vec<(String, bool)>,
 }
 
 impl Listing {
@@ -46,18 +50,113 @@ impl Listing {
     }
 }
 
-/// Every address of the domain in the configuration file at `path`, from Cloudflare.
-pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Listing> {
-    let config = Config::saved(path)?;
-    required(&config)?;
-    let cf = Cf::new(&config)?;
-    let zone = cf.zone_id_for_domain(ctx, &config)?;
-    let data = cf.list_data(ctx, &zone, config.get("DOMAIN"))?;
-    let mut listing = listing(&data).or_else(|_| die("Cloudflare returned a list this app does not understand"))?;
-    for forwarding in &mut listing.addresses {
-        forwarding.saved = config.saved_inboxes(&forwarding.address);
+/// The addresses of every configured domain, the default one first, as `cmail domains list` orders them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listings {
+    pub domains: Vec<Listing>,
+    /// Each configured domain that could not be loaded, and why.
+    pub skipped: Vec<(String, String)>,
+}
+
+impl Listings {
+    /// The domain, when it is the only one configured: then nothing on the screen needs to name it again.
+    pub fn only(&self) -> Option<&Listing> {
+        match self.domains.as_slice() {
+            [listing] if self.skipped.is_empty() => Some(listing),
+            _ => None,
+        }
     }
+
+    pub fn title(&self) -> String {
+        self.only().map_or_else(|| "Addresses".into(), |listing| listing.domain.clone())
+    }
+
+    pub fn summary(&self) -> String {
+        let rows = self.domains.iter().map(|listing| listing.rows.len()).sum();
+        let enabled: usize = self.domains.iter().map(Listing::enabled).sum();
+        let addresses = count(rows, "address", "addresses");
+        if self.only().is_some() {
+            return format!("{addresses}, {enabled} enabled");
+        }
+        let mut summary =
+            format!("{addresses} in {}, {enabled} enabled", count(self.domains.len(), "domain", "domains"));
+        if !self.skipped.is_empty() {
+            summary += &format!(", {} not loaded", count(self.skipped.len(), "domain", "domains"));
+        }
+        summary
+    }
+
+    /// Every address that can be chosen, with the domain it is listed for.
+    pub fn addresses(&self) -> impl Iterator<Item = (&Listing, &Forwarding)> {
+        self.domains.iter().flat_map(|listing| listing.addresses.iter().map(move |forwarding| (listing, forwarding)))
+    }
+}
+
+/// Every address of every configured domain, from Cloudflare: the configuration file at `path` and the
+/// domains beside it. A domain that cannot be loaded is named with the reason, and the others still show;
+/// it is an error when none can be.
+pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Listings> {
+    let mut entries = domains::list(&path)?;
+    entries.retain(|entry| entry.state != FileState::Unused);
+    if entries.iter().all(|entry| entry.default) {
+        // At most the default domain: what is wrong with it is what is wrong with the screen.
+        return Ok(Listings { domains: vec![one(ctx, &Config::saved(path)?)?], skipped: Vec::new() });
+    }
+    let (mut listings, mut reasons) = (Listings::default(), Vec::new());
+    for entry in &entries {
+        let mark = ctx.warnings_mark();
+        let loaded = match invalid(entry) {
+            Some(reason) => Err(reason),
+            None => entry.config().and_then(|config| one(ctx, &config)).map_err(|error| describe_for(entry, &error)),
+        };
+        match loaded {
+            Ok(listing) => listings.domains.push(listing),
+            Err(reason) => {
+                reasons.push(format!("{}: {reason}", name(entry)));
+                listings.skipped.push((name(entry), with_hints(ctx, mark, reason)));
+            }
+        }
+    }
+    if listings.domains.is_empty() {
+        return die(reasons.join("\n")); // the window adds the hints of a failed load itself
+    }
+    Ok(listings)
+}
+
+/// How the window names a configured domain; one without a domain name by its file.
+pub fn name(entry: &Entry) -> String {
+    if entry.domain.is_empty() {
+        entry.path.display().to_string()
+    } else {
+        entry.domain.clone()
+    }
+}
+
+/// Why commands would refuse the settings of a configured domain, if they would.
+pub fn invalid(entry: &Entry) -> Option<String> {
+    let reason = || entry.problem.as_ref().map(|problem| sentence_for(entry, problem));
+    (entry.state == FileState::Invalid).then(|| reason().unwrap_or_else(|| "the file is not valid".into()))
+}
+
+/// Every address of the domain `config` is for.
+fn one(ctx: &Context<'_>, config: &Config) -> Result<Listing> {
+    required(config)?;
+    let cf = Cf::new(config)?;
+    let zone = cf.zone_id_for_domain(ctx, config)?;
+    let (data, destinations) = cf.list_with_destinations(ctx, &zone, config.get("DOMAIN"))?;
+    let mut listing = listing(&data).or_else(|_| die("Cloudflare returned a list this app does not understand"))?;
+    listing.inboxes = registered(&destinations);
     Ok(listing)
+}
+
+/// Each inbox of an account once, by name, and whether it is verified.
+fn registered(destinations: &[Value]) -> Vec<(String, bool)> {
+    let emails = destinations.iter().filter_map(|destination| destination["email"].as_str());
+    let mut inboxes: Vec<(String, bool)> =
+        emails.map(|email| (email.to_string(), destination_state(destinations, email) == "verified")).collect();
+    inboxes.sort_by_key(|(email, _)| email.to_ascii_lowercase());
+    inboxes.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    inboxes
 }
 
 /// A file the app can read Cloudflare with: valid, with a domain and a token.
@@ -85,13 +184,12 @@ fn listing(data: &Value) -> std::result::Result<Listing, ()> {
             addresses.push(Forwarding {
                 address: address.to_string(),
                 inboxes: inboxes(rule),
-                saved: Vec::new(),
                 // The core always sends the verdict; a list without it fails closed.
                 changeable: rule["changeable"] == true,
             });
         }
     }
-    Ok(Listing { domain, rows, catch_all, addresses })
+    Ok(Listing { domain, rows, catch_all, addresses, inboxes: Vec::new() })
 }
 
 /// Every inbox the rule's forward actions send to, with its state.
@@ -141,6 +239,12 @@ fn target(action: &Value) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::drop_exported_settings;
+    use crate::runner::describe;
+    use crate::runner::tests::{recording, ACCOUNT};
+    use crate::tests::{environment, Silent, TempDir};
+    use serde_json::json;
+    use std::collections::HashMap;
 
     /// What `cmail list --format json` puts in `data`. The `changeable` verdicts match what the
     /// core computes for these shapes: a worker action, two destinations and no address are refused.
@@ -152,6 +256,13 @@ pub mod tests {
             {"email":"owner@example.net","state":"verified"}]}]},
         {"address":null,"name":"odd rule","enabled":true,"changeable":false,"actions":[]}],
         "catch_all":{"enabled":false,"actions":[{"type":"drop","value":[]}]}}"#;
+
+    /// The screen of a single configured domain.
+    impl From<Listing> for Listings {
+        fn from(listing: Listing) -> Listings {
+            Listings { domains: vec![listing], skipped: Vec::new() }
+        }
+    }
 
     pub fn parse(json: &str) -> Listing {
         listing(&serde_json::from_str(json).unwrap()).unwrap()
@@ -191,7 +302,6 @@ pub mod tests {
             ],
             "the catch-all and the custom matcher name no address"
         );
-        assert!(listing.addresses.iter().all(|f| f.saved.is_empty()), "saved inboxes come from the file");
     }
 
     #[test]
@@ -242,6 +352,92 @@ pub mod tests {
         {
             assert!(listing(&serde_json::from_str(text).unwrap()).is_err(), "{text}");
         }
+    }
+
+    /// example.com in the app's file and `own` files in `domains/` beside it, each with its text.
+    fn files(directory: &TempDir, own: &[(&str, String)]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.config(&settings("example.com", 'a'));
+        std::fs::create_dir(directory.0.join("domains")).unwrap();
+        for (domain, text) in own {
+            let file = directory.0.join("domains").join(format!("{domain}.env"));
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        path
+    }
+
+    fn settings(domain: &str, zone: char) -> String {
+        let zone = zone.to_string().repeat(32);
+        format!(
+            "DOMAIN={domain}\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\n\
+             CF_ZONE_ID={zone}\n"
+        )
+    }
+
+    /// Cloudflare's answers for `domain`: hello@ forwards to owner@example.net, and there is no catch-all.
+    fn zone(domain: &str, zone: char) -> Vec<(String, Value)> {
+        let id = zone.to_string().repeat(32);
+        let rule = json!({"id": "r1", "name": "fwd", "enabled": true,
+            "matchers": [{"type": "literal", "field": "to", "value": format!("hello@{domain}")}],
+            "actions": [{"type": "forward", "value": ["owner@example.net"]}]});
+        vec![
+            (format!("GET /zones/{id}"), json!({"id": id, "name": domain, "account": {"id": ACCOUNT}})),
+            (format!("GET /zones/{id}/email/routing/rules?per_page=50&page=1"), json!([rule])),
+            (format!("GET /zones/{id}/email/routing/rules/catch_all"), Value::Null),
+            (
+                format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
+                json!([
+                    {"email": "Waiting@example.net", "verified": null},
+                    {"email": "owner@example.net", "verified": "2026-01-01T00:00:00Z"},
+                ]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_configured_domain_is_listed_with_its_inboxes_and_a_broken_one_is_named() {
+        let _environment = environment();
+        drop_exported_settings();
+        let routes: HashMap<_, _> = zone("example.com", 'a').into_iter().chain(zone("example.org", 'c')).collect();
+        let (url, requests, _) = recording(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let own = [
+            ("example.org", settings("example.org", 'c')),
+            ("broken.example", "DOMAIN=other.example\n".into()),
+            // The app's file is for this domain and is used instead: it is neither listed twice nor a failure.
+            ("example.com", settings("example.com", 'd')),
+        ];
+        let listings = load(&Context::new(&Silent), files(&directory, &own)).unwrap();
+        let shown: Vec<_> =
+            listings.addresses().map(|(listing, f)| (listing.domain.as_str(), f.address.as_str())).collect();
+        assert_eq!(shown, [("example.com", "hello@example.com"), ("example.org", "hello@example.org")]);
+        for listing in &listings.domains {
+            assert_eq!(
+                listing.inboxes,
+                [("owner@example.net".to_string(), true), ("Waiting@example.net".into(), false)]
+            );
+        }
+        let skipped: Vec<_> = listings.skipped.iter().map(|(domain, _)| domain.as_str()).collect();
+        assert_eq!(skipped, ["broken.example"]);
+        assert_eq!(listings.title(), "Addresses");
+        assert_eq!(listings.summary(), "2 addresses in 2 domains, 2 enabled, 1 domain not loaded");
+        assert!(requests.lock().unwrap().iter().all(|request| request.starts_with("GET ")));
+    }
+
+    #[test]
+    fn a_load_that_reads_no_domain_fails_and_names_each_one() {
+        let _environment = environment();
+        drop_exported_settings();
+        let (url, _, _) = recording(HashMap::new());
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let path = files(&directory, &[("example.org", settings("example.org", 'c'))]);
+        let error = describe(&load(&Context::new(&Silent), path).unwrap_err());
+        let lines: Vec<_> = error.lines().collect();
+        assert_eq!(lines.len(), 2, "{error}");
+        assert!(lines[0].starts_with("example.com: ") && lines[1].starts_with("example.org: "), "{error}");
     }
 
     #[test]

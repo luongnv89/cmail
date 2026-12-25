@@ -18,7 +18,7 @@
 //! screen that follows a long run such as setup. Stopping it ends a wait at once, a GoDaddy sign-in
 //! with it, and a run that checks between its steps at the next check.
 
-use crate::addresses::{CHANGE, SAVE, SWITCH};
+use crate::addresses::CHANGE;
 use crate::sending::ENABLE;
 use cmail::config::is_secret;
 use cmail::context::Context;
@@ -357,6 +357,9 @@ impl<T: Send> Prompts for Asks<T> {
                 *locked(&self.shared.waiting) = Some(text.to_string());
                 self.window.request_repaint();
             }
+            // DEST_EMAIL stays because other addresses forward elsewhere: that is how the Addresses screen is
+            // meant to be used, and only setup minds, which says so itself.
+            Progress::Warn(problem) if problem.next.contains(&Part::Step(Step::ForwardEach)) => {}
             Progress::Warn(problem) => self.line(format!("Warning: {}", problem.sentence(&AppWords))),
             Progress::Text(text) => self.line(text.trim_end_matches('\n').to_string()),
             Progress::Note(problem) => self.line(problem.sentence(&AppWords)),
@@ -384,8 +387,8 @@ impl Words for AppWords {
             Step::SetValue(key, _) => format!("{key} on the Settings screen"),
             Step::Forward(rerun) => match &rerun.action {
                 Action::Destination(inbox) => format!("{CHANGE} with {inbox} on the Addresses screen"),
-                Action::Save(_) => format!("{SAVE} on the Addresses screen"),
-                Action::Switch => format!("{SWITCH} on the Addresses screen"),
+                // The Addresses screen lists every inbox, so it has no saved ones to switch between.
+                Action::Save(_) | Action::Switch => format!("{} in a terminal", rerun.command("cmail")),
             },
             Step::ForwardEach => "the Addresses screen".into(),
             Step::VerifyInbox => format!("{CHANGE} on the Addresses screen"),
@@ -420,12 +423,16 @@ impl Words for AppWords {
     }
 }
 
-/// The steps AppWords names with one of the app's own buttons — the Addresses panel's
-/// three and the Sending screen's Enable sending, which those files note a next step
+/// The steps AppWords names with one of the app's own buttons — the Addresses dialog's
+/// one and the Sending screen's Enable sending, which those files note a next step
 /// names — as opposed to a screen, a field or a terminal command, which keep the verb
 /// the core writes.
 fn names_a_button(step: &Step) -> bool {
-    matches!(step, Step::Forward(_) | Step::VerifyInbox | Step::EnableSending)
+    match step {
+        Step::Forward(rerun) => matches!(rerun.action, Action::Destination(_)),
+        Step::VerifyInbox | Step::EnableSending => true,
+        _ => false,
+    }
 }
 
 /// The command-line verb the core writes at the end of `text` before a step, as the
@@ -447,9 +454,9 @@ pub struct FileWords<'a> {
 }
 
 impl<'a> FileWords<'a> {
-    #[cfg(test)]
-    pub fn new(path: &'a Path) -> FileWords<'a> {
-        FileWords { path, tokens: path }
+    /// The words for the settings at `path` with the tokens in `tokens`.
+    pub fn of(path: &'a Path, tokens: &'a Path) -> FileWords<'a> {
+        FileWords { path, tokens }
     }
 
     /// The words for a domain that `cmail domains list` shows.
@@ -922,7 +929,7 @@ pub mod tests {
             (Step::ForwardEach, "the Addresses screen"),
             (Step::CreateSettings, "cmail config init in a terminal"),
             (Step::Give(Input::Domain), "enter the domain"),
-            (Step::VerifyInbox, "Change to this inbox on the Addresses screen"),
+            (Step::VerifyInbox, "Forward to this inbox on the Addresses screen"),
             (Step::EnableSending, "Enable sending on the Sending screen"),
             // The Sending screen needs the token set first, so creating one is left to a terminal.
             (Step::StartSending, "cmail sending enable in a terminal"),
@@ -934,10 +941,10 @@ pub mod tests {
         for (step, words) in [
             (
                 rerun(Action::Destination("new@example.net".into())),
-                "Change to this inbox with new@example.net on the Addresses screen",
+                "Forward to this inbox with new@example.net on the Addresses screen",
             ),
-            (rerun(Action::Save("EMAIL".into())), "Save this inbox on the Addresses screen"),
-            (rerun(Action::Switch), "Switch to a saved inbox on the Addresses screen"),
+            (rerun(Action::Save("EMAIL".into())), "cmail forward hello@example.com --save EMAIL in a terminal"),
+            (rerun(Action::Switch), "cmail forward hello@example.com in a terminal"),
         ] {
             assert_eq!(AppWords.step(&step), words);
         }
@@ -945,18 +952,11 @@ pub mod tests {
 
     #[test]
     fn forward_lines_worded_for_the_app_name_no_command() {
-        // The lines forward reports while saving, switching and syncing the default inbox, as the
+        // The lines forward reports while changing an inbox and syncing the default one, as the
         // app words them: each names a screen or a button, never a command. Creating a missing
         // configuration file stays a terminal command, as it already is in the app's errors.
         let rerun = |action| Step::Forward(Rerun { address: "hello@example.com".into(), domain: None, action });
         for line in [
-            Problem::new("Switch with: ").step(rerun(Action::Switch)),
-            Problem::new("Save another inbox to switch to: ").step(rerun(Action::Save("EMAIL".into()))),
-            Problem::new(
-                "owner@example.net is not saved for hello@example.com. To switch back without typing it again, ",
-            )
-            .and("run: ")
-            .step(rerun(Action::Save("owner@example.net".into()))),
             Problem::new("o'brien@example.net cannot be saved. To return to it, run: ")
                 .step(rerun(Action::Destination("o'brien@example.net".into()))),
             Problem::new("DEST_EMAIL stays owner@example.net; ")
@@ -976,69 +976,22 @@ pub mod tests {
     fn a_reported_line_with_a_next_step_is_shown_in_the_app_words() {
         let (release, released) = channel::<()>();
         let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| {
-            ctx.result(Problem::new("Switch with: ").step(Step::Forward(Rerun {
+            ctx.result(Problem::new("Return with: ").step(Step::Forward(Rerun {
                 address: "hello@example.com".into(),
                 domain: None,
-                action: Action::Switch,
+                action: Action::Destination("old@example.net".into()),
             })));
             released.recv().unwrap();
             Ok(())
         });
         until(|| !operation.log().is_empty());
-        assert_eq!(operation.log(), ["Switch with: Switch to a saved inbox on the Addresses screen"]);
+        assert_eq!(
+            operation.log(),
+            ["Return with: Forward to this inbox with old@example.net on the Addresses screen"]
+        );
         release.send(()).unwrap();
         let (result, _) = done(&operation);
         assert!(result.is_ok(), "{result:?}");
-    }
-
-    #[test]
-    fn a_save_reports_lines_that_name_no_command() {
-        // `cmail forward hello --save work@example.org` run by the core through the dialogs: every
-        // line it reports names what the app offers, never a command.
-        let _environment = environment();
-        crate::drop_exported_settings();
-        let rules = format!("/zones/{ZONE}/email/routing/rules");
-        let routes = HashMap::from([
-            (format!("GET /zones/{ZONE}"), json!({"id": ZONE, "name": "example.com", "account": {"id": ACCOUNT}})),
-            (format!("GET {rules}?per_page=50&page=1"), json!([rule("owner@example.net")])),
-            (
-                format!("GET /accounts/{ACCOUNT}/email/routing/addresses?per_page=50&page=1"),
-                json!([
-                    {"email": "owner@example.net", "verified": "2026-01-01T00:00:00Z"},
-                    {"email": "work@example.org", "verified": "2026-01-01T00:00:00Z"},
-                ]),
-            ),
-        ]);
-        let (url, _requests) = cloudflare(routes);
-        std::env::set_var("CMAIL_CF_API", url);
-        let directory = TempDir::new();
-        let path = directory.config(&format!(
-            "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\n\
-             CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n"
-        ));
-        let request = Request {
-            address: "hello".into(),
-            domain: None,
-            action: Action::Save("work@example.org".into()),
-            cmail: "cmail-app".into(),
-        };
-        let file = path.clone();
-        let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| {
-            Forward::load(file, request)?.run_in(ctx)
-        });
-        let (result, _) = done(&operation);
-        assert!(result.is_ok(), "{result:?}");
-        let log = operation.log();
-        assert!(!log.is_empty(), "the save reported nothing");
-        for line in &log {
-            for word in ["cmail ", "--", "terminal", "stdin"] {
-                assert!(!line.contains(word), "{word:?} is for the command line only: {line}");
-            }
-        }
-        assert!(
-            log.iter().any(|line| line.contains("Switch to a saved inbox on the Addresses screen")),
-            "the switch line names the app's button: {log:?}"
-        );
     }
 
     #[test]
@@ -1049,12 +1002,12 @@ pub mod tests {
             (
                 "To save one, run: ",
                 rerun(Action::Save("EMAIL".into())),
-                "To save one, press Save this inbox on the Addresses screen",
+                "To save one, run: cmail forward hello@example.com --save EMAIL in a terminal",
             ),
             (
                 "click the link, then rerun: ",
                 rerun(Action::Destination("new@example.net".into())),
-                "click the link, then press Change to this inbox with new@example.net on the Addresses screen",
+                "click the link, then press Forward to this inbox with new@example.net on the Addresses screen",
             ),
             (
                 "add the record, then rerun ",
@@ -1069,7 +1022,7 @@ pub mod tests {
         let problem = Problem::new("m").next(": ", "add and verify it with ").step(Step::VerifyInbox);
         assert_eq!(
             problem.next_in(&AppWords).unwrap(),
-            "add and verify it with Change to this inbox on the Addresses screen"
+            "add and verify it with Forward to this inbox on the Addresses screen"
         );
         // A verb before a screen, a field or a terminal command keeps the core's wording.
         for (text, step, expected) in [
@@ -1086,14 +1039,17 @@ pub mod tests {
             assert_eq!(problem.next_in(&AppWords).unwrap(), expected);
         }
         // Another file's words say press for a button too.
-        let words = FileWords::new(Path::new("domains/exämple org.env"));
-        let problem = Problem::new("m").next(". ", "To save one, run: ").step(rerun(Action::Save("EMAIL".into())));
-        assert_eq!(problem.next_in(&words).unwrap(), "To save one, press Save this inbox on the Addresses screen");
+        let words = FileWords::of(Path::new("domains/exämple org.env"), Path::new("domains/exämple org.env"));
+        let problem = Problem::new("m").next(". ", "To register it, run: ").step(Step::VerifyInbox);
+        assert_eq!(
+            problem.next_in(&words).unwrap(),
+            "To register it, press Forward to this inbox on the Addresses screen"
+        );
     }
 
     #[test]
     fn another_files_words_name_the_file_instead_of_the_settings_screen() {
-        let words = FileWords::new(Path::new("domains/exämple org.env"));
+        let words = FileWords::of(Path::new("domains/exämple org.env"), Path::new("domains/exämple org.env"));
         assert_eq!(words.step(&Step::Settings), "the configuration file domains/exämple org.env");
         assert_eq!(
             words.step(&Step::Set("CF_ZONE_ID")),

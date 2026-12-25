@@ -1,4 +1,4 @@
-//! cmail's desktop app: for now, the addresses of the configured domain, as `cmail list` reports them,
+//! cmail's desktop app: for now, the addresses of every configured domain, as `cmail list` reports them,
 //! the inboxes of every configured domain by Cloudflare account, an overview of every configured
 //! domain, the checks of `cmail doctor`, the settings, which it changes as `cmail config set`
 //! does, setup of a domain, as `cmail setup` does it, Cloudflare Email Sending, which it enables
@@ -32,7 +32,7 @@ use eframe::egui;
 use egui::accesskit::{Live, Role};
 use health::Health;
 use inboxes::Inboxes;
-use list::Listing;
+use list::Listings;
 use runner::{Answer, Kind, Message, Operation, Question, Workers};
 use settings::Settings;
 use std::collections::VecDeque;
@@ -41,7 +41,8 @@ use std::sync::{Arc, Mutex};
 
 const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE [--screen NAME]]
 
-Shows the addresses of the domain in your cmail configuration file, the inboxes
+Shows the addresses of every configured domain: the one in your cmail
+configuration file and those beside it. Also shows the inboxes
 of every configured domain by Cloudflare account, every configured domain with
 its setup, zone and Email Routing, the checks of cmail doctor, and the settings,
 which you can change there. The Setup screen sets up receiving for a domain at
@@ -129,7 +130,7 @@ fn loopback(api: Option<String>) -> Result<String, String> {
 }
 
 /// What a screen shows: the addresses, unless said otherwise.
-enum State<T = Listing> {
+enum State<T = Listings> {
     Loading,
     Loaded(T),
     Failed(String),
@@ -180,13 +181,13 @@ struct App {
     config: PathBuf,
     header: Header,
     screen: Screen,
-    state: State<Listing>,
+    state: State<Listings>,
     /// The load in progress, if any.
-    loading: Option<Operation<Listing>>,
+    loading: Option<Operation<Listings>>,
     /// None until the Inboxes screen is first shown.
     inboxes: Option<State<Inboxes>>,
     loading_inboxes: Option<Operation<Inboxes>>,
-    /// Changing where an address forwards, on the Addresses screen.
+    /// Changing where an address forwards, in a dialog on the Addresses screen.
     panel: addresses::Panel,
     /// None until the Domains screen is first shown.
     domains: Option<State<Overview>>,
@@ -358,19 +359,19 @@ impl App {
     /// The Addresses panel's change, once one has ended.
     fn panel_change(&mut self, ctx: &egui::Context) {
         let ended = self.panel.finished(&mut self.dialog);
-        if let addresses::Ended::Change { listing, changed } = ended {
-            self.after_change(ctx, listing, changed);
+        if let addresses::Ended::Change { listings, changed } = ended {
+            self.after_change(ctx, listings, changed);
         }
     }
 
     /// A change from the Addresses panel ended: the addresses read again after it replace the
-    /// table; when it wrote something but no listing came back — a registration waits for its
+    /// table; when it wrote something but no addresses came back — a registration waits for its
     /// verification email, or the reload after a made change failed — the addresses load again
     /// now. The inboxes are read again when their screen is next shown. A load in progress is
     /// left to end.
-    fn after_change(&mut self, ctx: &egui::Context, listing: Option<Listing>, changed: bool) {
-        if let Some(listing) = listing {
-            self.state = State::Loaded(listing);
+    fn after_change(&mut self, ctx: &egui::Context, listings: Option<Listings>, changed: bool) {
+        if let Some(listings) = listings {
+            self.state = State::Loaded(listings);
         } else if changed && self.loading.is_none() {
             self.load(ctx);
         }
@@ -437,7 +438,7 @@ impl App {
         }
         let summary = match &self.state {
             State::Loading => return,
-            State::Loaded(listing) => Ok(summary(listing)),
+            State::Loaded(listings) => Ok(listings.summary()),
             State::Failed(error) => Err(error.clone()),
         };
         let shown = match self.screen {
@@ -513,7 +514,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let waiting = match self.screen {
-            Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting).or_else(|| self.panel.waiting()),
+            Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting), // a change says it in its dialog
             Screen::Inboxes => self.loading_inboxes.as_ref().and_then(Operation::waiting),
             Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
             Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
@@ -595,10 +596,7 @@ impl eframe::App for App {
             .inner;
         if stop {
             match self.screen {
-                Screen::Addresses => {
-                    self.loading.iter().for_each(Operation::stop_waiting);
-                    self.panel.stop_waiting();
-                }
+                Screen::Addresses => self.loading.iter().for_each(Operation::stop_waiting),
                 Screen::Inboxes => self.loading_inboxes.iter().for_each(Operation::stop_waiting),
                 Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
                 Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
@@ -804,18 +802,40 @@ fn dialog(ctx: &egui::Context, question: &Question, typed: &mut String) -> Optio
     modal.inner.or(closed.then_some(Answer::No))
 }
 
-fn summary(listing: &Listing) -> String {
-    let noun = if listing.rows.len() == 1 { "address" } else { "addresses" };
-    format!("{} {noun}, {} enabled", listing.rows.len(), listing.enabled())
-}
-
 /// The window's name. The OS title alone leaves the window unnamed for AT-SPI on Linux.
 const TITLE: &str = "cmail";
 
-/// The column on the left of every screen: the app's name, the screens, then the file the app
-/// reads and which tokens it sets, never their values.
+/// The logo's mark, assets/logo/logo-mark.svg at 128 pixels. It is decoded once and kept in the
+/// context; the mipmaps keep it smooth at the size it is drawn.
+fn logo_mark(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("logo-mark");
+    if let Some(texture) = ctx.data(|data| data.get_temp(id)) {
+        return texture;
+    }
+    let png = include_bytes!("../assets/icon/logo-mark.png");
+    let mark = eframe::icon_data::from_png_bytes(png).expect("the built-in logo is a valid PNG");
+    let image = egui::ColorImage::from_rgba_unmultiplied([mark.width as usize, mark.height as usize], &mark.rgba);
+    let smooth = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+    let texture = ctx.load_texture("logo-mark", image, smooth);
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
+/// The column on the left of every screen: the logo and the app's name, the screens, then the
+/// version, the file the app reads and which tokens it sets, never their values.
 fn sidebar(ui: &mut egui::Ui, screen: &mut Screen, header: &Header) {
-    ui.label(egui::RichText::new(TITLE).font(theme::display(28.0)));
+    ui.horizontal(|ui| {
+        // Decorative: the name beside it says the same to a screen reader. It is drawn once the
+        // name's place is known, centred on it, with the image's clear edge left of the column.
+        let (size, edge) = (30.0, 2.5);
+        let left = ui.cursor().left() - edge;
+        ui.add_space(size - 2.0 * edge + theme::GAP);
+        let name = ui.label(egui::RichText::new(TITLE).font(theme::display(28.0))).rect;
+        let place =
+            egui::Rect::from_center_size(egui::pos2(left + size / 2.0, name.center().y), egui::Vec2::splat(size));
+        let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().image(logo_mark(ui.ctx()).id(), place, whole, egui::Color32::WHITE);
+    });
     ui.add_space(theme::GAP);
     switcher(ui, screen);
     ui.add_space(theme::GAP * 2.0);
@@ -823,6 +843,8 @@ fn sidebar(ui: &mut egui::Ui, screen: &mut Screen, header: &Header) {
     ui.painter().hline(ui.max_rect().x_range(), line, egui::Stroke::new(1.0, theme::LINE));
     ui.add_space(theme::GAP * 2.0);
     let small = |text: String| egui::Label::new(egui::RichText::new(text).small().color(theme::MUTED)).wrap();
+    ui.add(small(format!("Version {}", cmail::VERSION)));
+    ui.add_space(theme::GAP / 2.0);
     ui.add(small(format!("Configuration file: {}", header.config.display())));
     ui.add_space(theme::GAP / 2.0);
     for (name, set) in &header.tokens {
@@ -897,18 +919,38 @@ fn subheading(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-/// Draw the Addresses screen; true when the user asked to reload.
-fn view(ui: &mut egui::Ui, state: &State<Listing>, refocus: &mut bool) -> bool {
+/// The configured domains that could not be loaded, and why, below what a screen shows of the others.
+fn not_loaded(ui: &mut egui::Ui, skipped: &[(String, String)]) {
+    if skipped.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    subheading(ui, "Not loaded");
+    for (domain, reason) in skipped {
+        ui.label(format!("{domain}: {reason}"));
+    }
+}
+
+/// Draw the addresses; true when the user asked to reload. A click on an address opens it in `panel`.
+fn view(ui: &mut egui::Ui, state: &State<Listings>, refocus: &mut bool, panel: &mut addresses::Panel) -> bool {
     let words = Words { loading: (TITLE, "Loading addresses…"), failed: "Could not load addresses" };
     screen(
         ui,
         state,
         refocus,
         words,
-        |listing| (listing.domain.clone(), summary(listing)),
-        |ui, listing| {
+        |listings| (listings.title(), listings.summary()),
+        |ui, listings| {
             page(ui, |ui| {
-                table(ui, listing);
+                let hint = if listings.addresses().next().is_some() {
+                    "Choose an address to change where it forwards. The catch-all is not changed here."
+                } else {
+                    "No rule names a single address, so there is nothing to change here."
+                };
+                ui.label(egui::RichText::new(hint).color(theme::MUTED));
+                ui.add_space(theme::GAP);
+                table(ui, listings, panel);
+                not_loaded(ui, &listings.skipped);
                 scroll_with_keys(ui);
             });
         },
@@ -1082,6 +1124,7 @@ fn screen<T>(
     if std::mem::take(refocus) {
         reload.request_focus();
     }
+    keep_side_arrows(&reload);
     let clicked = reload.clicked();
     *refocus = clicked && reload.has_focus();
     clicked
@@ -1133,11 +1176,19 @@ fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
     shown
 }
 
+/// Left and Right scroll the page, so on `focused` they do not move the keyboard focus to a widget beside it.
+fn keep_side_arrows(focused: &egui::Response) {
+    let filter = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+    if focused.has_focus() {
+        focused.ctx.memory_mut(|memory| memory.set_focus_lock_filter(focused.id, filter));
+    }
+}
+
 /// egui scrolls by wheel and drag only. A page keeps a little of the last one in view;
 /// Left and Right move a page sideways, for a window too narrow or zoomed for every column.
 fn scroll_with_keys(ui: &egui::Ui) {
-    // The keys move the text cursor while a field is being typed in.
-    if ui.ctx().text_edit_focused() {
+    // The keys move the text cursor while a field is being typed in, and a dialog covers the page.
+    if ui.ctx().text_edit_focused() || ui.memory(|memory| memory.top_modal_layer().is_some()) {
         return;
     }
     let (clip, all) = (ui.clip_rect(), ui.min_rect().height());
@@ -1157,39 +1208,83 @@ fn scroll_with_keys(ui: &egui::Ui) {
     }
 }
 
-fn table(ui: &mut egui::Ui, listing: &Listing) {
+/// One row of the Addresses table.
+struct AddressRow<'a> {
+    name: String,
+    target: &'a str,
+    status: &'static str,
+    /// The address it names and its listing, which a click opens; none for a catch-all or a custom matcher.
+    opens: Option<(&'a list::Listing, &'a list::Forwarding)>,
+}
+
+/// The rows of the Addresses table: each domain's addresses, then its catch-all, configured or not. With
+/// several domains, a row that names no address names its domain instead, as the Inboxes screen does.
+fn address_rows(listings: &Listings) -> Vec<AddressRow<'_>> {
+    let status = |row: &list::Row| if row.enabled { "enabled" } else { "disabled" };
+    let mut rows = Vec::new();
+    for listing in &listings.domains {
+        let of_domain = |text: &str| match listings.only() {
+            Some(_) => text.to_string(),
+            None => format!("{text} of {}", listing.domain),
+        };
+        for row in &listing.rows {
+            let known = listing.addresses.iter().find(|known| known.address.eq_ignore_ascii_case(&row.address));
+            rows.push(AddressRow {
+                name: if known.is_some() { row.address.clone() } else { of_domain(&row.address) },
+                target: &row.target,
+                status: status(row),
+                opens: known.map(|known| (listing, known)),
+            });
+        }
+        let (name, target, status) = match &listing.catch_all {
+            Some(row) => (of_domain(&row.address), row.target.as_str(), status(row)),
+            None => (of_domain("catch-all"), "", "not configured"),
+        };
+        rows.push(AddressRow { name, target, status, opens: None });
+    }
+    rows
+}
+
+/// The Addresses table; a click on the row of an address opens it in `panel`.
+fn table(ui: &mut egui::Ui, listings: &Listings, panel: &mut addresses::Panel) {
+    let rows = address_rows(listings);
     // Grid cells do not wrap; destinations get the width the other columns leave, so Status stays in view.
     let wrapped = |ui: &egui::Ui, text: &str, width: f32| {
         egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
     };
     let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
     // Addresses are set in Plex Mono, so they are measured in it too.
-    let mono = |text: &str| theme::width(ui, theme::mono(text));
-    let addresses = listing.rows.iter().map(|row| mono(&row.address)).fold(mono("catch-all"), f32::max);
-    let targets = listing.rows.iter().chain(&listing.catch_all).map(|row| width(&row.target)).fold(0.0, f32::max);
+    let addresses = rows.iter().map(|row| theme::width(ui, theme::mono(&row.name))).fold(0.0, f32::max);
+    let targets = rows.iter().map(|row| width(row.target)).fold(0.0, f32::max);
     let room = ui.available_width() - width("not configured") - 2.0 * 24.0;
     let (address_width, target_width) = theme::columns(room, addresses, targets);
-    egui::Grid::new("addresses").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
-        // A title row, each address, then the catch-all, configured or not.
-        let rows = listing.rows.len() + 2;
+    // What the columns leave goes between them, so the table fills a wide window; not so much that a row is
+    // hard to follow.
+    let gap = 24.0 + ((room - addresses - targets) / 2.0).clamp(0.0, 120.0);
+    egui::Grid::new("addresses").num_columns(3).spacing([gap, 8.0]).show(ui, |ui| {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::Table);
             node.set_label("Addresses");
-            node.set_row_count(rows);
+            node.set_row_count(rows.len() + 1); // the title row too
             node.set_column_count(3);
         });
         let titles = ["Address", "Forwards to", "Status"].map(|title| crate::theme::strong(title).into());
         table_row(ui, 0, Role::ColumnHeader, titles);
-        for (index, row) in listing.rows.iter().chain(&listing.catch_all).enumerate() {
-            let status = if row.enabled { "enabled" } else { "disabled" };
-            let target = wrapped(ui, &row.target, target_width).into();
-            let address = theme::wrapped(ui, theme::mono(&row.address), address_width).into();
-            let cells = [address, target, theme::toned(status).into()];
-            table_row(ui, index + 1, Role::Cell, cells);
-        }
-        if listing.catch_all.is_none() {
-            let cells = [theme::mono("catch-all").into(), "".into(), theme::toned("not configured").into()];
-            table_row(ui, rows - 1, Role::Cell, cells);
+        for (index, row) in rows.into_iter().enumerate() {
+            let target = wrapped(ui, row.target, target_width).into();
+            let address = theme::wrapped(ui, theme::mono(&row.name), address_width).into();
+            let cells = [address, target, theme::toned(row.status).into()];
+            let Some((listing, forwarding)) = row.opens else {
+                table_row(ui, index + 1, Role::Cell, cells);
+                continue;
+            };
+            let (address, clicked) = button_row(ui, index + 1, &row.name, cells);
+            if panel.gives_back(&forwarding.address) {
+                address.request_focus();
+            }
+            if clicked {
+                panel.open(listing, forwarding, address.has_focus());
+            }
         }
     });
 }
@@ -1197,12 +1292,68 @@ fn table(ui: &mut egui::Ui, listing: &Listing) {
 /// One grid row, also a table row for a screen reader: it can then say which address a
 /// status belongs to. egui::Grid itself adds no row or cell to the accessibility tree.
 fn table_row<const N: usize>(ui: &mut egui::Ui, index: usize, role: Role, cells: [egui::WidgetText; N]) {
+    draw_row(ui, index, role, cells.map(egui::Label::new));
+    ui.end_row();
+}
+
+/// A [`table_row`] that is clicked as a whole. Its first cell is a button called `name`, for the keyboard and
+/// a screen reader. That button, and whether the row was clicked.
+fn button_row<const N: usize>(
+    ui: &mut egui::Ui,
+    index: usize,
+    name: &str,
+    cells: [egui::WidgetText; N],
+) -> (egui::Response, bool) {
+    let mut first = true;
+    // Text that can be selected would take the click.
+    let cells = cells.map(|text| {
+        let label = egui::Label::new(text).selectable(false);
+        if std::mem::take(&mut first) {
+            label.sense(egui::Sense::click())
+        } else {
+            label
+        }
+    });
+    let (bounds, button) = draw_row(ui, index, Role::Cell, cells);
+    ui.ctx().accesskit_node_builder(button.id, |node| {
+        node.set_role(Role::Button);
+        node.clear_value();
+        node.set_label(name);
+    });
+    let whole = bounds.with_max_x(bounds.right().max(ui.max_rect().right())).expand2(egui::vec2(0.0, 4.0));
+    let whole = ui.interact(whole, button.id.with("row"), egui::Sense::CLICK);
+    if whole.hovered() || button.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().hline(button.rect.x_range(), button.rect.bottom(), egui::Stroke::new(1.0, theme::TEXT));
+    }
+    if button.gained_focus() {
+        button.scroll_to_me(None);
+    }
+    keep_side_arrows(&button);
+    if button.has_focus() {
+        let ring = egui::Stroke::new(2.0, theme::TEXT);
+        ui.painter().rect_stroke(button.rect.expand(3.0), theme::RADIUS, ring, egui::StrokeKind::Inside);
+    }
+    ui.end_row();
+    let clicked = button.clicked() || whole.clicked();
+    (button, clicked)
+}
+
+/// Draw the cells of a row and the line under them: where they are, and the first one.
+fn draw_row<const N: usize>(
+    ui: &mut egui::Ui,
+    index: usize,
+    role: Role,
+    cells: [egui::Label; N],
+) -> (egui::Rect, egui::Response) {
     // Takes no space: the row's node only groups the cells drawn into the grid below.
     let row = ui.new_child(egui::UiBuilder::new().accessibility_role(Role::Row)).unique_id();
-    let mut bounds = egui::Rect::NOTHING;
-    for (column, text) in cells.into_iter().enumerate() {
+    let (mut bounds, mut first) = (egui::Rect::NOTHING, None);
+    for (column, label) in cells.into_iter().enumerate() {
         let cell = egui::UiBuilder::new().accessibility_role(role).accessibility_parent(row);
-        let cell = ui.scope_builder(cell, |ui| ui.label(text)).response;
+        let cell = ui.scope_builder(cell, |ui| ui.add(label));
+        first.get_or_insert(cell.inner);
+        let cell = cell.response;
         ui.ctx().accesskit_node_builder(cell.id, |node| {
             node.set_row_index(index);
             node.set_column_index(column);
@@ -1221,7 +1372,7 @@ fn table_row<const N: usize>(ui: &mut egui::Ui, index: usize, role: Role, cells:
             bounds.max.y.into(),
         ));
     });
-    ui.end_row();
+    (bounds, first.expect("a row has a cell"))
 }
 
 fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Box<dyn std::error::Error>> {
@@ -1275,7 +1426,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title("cmail")
             .with_icon(window_icon())
-            // Room for the sidebar beside a screen and its panel; 720×420 is the least that still fits.
+            // Room for the sidebar beside a screen; 720×420 is the least that still fits.
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([720.0, 420.0]),
         ..Default::default()
@@ -1424,7 +1575,7 @@ mod tests {
     /// The window's widgets are found by the names a screen reader gets from AccessKit.
     fn window(state: State) -> Harness<'static> {
         let mut harness = crate::theme::harness().build_ui(move |ui| {
-            view(ui, &state, &mut false);
+            view(ui, &state, &mut false, &mut addresses::Panel::default());
         });
         harness.run();
         harness
@@ -1432,7 +1583,7 @@ mod tests {
 
     #[test]
     fn the_window_shows_every_address_of_the_domain() {
-        let window = window(State::Loaded(list::tests::parse(list::tests::SAMPLE)));
+        let window = window(State::Loaded(list::tests::parse(list::tests::SAMPLE).into()));
         for text in [
             "example.com",
             "4 addresses, 3 enabled",
@@ -1449,6 +1600,41 @@ mod tests {
         }
         assert_eq!(window.query_all_by_label("enabled").count(), 3);
         assert_eq!(window.query_all_by_label("disabled").count(), 2);
+    }
+
+    /// The sample domain, a second one without a catch-all, and one that could not be loaded.
+    fn sample_domains() -> Listings {
+        let second = list::tests::SAMPLE.replace("example.com", "example.dev");
+        let mut second = list::tests::parse(&second);
+        second.catch_all = None;
+        Listings {
+            domains: vec![list::tests::parse(list::tests::SAMPLE), second],
+            skipped: vec![("broken.example".into(), "DOMAIN is other.example".into())],
+        }
+    }
+
+    #[test]
+    fn the_addresses_of_every_domain_are_in_one_table() {
+        let window = window(State::Loaded(sample_domains()));
+        for text in ["8 addresses in 2 domains, 6 enabled, 1 domain not loaded", "Reload", "Not loaded"] {
+            window.get_by_label(text);
+        }
+        window.get_by_role_and_label(Role::Heading, "Addresses");
+        assert_eq!(window.query_all_by_role(Role::Table).count(), 1);
+        assert_eq!(window.query_all_by_role(Role::Row).count(), 1 + 5 + 5, "the titles and each domain's rows");
+        assert_eq!(
+            row_of(&window, "hello@example.com"),
+            ["hello@example.com", "owner@example.net (verified)", "enabled"]
+        );
+        assert_eq!(
+            row_of(&window, "hello@example.dev"),
+            ["hello@example.dev", "owner@example.net (verified)", "enabled"]
+        );
+        // A row that names no address says which domain it is for.
+        window.get_by_label("custom matcher (odd rule) of example.com");
+        assert_eq!(row_of(&window, "catch-all of example.com"), ["catch-all of example.com", "drop", "disabled"]);
+        assert_eq!(row_of(&window, "catch-all of example.dev"), ["catch-all of example.dev", "", "not configured"]);
+        window.get_by_label("broken.example: DOMAIN is other.example");
     }
 
     fn sample_inboxes() -> Inboxes {
@@ -1679,7 +1865,7 @@ mod tests {
         let mut listing = list::tests::parse(list::tests::SAMPLE);
         let row = |n| list::Row { address: format!("a{n}@example.com"), target: "drop".into(), enabled: true };
         listing.rows = (0..60).map(row).collect();
-        let mut window = window(State::Loaded(listing));
+        let mut window = window(State::Loaded(listing.into()));
         window.set_size(egui::vec2(720.0, 420.0)).run();
         // Reload is above the list: the window's bottom edge is where the list stops showing.
         let bottom = window.ctx.content_rect().bottom();
@@ -1703,7 +1889,7 @@ mod tests {
         let mut listing = list::tests::parse(list::tests::SAMPLE);
         let long = "firstname.lastname@example.net (unregistered), other.lastname@example.net (unregistered)";
         listing.rows[0].target = long.into();
-        let mut window = window(State::Loaded(listing));
+        let mut window = window(State::Loaded(listing.into()));
         window.set_size(egui::vec2(720.0, 420.0)).run();
         for (text, count) in [("Status", 1), ("enabled", 3), ("disabled", 2)] {
             let cells: Vec<_> = window.query_all_by_label(text).map(|cell| cell.rect()).collect();
@@ -1744,7 +1930,7 @@ mod tests {
         listing.rows[0].address = long.into();
         let mut inboxes = sample_inboxes();
         inboxes.accounts[0].inboxes[0].email = long.into();
-        let mut addresses = window(State::Loaded(listing));
+        let mut addresses = window(State::Loaded(listing.into()));
         let mut inboxes = theme::harness().build_ui(move |ui| inboxes::view(ui, &inboxes));
         for (window, last, texts) in [
             (&mut addresses, "Status", ["enabled", "disabled"]),
@@ -1766,7 +1952,7 @@ mod tests {
             .replace(r#""catch_all":{"enabled":false,"actions":[{"type":"drop","value":[]}]}"#, r#""catch_all":null"#);
         let listing = list::tests::parse(&json);
         assert_eq!(listing.catch_all, None);
-        let window = window(State::Loaded(listing));
+        let window = window(State::Loaded(listing.into()));
         let row = |text| window.get_by_label(text).rect().center().y;
         assert_eq!(row("catch-all"), row("not configured"), "the two cells must share a row");
         assert_eq!(
@@ -1780,7 +1966,7 @@ mod tests {
     fn a_single_address_is_counted_in_the_singular() {
         let mut listing = list::tests::parse(list::tests::SAMPLE);
         listing.rows.truncate(1);
-        let window = window(State::Loaded(listing));
+        let window = window(State::Loaded(listing.into()));
         window.get_by_label("1 address, 1 enabled");
         assert_eq!(window.query_all_by_label("1 addresses, 1 enabled").count(), 0);
     }
@@ -1788,7 +1974,7 @@ mod tests {
     #[test]
     fn a_forward_without_a_destination_says_so() {
         let json = list::tests::SAMPLE.replace(r#"{"email":"owner@example.net","state":"verified"}"#, "");
-        let window = window(State::Loaded(list::tests::parse(&json)));
+        let window = window(State::Loaded(list::tests::parse(&json).into()));
         let row = |text| window.get_by_label(text).rect().center().y;
         assert_eq!(row("hello@example.com"), row("forward (no destination)"));
     }
@@ -1798,7 +1984,7 @@ mod tests {
         // Only characters the bundled fonts can draw: the harness fails on a missing glyph.
         let name = r#"Zoë's "sales" <b>&amp;</b> Ünïcødé"#;
         let json = list::tests::SAMPLE.replace("odd rule", &name.replace('"', "\\\""));
-        let window = window(State::Loaded(list::tests::parse(&json)));
+        let window = window(State::Loaded(list::tests::parse(&json).into()));
         window.get_by_label(&format!("custom matcher ({name})"));
     }
 
@@ -1812,7 +1998,9 @@ mod tests {
     #[test]
     fn reload_is_reported_once_per_click() {
         let mut window = crate::theme::harness().build_ui_state(
-            |ui, clicks: &mut u32| *clicks += view(ui, &State::Failed("offline".into()), &mut false) as u32,
+            |ui, clicks: &mut u32| {
+                *clicks += view(ui, &State::Failed("offline".into()), &mut false, &mut Default::default()) as u32
+            },
             0,
         );
         window.get_by_label("Reload").click();
@@ -1824,7 +2012,7 @@ mod tests {
     fn app(state: State) -> Harness<'static, (State, bool)> {
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, (state, refocus): &mut (State, bool)| {
-                if view(ui, state, refocus) {
+                if view(ui, state, refocus, &mut addresses::Panel::default()) {
                     *state = State::Loading;
                 }
             },
@@ -1834,8 +2022,8 @@ mod tests {
         harness
     }
 
-    fn sample() -> Listing {
-        list::tests::parse(list::tests::SAMPLE)
+    fn sample() -> Listings {
+        list::tests::parse(list::tests::SAMPLE).into()
     }
 
     #[test]
@@ -2055,19 +2243,46 @@ mod tests {
     }
 
     #[test]
-    fn the_header_says_which_tokens_are_set_and_never_shows_one() {
+    fn the_sidebar_says_the_version_and_which_tokens_are_set_and_never_shows_one() {
         let directory = TempDir::new();
         let token = "synthetic-token-7f3a";
         let path = directory.config(&format!("DOMAIN=example.com\nCLOUDFLARE_API_TOKEN={token}\nGDDY_PAT=\n"));
         let header = Header::read(&path);
         let mut window = crate::theme::harness().build_ui(move |ui| sidebar(ui, &mut Screen::Addresses, &header));
         window.run();
+        window.get_by_label(TITLE); // one node: the logo beside the name adds none
+        window.get_by_label(&format!("Version {}", cmail::VERSION));
         window.get_by_label(&format!("Configuration file: {}", path.display()));
         for text in ["Cloudflare token: set", "Sending token: not set", "GoDaddy token: not set"] {
             window.get_by_label(text);
         }
         let texts = tree_text(&window);
         assert!(texts.iter().all(|text| !text.contains(token)), "{texts:?}");
+    }
+
+    #[test]
+    fn the_logo_is_decoded_once() {
+        let ctx = egui::Context::default();
+        assert_eq!(logo_mark(&ctx).id(), logo_mark(&ctx).id());
+    }
+
+    #[test]
+    fn every_screen_is_in_view_in_the_sidebar_of_the_smallest_window() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\n");
+        let mut app = App::new(&egui::Context::default(), config, Workers::default(), None, Outcome::default());
+        app.loading = None;
+        app.state = State::Loaded(sample());
+        let mut window =
+            theme::harness().build_ui_state(|ui, app: &mut App| app.ui(ui, &mut eframe::Frame::_new_kittest()), app);
+        // The harness puts a margin of 8 around the app, which the real window does not have.
+        window.set_size(egui::vec2(720.0 + 16.0, 420.0 + 16.0));
+        window.run_steps(3);
+        // The sidebar scrolls in what its bottom margin of 20 leaves.
+        let rect = window.get_by_label("Settings").rect();
+        assert!(rect.bottom() <= 8.0 + 420.0 - 20.0, "Settings is cut off: {rect:?}");
     }
 
     #[test]
@@ -2464,7 +2679,6 @@ mod tests {
     }
 
     use crate::runner::tests::{rule, serving, Reply, ACCOUNT, ZONE};
-    use cmail::forward::Action;
     use serde_json::json;
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -2582,8 +2796,9 @@ mod tests {
             &ctx,
             app.config.clone(),
             addresses::Change {
+                domain: "example.com".into(),
                 address: "hello@example.com".into(),
-                action: Action::Destination("new@example.net".into()),
+                inbox: "new@example.net".into(),
             },
         );
         run_change(&mut app, &ctx, Answer::Yes);
@@ -2628,15 +2843,19 @@ mod tests {
         let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
         // The catch-all forwards to an inbox Cloudflare does not list yet.
         let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
-        assert_eq!(listing.catch_all.as_ref().map(|row| row.target.as_str()), Some("ghost@example.io (unregistered)"));
+        assert_eq!(
+            listing.domains[0].catch_all.as_ref().map(|row| row.target.as_str()),
+            Some("ghost@example.io (unregistered)")
+        );
         // Register the inbox from the Addresses panel.
         app.panel.start(
             &app.workers,
             &ctx,
             app.config.clone(),
             addresses::Change {
+                domain: "example.com".into(),
                 address: "hello@example.com".into(),
-                action: Action::Destination("ghost@example.io".into()),
+                inbox: "ghost@example.io".into(),
             },
         );
         run_change(&mut app, &ctx, Answer::Yes);
@@ -2644,7 +2863,10 @@ mod tests {
         assert!(app.loading.is_some(), "the addresses must be read again after the registration");
         settle_addresses(&mut app);
         let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
-        assert_eq!(listing.catch_all.as_ref().map(|row| row.target.as_str()), Some("ghost@example.io (unverified)"));
+        assert_eq!(
+            listing.domains[0].catch_all.as_ref().map(|row| row.target.as_str()),
+            Some("ghost@example.io (unverified)")
+        );
         // A registration refreshes the Inboxes screen too, when next opened.
         assert!(app.inboxes.is_none(), "the inboxes must be read again when their screen is next shown");
         app.load_inboxes(&ctx);
@@ -2676,15 +2898,16 @@ mod tests {
             &ctx,
             app.config.clone(),
             addresses::Change {
+                domain: "example.com".into(),
                 address: "hello@example.com".into(),
-                action: Action::Destination("new@example.net".into()),
+                inbox: "new@example.net".into(),
             },
         );
         run_change(&mut app, &ctx, Answer::No);
         assert!(app.loading.is_none(), "a refused change loads the addresses again");
         assert!(matches!(app.inboxes, Some(State::Loaded(_))), "a refused change invalidates the inboxes");
         let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
-        assert_eq!(listing.rows[0].target, "owner@example.net (verified)", "the table changed");
+        assert_eq!(listing.domains[0].rows[0].target, "owner@example.net (verified)", "the table changed");
     }
 
     #[test]
@@ -2708,14 +2931,14 @@ mod tests {
         ));
         routes.push((put, vec![Reply::Status(502, json!({"success": false, "errors": []}))]));
         let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
-        let action = Action::Destination("new@example.net".into());
-        let change = addresses::Change { address: "hello@example.com".into(), action };
+        let inbox = "new@example.net".into();
+        let change = addresses::Change { domain: "example.com".into(), address: "hello@example.com".into(), inbox };
         app.panel.start(&app.workers, &ctx, app.config.clone(), change);
         run_change(&mut app, &ctx, Answer::Yes);
         assert!(app.loading.is_some() && app.inboxes.is_none(), "both screens must be read again");
         settle_addresses(&mut app);
         let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
-        assert_eq!(listing.rows[0].target, "new@example.net (verified)");
+        assert_eq!(listing.domains[0].rows[0].target, "new@example.net (verified)");
     }
 
     #[test]
@@ -2727,7 +2950,7 @@ mod tests {
         let mut app = App::new(&egui::Context::default(), config, Workers::default(), None, Outcome::default());
         let mut listing = list::tests::parse(list::tests::SAMPLE);
         listing.rows = (0..60).map(|n| list::Row { address: format!("a{n}"), ..listing.rows[0].clone() }).collect();
-        app.state = State::Loaded(listing);
+        app.state = State::Loaded(listing.into());
         app.loading = Some(Operation::start(&app.workers, &egui::Context::default(), |run| {
             run.wait("_dmarc record", Instant::now(), "missing", 600)?;
             cmail::error::die("the wait never ended")
@@ -2837,7 +3060,7 @@ mod tests {
             other => panic!("the run did not finish with the addresses summary: {other:?}"),
         };
         let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
-        assert_eq!(printed, summary(listing));
+        assert_eq!(printed, listing.summary());
         assert!(matches!(app.send_as, Some(State::Loaded(_))), "the Send as screen did not load");
         let data = std::fs::read(&png).expect("the screenshot was not saved");
         assert!(data.starts_with(b"\x89PNG") && data.len() > 100, "the saved screenshot is not a PNG");

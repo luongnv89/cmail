@@ -817,6 +817,16 @@ impl Cf {
 
     /// Every address on a domain and where it forwards, for `cmail list`.
     pub fn list_data(&self, ctx: &Context<'_>, zone_id: &str, domain: &str) -> Result<Value> {
+        self.list_with_destinations(ctx, zone_id, domain).map(|(data, _)| data)
+    }
+
+    /// [`Cf::list_data`], and the destination addresses of the domain's account, which it reads too.
+    pub fn list_with_destinations(
+        &self,
+        ctx: &Context<'_>,
+        zone_id: &str,
+        domain: &str,
+    ) -> Result<(Value, Vec<Value>)> {
         let zone = self.get(ctx, &format!("/zones/{zone_id}"))?;
         let z = &zone["result"];
         if z["name"].as_str() != Some(domain) || nonempty_str(&z["account"]["id"]).is_none() {
@@ -887,9 +897,8 @@ impl Cf {
         } else {
             json!({"rule_id": rule_id(&catch_all), "enabled": catch_all["enabled"] == true, "actions": actions(&catch_all)})
         };
-        Ok(
-            json!({"domain": z["name"], "zone_id": zone_id, "zone_status": z["status"], "addresses": addresses, "catch_all": catch_all}),
-        )
+        let data = json!({"domain": z["name"], "zone_id": zone_id, "zone_status": z["status"], "addresses": addresses, "catch_all": catch_all});
+        Ok((data, destinations))
     }
 }
 

@@ -1,33 +1,36 @@
-//! Changing where an address forwards, beside the Addresses table: to a typed inbox, to an inbox
-//! saved for it, or saving an inbox to switch to later, as `cmail forward` does.
+//! Changing where an address forwards, in a dialog opened from its row of the Addresses table: to an inbox
+//! registered in the domain's Cloudflare account, picked from a list, or to one that is typed.
 //!
 //! Each change runs the cmail core's forward through [`crate::runner`], so it asks what the CLI asks:
 //! the change is shown and asked first, and an inbox Cloudflare does not know is registered, which
-//! sends Cloudflare's verification email, only after a yes. The core saves an inbox without asking,
-//! so the panel asks first; a yes also makes the app wait for the save when it closes. The catch-all
-//! is shown in the table but not changed.
+//! sends Cloudflare's verification email, only after a yes. The inboxes that `cmail forward --save` keeps
+//! to switch between are for a terminal: here every inbox is in the list. The catch-all is shown in the
+//! table but not changed.
 
-use crate::list::{self, Listing};
-use crate::runner::{describe, Operation, Workers};
+use crate::list::{self, Forwarding, Listing, Listings};
+use crate::runner::{describe, describe_with, FileWords, Operation, Workers};
 use crate::State;
-use cmail::config;
+use cmail::config::{self, Place, Source};
 use cmail::context::Context;
-use cmail::error::{die, Error, Result};
+use cmail::error::{Error, Result};
 use cmail::forward::{quoted, Action, Forward, Request};
 use eframe::egui;
 use egui::accesskit::Live;
 use std::path::{Path, PathBuf};
 
-/// The panel's buttons. A next step names them too.
-pub const CHANGE: &str = "Change to this inbox";
-pub const SAVE: &str = "Save this inbox";
-pub const SWITCH: &str = "Switch to a saved inbox";
+/// The dialog's button. A next step names it too.
+pub const CHANGE: &str = "Forward to this inbox";
+/// The choice under the listed inboxes, for one that is typed.
+const ANOTHER: &str = "Another inbox";
 
 /// A change the user asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
+    /// The configured domain the address is listed for, whose settings the change uses.
+    pub domain: String,
     pub address: String,
-    pub action: Action,
+    /// Where it will forward.
+    pub inbox: String,
 }
 
 /// How a change ended, with the lines it reported.
@@ -45,27 +48,41 @@ enum Outcome {
 pub enum Ended {
     /// Nothing has ended yet; a question the change asks goes to the dialog.
     Running,
-    /// A change ended. `listing` is the addresses read again after it, when that load
+    /// A change ended. `listings` is the addresses read again after it, when that load
     /// succeeded; `changed` is true when the change may have written to Cloudflare or the
     /// configuration file, so the screens that read them show the new state when next opened.
-    Change { listing: Option<Listing>, changed: bool },
+    Change { listings: Option<Listings>, changed: bool },
 }
 
-/// What the panel shows and what has been typed into it. It lives outside the listing, so a
-/// reload keeps it.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    Listed(String),
+    Another,
+}
+
+/// What the dialog shows and what has been typed into it. It lives outside the listings, so a
+/// reload keeps it open.
 #[derive(Default)]
 pub struct Panel {
-    /// The address being changed.
-    chosen: Option<String>,
-    /// The inbox typed for it.
+    /// The address being changed, with its domain, as last listed. The dialog is open while there is one.
+    chosen: Option<(String, Forwarding)>,
+    /// The dialog has just been opened: from the keyboard, the picked inbox gets the focus.
+    opened: bool,
+    /// The dialog was opened from the keyboard, so its row gets the focus back when it closes.
+    from_keyboard: bool,
+    /// The address whose row gets the focus back now.
+    give_back: Option<String>,
+    /// The inbox picked for it; None is the one it forwards to now.
+    pick: Option<Pick>,
+    /// The inbox typed for [`Pick::Another`].
     inbox: String,
     outcome: Option<Outcome>,
-    /// The change in progress. Its value is how the change ended, with the listing loaded again
+    /// The change in progress. Its value is how the change ended, with the addresses loaded again
     /// after it, and whether a write was sent whose outcome is unknown.
-    running: Option<Operation<(Result<Result<Listing>>, bool)>>,
-    /// The button that started the last change.
-    pressed: Option<&'static str>,
-    /// Whether that button had the keyboard focus when it was pressed. Only a press from the
+    running: Option<Operation<(Result<Result<Listings>>, bool)>>,
+    /// The app's file and the domain of the last change, to word why it was refused.
+    changing: (PathBuf, String),
+    /// Whether the button had the keyboard focus when it was pressed. Only a press from the
     /// keyboard gets the focus back when the change ends, as Reload does; a mouse click leaves no
     /// focus ring the user did not cause.
     keyboard: bool,
@@ -80,6 +97,7 @@ impl Panel {
         if self.running.is_none() {
             // The last outcome goes, so a screen reader does not read it out again with the new question.
             self.outcome = None;
+            self.changing = (path.clone(), change.domain.clone());
             self.running = Some(Operation::start(workers, window, move |ctx| {
                 let ended = run(ctx, path, change);
                 Ok((ended, ctx.trail().outcome_unknown()))
@@ -94,8 +112,8 @@ impl Panel {
         };
         self.ended = true;
         let (answer, unknown) = answer.unwrap_or_else(|error| (Err(error), false));
-        let (outcome, listing, changed) = match answer {
-            Ok(Ok(listing)) => (Outcome::Done(lines), Some(listing), true),
+        let (outcome, listings, changed) = match answer {
+            Ok(Ok(listings)) => (Outcome::Done(lines), Some(listings), true),
             Ok(Err(error)) => {
                 lines.push(format!("Could not load the addresses again: {}", describe(&error)));
                 (Outcome::Done(lines), None, true)
@@ -108,16 +126,19 @@ impl Panel {
                     _ if unknown => ("Outcome unknown", Outcome::Failed, true),
                     _ => ("Not changed", Outcome::Failed, false),
                 };
-                let lines = std::iter::once(format!("{cue}: {}", describe(&error))).chain(lines).collect();
+                let (path, domain) = &self.changing;
+                let why = refusal(path, domain, &error);
+                let lines = std::iter::once(format!("{cue}: {why}")).chain(lines).collect();
                 (outcome(lines), None, changed)
             }
         };
         // What was typed stays until it has been used, so a refused change can be corrected.
         if matches!(outcome, Outcome::Done(_)) {
             self.inbox.clear();
+            self.pick = None;
         }
         self.outcome = Some(outcome);
-        Ended::Change { listing, changed }
+        Ended::Change { listings, changed }
     }
 
     /// A change is in progress.
@@ -134,104 +155,161 @@ impl Panel {
         self.running.iter().for_each(Operation::stop_waiting);
     }
 
-    /// Draw the panel; the change the user asked for, if any.
-    fn view(&mut self, ui: &mut egui::Ui, listing: &Listing) -> Option<Change> {
-        crate::subheading(ui, "Change where an address forwards");
-        ui.label("The catch-all and rules without a single address are shown in the list but not changed here.");
-        let asked = if listing.addresses.is_empty() {
-            ui.label("No rule names a single address, so there is nothing to change here.");
-            None
-        } else {
-            self.form(ui, listing)
-        };
-        self.show_outcome(ui);
-        self.ended = false;
+    /// Open the dialog for an address of the table.
+    pub fn open(&mut self, listing: &Listing, forwarding: &Forwarding, from_keyboard: bool) {
+        self.chosen = Some((listing.domain.clone(), forwarding.clone()));
+        self.inbox.clear();
+        (self.pick, self.outcome) = (None, None);
+        (self.opened, self.from_keyboard) = (true, from_keyboard);
+    }
+
+    /// Whether the row of `address` gets the keyboard focus back, once.
+    pub fn gives_back(&mut self, address: &str) -> bool {
+        self.give_back.take_if(|given| given == address).is_some()
+    }
+
+    /// Draw the dialog if it is open; the change the user asked for, if any. It stays open while a change is in
+    /// progress and after it, to say how it ended.
+    fn dialog(&mut self, ctx: &egui::Context, state: &State<Listings>) -> Option<Change> {
+        let (domain, mut forwarding) = self.chosen.clone()?;
+        let mut inboxes: &[(String, bool)] = &[];
+        if let State::Loaded(listings) = state {
+            let listed = |(listing, listed): &(&Listing, &Forwarding)| {
+                listing.domain == domain && listed.address.eq_ignore_ascii_case(&forwarding.address)
+            };
+            // One that is no longer listed, such as when the load after a change failed, stays as it was.
+            if let Some((listing, listed)) = listings.addresses().find(listed) {
+                inboxes = &listing.inboxes;
+                forwarding = listed.clone();
+                self.chosen = Some((domain.clone(), forwarding.clone()));
+            }
+        }
+        let window = ctx.content_rect().size();
+        let waiting = self.waiting();
+        let modal = egui::Modal::new(egui::Id::unique("change an address")).show(ctx, |ui| {
+            ui.set_width((window.x - 100.0).min(460.0));
+            crate::subheading(ui, &format!("Forward {} to", forwarding.address));
+            // The rest scrolls in a short window, so the buttons stay in it.
+            let room = window.y - if waiting.is_some() { 232.0 } else { 180.0 };
+            let area = egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]);
+            let inbox = area.show(ui, |ui| {
+                let inbox = self.form(ui, &domain, &forwarding, inboxes);
+                self.show_outcome(ui);
+                inbox
+            });
+            if let Some(text) = &waiting {
+                ui.label(text);
+                if ui.button("Stop waiting").clicked() {
+                    self.stop_waiting();
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| self.buttons(ui, &domain, &forwarding, inbox.inner)).inner
+        });
+        (self.opened, self.ended) = (false, false);
+        let dismissed = modal.should_close();
+        let (asked, close) = modal.inner;
+        if (close || dismissed) && !self.busy() {
+            self.chosen = None;
+            self.give_back = self.from_keyboard.then_some(forwarding.address);
+        }
         asked
     }
 
-    /// The address to change, where it forwards, the inbox field and the buttons.
-    fn form(&mut self, ui: &mut egui::Ui, listing: &Listing) -> Option<Change> {
-        let chosen = self.chosen.as_ref().and_then(|chosen| {
-            listing.addresses.iter().find(|forwarding| forwarding.address.eq_ignore_ascii_case(chosen))
-        });
-        ui.add_space(4.0);
-        let label = ui.label("Address");
-        let mut keyboard = false;
-        let combo = egui::ComboBox::from_id_salt("address to change")
-            .selected_text(chosen.map_or("Choose an address", |forwarding| forwarding.address.as_str()))
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for forwarding in &listing.addresses {
-                    // A rule the core would refuse is marked, so it is never chosen by surprise.
-                    let label = if forwarding.changeable {
-                        forwarding.address.clone()
-                    } else {
-                        format!("{} (not changeable)", forwarding.address)
-                    };
-                    let entry = ui.selectable_value(&mut self.chosen, Some(forwarding.address.clone()), label);
-                    // The list closes by itself on a pointer click only, not on Space or Return.
-                    if entry.clicked() {
-                        keyboard = entry.has_focus();
-                        ui.close();
-                    }
-                }
-            });
-        let combo = combo.response.labelled_by(label.id);
-        if keyboard {
-            combo.request_focus(); // the entry that had it is gone
-        }
-        let Some(forwarding) = chosen else {
-            ui.label("Choose an address to change where it forwards.");
+    /// The inboxes to pick from and the field for another one; the inbox to change to, once one is picked that
+    /// the address does not forward to already.
+    fn form(
+        &mut self,
+        ui: &mut egui::Ui,
+        domain: &str,
+        forwarding: &Forwarding,
+        inboxes: &[(String, bool)],
+    ) -> Option<String> {
+        if !forwarding.changeable {
+            // The core refuses this rule, so the dialog says so before anything is tried, in the
+            // core's own words, and names where the rule can be changed.
+            ui.label(format!(
+                "{} has more than one rule, a custom matcher, a Worker-managed rule or an action other than one forward, so cmail will not edit it. Change it in Cloudflare > {domain} > Email > Email Routing > Routing rules",
+                forwarding.address
+            ));
             return None;
-        };
-        let forwards: Vec<String> =
-            forwarding.inboxes.iter().map(|(email, state)| format!("{email} ({state})")).collect();
-        ui.label(format!(
-            "Forwards to: {}",
-            if forwards.is_empty() { "no inbox".to_string() } else { forwards.join(", ") }
-        ));
-        ui.label(format!(
-            "Saved inboxes: {}",
-            if forwarding.saved.is_empty() { "none".to_string() } else { forwarding.saved.join(", ") }
-        ));
-        ui.add_space(4.0);
-        let label = ui.label("Inbox to change to or save");
-        let field =
-            egui::TextEdit::singleline(&mut self.inbox).hint_text("you@example.net").desired_width(f32::INFINITY);
-        ui.add(field).labelled_by(label.id);
-        let busy = self.busy();
-        let mut pressed = None;
-        ui.add_enabled_ui(!busy && forwarding.changeable, |ui| {
-            for name in [CHANGE, SAVE, SWITCH] {
-                let button = ui.button(name);
-                if self.ended && self.pressed == Some(name) && self.keyboard {
-                    button.request_focus();
+        }
+        let current = forwarding.inboxes.first().map(|(email, _)| email.as_str()).unwrap_or_default();
+        let is_current = |email: &str| email.eq_ignore_ascii_case(current);
+        // An inbox that is not registered in the account is not listed there, and is shown first.
+        let unlisted = forwarding.inboxes.iter().filter(|_| !inboxes.iter().any(|(email, _)| is_current(email)));
+        let unlisted = unlisted.map(|(email, state)| (email.as_str(), state == "verified"));
+        let choices: Vec<(&str, bool)> =
+            unlisted.chain(inboxes.iter().map(|(email, verified)| (email.as_str(), *verified))).collect();
+        let mut picked = self.pick.clone().unwrap_or_else(|| Pick::Listed(current.to_string()));
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            for (email, verified) in choices {
+                let note = match (is_current(email), verified) {
+                    (true, true) => " (now)",
+                    (true, false) => " (now, not verified)",
+                    (false, true) => "",
+                    (false, false) => " (not verified)",
+                };
+                let chosen = matches!(&picked, Pick::Listed(picked) if picked.eq_ignore_ascii_case(email));
+                let radio = ui.radio(chosen, format!("{email}{note}"));
+                if chosen && self.opened && self.from_keyboard {
+                    radio.request_focus();
                 }
-                if button.clicked() {
-                    pressed = Some(name);
-                    self.keyboard = button.has_focus();
+                if radio.clicked() {
+                    picked = Pick::Listed(email.to_string());
+                }
+            }
+            let another = ui.radio(picked == Pick::Another, ANOTHER);
+            let just = another.clicked();
+            if just {
+                picked = Pick::Another;
+            }
+            if picked == Pick::Another {
+                let field = egui::TextEdit::singleline(&mut self.inbox).hint_text("you@example.net");
+                let field = ui.add(field.desired_width(f32::INFINITY)).labelled_by(another.id);
+                if just {
+                    field.request_focus();
                 }
             }
         });
-        if busy {
-            ui.label("The buttons are off until the change in progress ends.");
-        } else if !forwarding.changeable {
-            // The core refuses this rule, so the panel says so before anything is tried, in the
-            // core's own words, and names where the rule can be changed.
-            ui.label(format!(
-                "{} has more than one rule, a custom matcher, a Worker-managed rule or an action other than one forward, so cmail will not edit it. Change it in Cloudflare > {} > Email > Email Routing > Routing rules",
-                forwarding.address, listing.domain
-            ));
-        }
-        let pressed = pressed?;
-        self.pressed = Some(pressed);
-        let inbox = self.inbox.trim().to_string();
-        let action = match pressed {
-            CHANGE => Action::Destination(inbox),
-            SAVE => Action::Save(inbox),
-            _ => Action::Switch,
+        self.pick = Some(picked.clone());
+        let inbox = match picked {
+            Pick::Listed(email) => email,
+            Pick::Another => self.inbox.trim().to_string(),
         };
-        Some(Change { address: forwarding.address.clone(), action })
+        (!inbox.is_empty() && !is_current(&inbox)).then_some(inbox)
+    }
+
+    /// The button that forwards to `inbox`, off while there is none or a change is in progress, and Close. The
+    /// change asked for, and whether to close.
+    fn buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        domain: &str,
+        forwarding: &Forwarding,
+        inbox: Option<String>,
+    ) -> (Option<Change>, bool) {
+        let busy = self.busy();
+        // A press from the keyboard gets the focus back when the change ends.
+        let mut focus = (self.ended && self.keyboard) || (self.opened && !forwarding.changeable);
+        let mut asked = None;
+        if forwarding.changeable {
+            let button = crate::theme::primary_enabled(ui, !busy && inbox.is_some(), CHANGE);
+            if focus && inbox.is_some() {
+                button.request_focus();
+                focus = false;
+            }
+            if button.clicked() {
+                self.keyboard = button.has_focus();
+                let (domain, address) = (domain.to_string(), forwarding.address.clone());
+                asked = inbox.map(|inbox| Change { domain, address, inbox });
+            }
+        }
+        let close = ui.add_enabled(!busy, egui::Button::new("Close"));
+        if focus {
+            close.request_focus();
+        }
+        (asked, close.clicked())
     }
 
     /// What the last change did; read out when it appears, and scrolled into view when it has just ended.
@@ -255,67 +333,49 @@ impl Panel {
     }
 }
 
-/// Draw the Addresses screen: the table, and once it has loaded, the panel beside it. True when the
+/// Draw the Addresses screen: the table, and over it the dialog of the address chosen there. True when the
 /// user asked to reload, and the change they asked for, if any.
 pub fn screen(
     ui: &mut egui::Ui,
-    state: &State<Listing>,
+    state: &State<Listings>,
     refocus: &mut bool,
     panel: &mut Panel,
 ) -> (bool, Option<Change>) {
-    let State::Loaded(listing) = state else { return (crate::view(ui, state, refocus), None) };
-    let size = ui.available_size();
-    let layout = egui::Layout::top_down(egui::Align::Min);
-    if size.x < 600.0 {
-        // Too narrow for both side by side, as in a small window beside the sidebar: the panel goes
-        // under the table, so every column of the table stays in view.
-        let table = egui::vec2(size.x, (size.y * 0.55).max(160.0));
-        let reload = ui
-            .allocate_ui_with_layout(table, layout, |ui| {
-                ui.set_min_width(table.x);
-                ui.set_max_height(table.y);
-                crate::view(ui, state, refocus)
-            })
-            .inner;
-        ui.separator();
-        let change =
-            egui::ScrollArea::vertical().id_salt("change an address").show(ui, |ui| panel.view(ui, listing)).inner;
-        return (reload, change);
-    }
-    let side = (size.x * 0.35).clamp(200.0, 280.0);
-    ui.horizontal_top(|ui| {
-        let table = egui::vec2((size.x - side - 3.0 * ui.spacing().item_spacing.x).max(0.0), size.y);
-        let reload = ui
-            .allocate_ui_with_layout(table, layout, |ui| {
-                ui.set_min_width(table.x);
-                crate::view(ui, state, refocus)
-            })
-            .inner;
-        ui.separator();
-        let change = ui.allocate_ui_with_layout(egui::vec2(side, size.y), layout, |ui| {
-            egui::ScrollArea::vertical().id_salt("change an address").show(ui, |ui| panel.view(ui, listing)).inner
-        });
-        (reload, change.inner)
-    })
-    .inner
+    let reload = crate::view(ui, state, refocus, panel);
+    (reload, panel.dialog(ui.ctx(), state))
 }
 
-/// Make `change` as `cmail forward` makes it, then load the addresses again. An error
-/// when nothing was changed, or when the user must act first.
-pub(crate) fn run(ctx: &Context<'_>, path: PathBuf, change: Change) -> Result<Result<Listing>> {
-    let Change { address, action } = change;
-    let request = Request { address: address.clone(), domain: None, action: action.clone(), cmail: program(&path) };
-    let forward = Forward::load(path.clone(), request)?;
-    if let Action::Save(inbox) = &action {
-        // An inbox the core refuses to save is not asked about: it says why instead, and writes nothing.
-        if config::field_valid("DEST_EMAIL", inbox)
-            && !ctx.prompts.confirm(&format!("Save {inbox} for {address} in {}?", path.display()))
-        {
-            return die("cancelled — nothing was changed");
-        }
+/// Where the settings of `domain` are, with `path` as the app's file: that file, the domain's own file beside
+/// it, or its record in `domains.json`.
+fn source(path: &Path, domain: &str) -> Source {
+    Source { path: config::home_path_in(path, domain), domain: Some(domain.to_string()) }
+}
+
+/// Make `change` as `cmail forward` makes it, with the settings of its domain, then load the addresses of
+/// every domain again from the app's file at `path`. An error when nothing was changed, or when the user must
+/// act first.
+pub(crate) fn run(ctx: &Context<'_>, path: PathBuf, change: Change) -> Result<Result<Listings>> {
+    let Change { domain, address, inbox } = change;
+    let source = source(&path, &domain);
+    let place = source.place()?;
+    let mut cmail = program(&source.path);
+    if matches!(place, Place::Split { .. }) {
+        cmail += &format!(" --domain {domain}"); // the file alone does not say which domain
     }
-    forward.run_in(ctx)?;
+    let request = Request { address, domain: None, action: Action::Destination(inbox), cmail };
+    Forward::load(source, request)?.run_in(ctx)?;
     Ok(list::load(ctx, path))
+}
+
+/// An error of a change on `domain`, as the panel shows it. The Settings screen edits only the app's file at
+/// `path`, so for a domain with its settings elsewhere it names the file that has them.
+fn refusal(path: &Path, domain: &str, error: &Error) -> String {
+    match source(path, domain).place() {
+        Ok(place) if place.settings_path() != path => {
+            describe_with(error, &FileWords::of(&place.settings_path(), place.path()))
+        }
+        _ => describe(error),
+    }
 }
 
 /// How the core's messages name cmail: run on this file, so a command they give works in a terminal.
@@ -331,6 +391,7 @@ mod tests {
     use super::*;
     use crate::runner::tests::{rule, serving, Reply, ACCOUNT, ZONE};
     use crate::tests::{environment, Environment, Silent, TempDir};
+    use cmail::config::Config;
     use egui::accesskit::Role;
     use egui_kittest::{
         kittest::{NodeT, Queryable},
@@ -343,7 +404,7 @@ mod tests {
 
     /// The Addresses screen as the app drives it, with its dialogs, over a loopback Cloudflare.
     struct Window {
-        state: State<Listing>,
+        state: State<Listings>,
         panel: Panel,
         dialog: crate::Dialogs,
         workers: Workers,
@@ -381,15 +442,15 @@ mod tests {
         ])
     }
 
-    /// hello@example.com forwards to owner@example.net, and its file saves `saved` for it. The account
+    /// hello@example.com forwards to owner@example.net. The account
     /// has owner, new and work verified, and pending unverified; ghost@example.io is unregistered. A change
     /// that goes through ends at `to`.
-    fn open(saved: &[&str], to: &str) -> Harness<'static, Window> {
-        open_answering(saved, to, HashMap::new())
+    fn open(to: &str) -> Harness<'static, Window> {
+        open_answering(to, HashMap::new())
     }
 
     /// [`open`], with answers that can change once a write has been seen, so a read can fail after it.
-    fn open_answering(saved: &[&str], to: &str, overrides: HashMap<String, Vec<Reply>>) -> Harness<'static, Window> {
+    fn open_answering(to: &str, overrides: HashMap<String, Vec<Reply>>) -> Harness<'static, Window> {
         let environment = environment();
         crate::drop_exported_settings();
         let answers: HashMap<String, Vec<Reply>> = routes(to)
@@ -400,14 +461,9 @@ mod tests {
         let (url, requests, _) = serving(answers);
         std::env::set_var("CMAIL_CF_API", url);
         let directory = TempDir::new();
-        let saved = if saved.is_empty() {
-            String::new()
-        } else {
-            format!("SAVED_INBOXES=hello@example.com:{}\n", saved.join(","))
-        };
         let path = directory.config(&format!(
             "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\n\
-             CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n{saved}"
+             CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n"
         ));
         let listing = list::load(&Context::new(&Silent), path.clone()).unwrap();
         requests.lock().unwrap().clear();
@@ -423,8 +479,8 @@ mod tests {
         };
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
-                if let Ended::Change { listing: Some(listing), .. } = window.panel.finished(&mut window.dialog) {
-                    window.state = State::Loaded(listing);
+                if let Ended::Change { listings: Some(listings), .. } = window.panel.finished(&mut window.dialog) {
+                    window.state = State::Loaded(listings);
                 }
                 let (_, change) = screen(ui, &window.state, &mut false, &mut window.panel);
                 if let Some(change) = change {
@@ -463,21 +519,20 @@ mod tests {
         }
     }
 
-    /// Choose `address` in the panel and type `inbox`.
+    /// Click `address` in the table and type `inbox` in the dialog, as another inbox.
     fn choose(window: &mut Harness<'_, Window>, address: &str, inbox: &str) {
-        window.get_by_role(Role::ComboBox).click();
-        window.run();
         window.get_by_role_and_label(Role::Button, address).click();
         window.run();
         if !inbox.is_empty() {
-            window.get_by_role(Role::TextInput).focus();
+            window.get_by_label(ANOTHER).click();
             window.run();
+            assert!(window.get_by_role(Role::TextInput).is_focused(), "the inbox can be typed at once");
             window.get_by_role(Role::TextInput).type_text(inbox);
             window.run();
         }
     }
 
-    /// Press a button of the panel or the dialog, then wait for what the change does next.
+    /// Press a button of a dialog, then wait for what the change does next.
     fn press(window: &mut Harness<'_, Window>, button: &str) {
         window.get_by_label(button).click();
         settle(window);
@@ -497,7 +552,7 @@ mod tests {
         requests[first_write..].contains(&catch_all)
     }
 
-    /// A line of the panel's outcome, which a screen reader reads out when it appears.
+    /// A line of the dialog's outcome, which a screen reader reads out when it appears.
     fn announced(window: &Harness<'_, Window>, text: &str) {
         assert_eq!(window.get_by_label(text).accesskit_node().live(), Live::Polite, "{text}");
     }
@@ -511,8 +566,8 @@ mod tests {
     }
 
     #[test]
-    fn the_addresses_and_the_catch_all_show_where_they_forward_and_the_chosen_one_its_saved_inboxes() {
-        let mut window = open(&["owner@example.net", "work@example.org"], "new@example.net");
+    fn the_addresses_and_the_catch_all_show_where_they_forward_and_the_chosen_one_every_inbox() {
+        let mut window = open("new@example.net");
         // Each text sits in a cell of its row, so a screen reader reads an inbox with its address.
         let row = |window: &Harness<'_, Window>, text| {
             let cell = window.get_by_label(text).accesskit_node().parent().unwrap();
@@ -520,50 +575,83 @@ mod tests {
         };
         assert_eq!(row(&window, "hello@example.com"), row(&window, "owner@example.net (verified)"));
         assert_eq!(row(&window, "catch-all"), row(&window, "pending@example.org (unverified)"));
-        window.get_by_label(
-            "The catch-all and rules without a single address are shown in the list but not changed here.",
-        );
-        window.get_by_label("Choose an address to change where it forwards.");
+        window.get_by_label("Choose an address to change where it forwards. The catch-all is not changed here.");
         assert_eq!(window.query_all_by_label(CHANGE).count(), 0, "nothing to change before an address is chosen");
-        window.get_by_role(Role::ComboBox).click();
+        window.get_by_label("catch-all").click();
         window.run();
-        assert_eq!(
-            window.query_all_by_role_and_label(Role::Button, "catch-all").count(),
-            0,
-            "the catch-all is not offered"
-        );
+        assert_eq!(window.query_all_by_label("Close").count(), 0, "the catch-all opens nothing");
         window.get_by_role_and_label(Role::Button, "hello@example.com").click();
         window.run();
-        window.get_by_label("Forwards to: owner@example.net (verified)");
-        window.get_by_label("Saved inboxes: owner@example.net, work@example.org");
-        for button in [CHANGE, SAVE, SWITCH] {
-            window.get_by_label(button);
-        }
+        window.get_by_label("Forward hello@example.com to");
+        // Every inbox of the account can be picked, and the one it forwards to now is.
+        let inboxes: Vec<String> = window
+            .get_all_by_role(Role::RadioButton)
+            .map(|radio| radio.accesskit_node().label().unwrap_or_default().to_string())
+            .collect();
+        let expected = [
+            "new@example.net",
+            "owner@example.net (now)",
+            "pending@example.org (not verified)",
+            "work@example.org",
+            ANOTHER,
+        ];
+        assert_eq!(inboxes, expected);
+        assert!(window.get_by_label(CHANGE).accesskit_node().is_disabled(), "it forwards there already");
+        assert_eq!(window.query_all_by_role(Role::TextInput).count(), 0, "no field before another inbox is asked for");
         assert_eq!(writes(&window), Vec::<String>::new());
     }
 
     #[test]
     fn a_change_is_asked_first_then_made_and_the_addresses_loaded_again() {
-        let mut window = open(&[], "new@example.net");
+        let mut window = open("new@example.net");
         choose(&mut window, "hello@example.com", " new@example.net ");
         press(&mut window, CHANGE);
         window.get_by_label("hello@example.com: owner@example.net -> new@example.net");
         window.get_by_label("Change where hello@example.com forwards?");
         assert_eq!(writes(&window), Vec::<String>::new(), "nothing is written before the answer");
-        window.get_by_label("The buttons are off until the change in progress ends.");
-        assert!(window.get_by_label(SAVE).accesskit_node().is_disabled(), "one change at a time");
+        assert!(window.get_by_label(CHANGE).accesskit_node().is_disabled(), "one change at a time");
         press(&mut window, "Yes");
         assert_eq!(writes(&window), [format!("PUT /zones/{ZONE}/email/routing/rules/r1")]);
         announced(&window, "hello@example.com now forwards to new@example.net (was owner@example.net)");
         announced(&window, "saved DEST_EMAIL=new@example.net: every configured address now forwards there");
         assert!(reloaded(&window), "the addresses must be read again after the change");
-        assert_eq!(typed(&window), "", "a change that went through empties the field");
+        assert_eq!(window.query_all_by_role(Role::TextInput).count(), 0, "what was typed has been used");
         assert!(config(&window).contains("DEST_EMAIL='new@example.net'"));
     }
 
     #[test]
+    fn an_inbox_picked_from_the_list_is_forwarded_to() {
+        let mut window = open("work@example.org");
+        choose(&mut window, "hello@example.com", "");
+        press(&mut window, "work@example.org");
+        press(&mut window, CHANGE);
+        window.get_by_label("hello@example.com: owner@example.net -> work@example.org");
+        press(&mut window, "Yes");
+        assert_eq!(writes(&window), [format!("PUT /zones/{ZONE}/email/routing/rules/r1")]);
+        announced(&window, "hello@example.com now forwards to work@example.org (was owner@example.net)");
+        // Typing the inbox it forwards to already, in any case, offers no change either.
+        press(&mut window, "Close");
+        choose(&mut window, "hello@example.com", "OWNER@example.net");
+        assert!(window.get_by_label(CHANGE).accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn a_change_does_not_warn_that_other_addresses_forward_elsewhere() {
+        let mut window = open("new@example.net");
+        // team@example.com is configured too and does not forward to the new inbox, so DEST_EMAIL stays.
+        let file = config(&window).replace("ADDRESSES=hello", "ADDRESSES=hello,team");
+        std::fs::write(&window.state().path, &file).unwrap();
+        choose(&mut window, "hello@example.com", "new@example.net");
+        press(&mut window, CHANGE);
+        press(&mut window, "Yes");
+        announced(&window, "hello@example.com now forwards to new@example.net (was owner@example.net)");
+        assert_eq!(config(&window), file);
+        assert_eq!(window.query_all_by_label_contains("DEST_EMAIL").count(), 0);
+    }
+
+    #[test]
     fn no_changes_nothing_and_keeps_the_typed_inbox() {
-        let mut window = open(&[], "new@example.net");
+        let mut window = open("new@example.net");
         choose(&mut window, "hello@example.com", "new@example.net");
         press(&mut window, CHANGE);
         press(&mut window, "No");
@@ -578,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_new_change_does_not_read_out_the_last_outcome_again() {
-        let mut window = open(&[], "new@example.net");
+        let mut window = open("new@example.net");
         let cancelled =
             "Not changed: cancelled — nothing was changed; hello@example.com still forwards to owner@example.net";
         choose(&mut window, "hello@example.com", "new@example.net");
@@ -602,172 +690,39 @@ mod tests {
     }
 
     #[test]
-    fn an_address_whose_rule_the_core_would_refuse_is_marked_and_not_offered() {
+    fn an_address_whose_rule_the_core_would_refuse_says_so_and_offers_no_change() {
         let mut overrides = HashMap::new();
         overrides.insert(
             format!("GET /zones/{ZONE}/email/routing/rules?per_page=50&page=1"),
             vec![Reply::Result(json!([rule("owner@example.net"), worker_rule()]))],
         );
-        let mut window = open_answering(&[], "new@example.net", overrides);
+        let mut window = open_answering("new@example.net", overrides);
         let notice = "bot@example.com has more than one rule, a custom matcher, a Worker-managed rule or an \
                       action other than one forward, so cmail will not edit it. Change it in Cloudflare > \
                       example.com > Email > Email Routing > Routing rules";
-        // The combo marks the refused address and offers the changeable one unchanged.
-        window.get_by_role(Role::ComboBox).click();
-        window.run();
-        window.get_by_role_and_label(Role::Button, "bot@example.com (not changeable)");
-        window.get_by_role_and_label(Role::Button, "hello@example.com");
-        window.get_by_role_and_label(Role::Button, "bot@example.com (not changeable)").click();
-        window.run();
-        // The panel says why before anything is tried, and no button can start a change.
+        choose(&mut window, "bot@example.com", "");
+        // The dialog says why before anything is tried, and has no button that starts a change.
         window.get_by_label(notice);
-        for button in [CHANGE, SAVE, SWITCH] {
-            assert!(window.get_by_label(button).accesskit_node().is_disabled(), "{button} must be off");
+        for button in [CHANGE, ANOTHER] {
+            assert_eq!(window.query_all_by_label(button).count(), 0, "{button} must not be offered");
         }
+        assert!(window.get_by_label("Close").is_focused());
         assert_eq!(writes(&window), Vec::<String>::new(), "nothing can be tried, so nothing is written");
-        // The changeable address keeps its plain label, its buttons and no notice.
+        // The changeable address has its buttons and no notice.
+        press(&mut window, "Close");
         choose(&mut window, "hello@example.com", "");
         assert_eq!(window.query_all_by_label(notice).count(), 0, "the notice is only for a refused rule");
-        for button in [CHANGE, SAVE, SWITCH] {
-            assert!(!window.get_by_label(button).accesskit_node().is_disabled(), "{button} stays on");
-        }
-    }
-
-    #[test]
-    fn saving_an_inbox_asks_first_and_writes_only_the_file() {
-        for answer in ["No", "Yes"] {
-            let mut window = open(&[], "new@example.net");
-            let before = config(&window);
-            choose(&mut window, "hello@example.com", "work@example.org");
-            press(&mut window, SAVE);
-            let question = format!("Save work@example.org for hello@example.com in {}?", window.state().path.display());
-            window.get_by_label(&question);
-            assert_eq!(config(&window), before, "nothing is saved before the answer");
-            press(&mut window, answer);
-            assert_eq!(writes(&window), Vec::<String>::new(), "{answer}: saving changes no rule");
-            if answer == "No" {
-                assert_eq!(config(&window), before);
-                announced(&window, "Not changed: cancelled — nothing was changed");
-                continue;
-            }
-            assert!(config(&window).contains("SAVED_INBOXES='hello@example.com:owner@example.net,work@example.org'"));
-            announced(&window, "Saved inboxes for hello@example.com: owner@example.net (active), work@example.org");
-            window.get_by_label("Saved inboxes: owner@example.net, work@example.org");
-        }
+        assert_eq!(window.query_all_by_label(CHANGE).count(), 1);
+        assert!(!window.get_by_label(ANOTHER).accesskit_node().is_disabled());
     }
 
     /// Closing the window during an approved save waits for the save to finish (#142): another
     /// program holds the configuration's lock, as a write in progress would, so the save blocks
     /// inside the core until this test releases it.
     #[test]
-    fn closing_during_an_approved_save_waits_for_the_save_to_finish() {
-        let mut window = open(&[], "new@example.net");
-        let path = window.state().path.clone();
-        let locked = config::Locked::open(&path).unwrap();
-        choose(&mut window, "hello@example.com", "work@example.org");
-        press(&mut window, SAVE);
-        // Answer yes without waiting for the change to end: it cannot, while the lock is held.
-        window.get_by_label("Yes").click();
-        window.run();
-        // The save is blocked on the lock now, which the core says it is waiting for.
-        let waiting = format!("waiting for another program to finish saving {}", path.display());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while window.state().panel.waiting().as_deref() != Some(waiting.as_str()) {
-            assert!(Instant::now() < deadline, "the save never waited for the lock");
-            std::thread::yield_now();
-        }
-        // The window closes: the app drops the operation, which stops its waits, and then waits
-        // for the workers the user approved a question of, as main does after the window is gone.
-        let workers = window.state().workers.clone();
-        window.state_mut().panel.running = None;
-        let (finished, finishing) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            workers.finish();
-            let _ = finished.send(());
-        });
-        assert!(
-            finishing.recv_timeout(Duration::from_millis(500)).is_err(),
-            "finish returned before the approved save ended"
-        );
-        // The other program finishes its write: the save goes on, and finish returns once it ended.
-        drop(locked);
-        finishing.recv_timeout(Duration::from_secs(5)).expect("finish never returned once the save ended");
-        assert!(
-            config(&window).contains("SAVED_INBOXES='hello@example.com:owner@example.net,work@example.org'"),
-            "{}",
-            config(&window)
-        );
-    }
-
-    #[test]
-    fn closing_during_a_refused_save_waits_for_nothing() {
-        let mut window = open(&[], "new@example.net");
-        let before = config(&window);
-        choose(&mut window, "hello@example.com", "work@example.org");
-        press(&mut window, SAVE);
-        press(&mut window, "No");
-        // The window closes: finish waits only for operations the user approved a question of.
-        let workers = window.state().workers.clone();
-        let (finished, finishing) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            workers.finish();
-            let _ = finished.send(());
-        });
-        finishing.recv_timeout(Duration::from_secs(5)).expect("finish waited for a save nobody approved");
-        assert_eq!(config(&window), before, "a refused save wrote nothing");
-    }
-
-    #[test]
-    fn an_inbox_that_cannot_be_saved_is_not_asked_about() {
-        let mut window = open(&[], "new@example.net");
-        let before = config(&window);
-        choose(&mut window, "hello@example.com", "not an inbox");
-        press(&mut window, SAVE);
-        announced(&window, "Not changed: the inbox to save must be an email address such as you@example.net");
-        assert_eq!(config(&window), before);
-    }
-
-    #[test]
-    fn switching_takes_the_only_other_saved_inbox_or_asks_which() {
-        // The only other saved inbox: no choice to make, but the change is still asked.
-        let mut window = open(&["owner@example.net", "work@example.org"], "work@example.org");
-        choose(&mut window, "hello@example.com", "");
-        press(&mut window, SWITCH);
-        window.get_by_label("hello@example.com: owner@example.net -> work@example.org");
-        press(&mut window, "Yes");
-        assert_eq!(writes(&window), [format!("PUT /zones/{ZONE}/email/routing/rules/r1")]);
-        announced(&window, "hello@example.com now forwards to work@example.org (was owner@example.net)");
-        drop(window); // it holds the environment
-
-        let mut window = open(&["owner@example.net", "work@example.org", "new@example.net"], "new@example.net");
-        choose(&mut window, "hello@example.com", "");
-        press(&mut window, SWITCH);
-        window.get_by_label("Which inbox should hello@example.com forward to?");
-        // The buttons that opened it are disabled while it is open, so the dialog takes the focus.
-        assert!(window.get_by_label("work@example.org (verified)").is_focused(), "the first inbox must have the focus");
-        press(&mut window, "new@example.net (verified)");
-        window.get_by_label("hello@example.com: owner@example.net -> new@example.net");
-        press(&mut window, "Yes");
-        assert_eq!(writes(&window), [format!("PUT /zones/{ZONE}/email/routing/rules/r1")]);
-        assert!(reloaded(&window));
-    }
-
-    #[test]
-    fn switching_without_another_saved_inbox_says_to_save_one_here() {
-        let mut window = open(&[], "new@example.net");
-        choose(&mut window, "hello@example.com", "");
-        press(&mut window, SWITCH);
-        announced(
-            &window,
-            "Not changed: hello@example.com forwards to owner@example.net and has no other saved inbox. To save one, press Save this inbox on the Addresses screen",
-        );
-        assert_eq!(writes(&window), Vec::<String>::new());
-    }
-
-    #[test]
     fn an_unregistered_inbox_is_sent_the_verification_email_after_a_yes_and_the_link_is_a_notice() {
         for answer in ["No", "Yes"] {
-            let mut window = open(&[], "new@example.net");
+            let mut window = open("new@example.net");
             choose(&mut window, "hello@example.com", "ghost@example.io");
             press(&mut window, CHANGE);
             window.get_by_label("Register ghost@example.io and send Cloudflare's verification email to it?");
@@ -780,10 +735,10 @@ mod tests {
             announced(
                 &window,
                 "Action needed: ghost@example.io registered — click the Cloudflare verification link in ghost@example.io's inbox \
-                 (check Spam), then press Change to this inbox with ghost@example.io on the Addresses screen. \
+                 (check Spam), then press Forward to this inbox with ghost@example.io on the Addresses screen. \
                  hello@example.com is unchanged and still forwards to owner@example.net",
             );
-            // A notice in the panel, not a failure of the screen: the addresses stay, and so does the inbox.
+            // A notice in the dialog, not a failure of the screen: the addresses stay, and so does the inbox.
             window.get_by_label("example.com");
             window.get_by_label("Addresses");
             assert_eq!(typed(&window), "ghost@example.io");
@@ -792,7 +747,7 @@ mod tests {
 
     #[test]
     fn an_unverified_inbox_says_how_to_verify_it_and_changes_nothing() {
-        let mut window = open(&[], "new@example.net");
+        let mut window = open("new@example.net");
         choose(&mut window, "hello@example.com", "pending@example.org");
         press(&mut window, CHANGE);
         assert!(window.state().dialog.is_empty(), "nothing to ask");
@@ -800,7 +755,7 @@ mod tests {
             &window,
             "Not changed: pending@example.org is registered but not verified yet — click the Cloudflare verification link in \
              pending@example.org's inbox (check Spam; resend it from Cloudflare > example.com > Email > Email Routing > \
-             Destination addresses), then press Change to this inbox with pending@example.org on the Addresses screen. \
+             Destination addresses), then press Forward to this inbox with pending@example.org on the Addresses screen. \
              hello@example.com is unchanged and still forwards to owner@example.net",
         );
         assert_eq!(writes(&window), Vec::<String>::new());
@@ -812,13 +767,92 @@ mod tests {
         listing.addresses.clear();
         let mut window = crate::theme::harness().build_ui_state(
             move |ui, panel: &mut Panel| {
-                screen(ui, &State::Loaded(listing.clone()), &mut false, panel);
+                screen(ui, &State::Loaded(listing.clone().into()), &mut false, panel);
             },
             Panel::default(),
         );
         window.run();
         window.get_by_label("No rule names a single address, so there is nothing to change here.");
-        assert_eq!(window.query_all_by_role(Role::ComboBox).count(), 0);
+        assert_eq!(window.query_all_by_label("Close").count(), 0);
+    }
+
+    #[test]
+    fn an_address_of_another_domain_is_changed_on_that_domain() {
+        let sample = list::tests::SAMPLE;
+        let other = sample.replace("example.com", "example.dev");
+        let listings = Listings { domains: [sample, &other].map(list::tests::parse).into(), skipped: Vec::new() };
+        let mut window = crate::theme::harness().build_ui_state(
+            |ui, (state, panel, asked): &mut (State<Listings>, Panel, Option<Change>)| {
+                let (_, change) = screen(ui, state, &mut false, panel);
+                *asked = change.or(asked.take());
+            },
+            (State::Loaded(listings), Panel::default(), None),
+        );
+        window.set_size(egui::vec2(1040.0, 680.0));
+        window.run();
+        window.get_by_label("hello@example.dev").click();
+        window.run();
+        window.get_by_label(ANOTHER).click();
+        window.run();
+        window.get_by_role(Role::TextInput).type_text("me@example.net");
+        window.run();
+        window.get_by_label(CHANGE).click();
+        window.run();
+        let (domain, address) = ("example.dev".into(), "hello@example.dev".into());
+        let expected = Change { domain, address, inbox: "me@example.net".into() };
+        assert_eq!(window.state().2, Some(expected));
+        // Where a refused rule can be changed is on its own domain too.
+        window.get_by_label("Close").click();
+        window.run();
+        window.get_by_label("bot@example.dev").click();
+        window.run();
+        window.get_by_label_contains("Cloudflare > example.dev > Email");
+    }
+
+    #[test]
+    fn a_domain_in_domains_json_is_changed_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let (url, requests, _) = serving(
+            routes("work@example.org")
+                .into_iter()
+                .map(|(request, answer)| (request, vec![Reply::Result(answer)]))
+                .collect(),
+        );
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let private = |name: &str, text: &str| {
+            let path = directory.0.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        let record = |zone: &str| json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": zone});
+        let domains = json!({"example.org": record(&"c".repeat(32)), "example.com": record(ZONE)});
+        let store = json!({"version": 1, "default": "example.org", "domains": domains});
+        private("domains.json", &store.to_string());
+        let env = private(".env", "CLOUDFLARE_API_TOKEN=synthetic-token\n");
+        let (domain, address) = ("example.com".into(), "hello@example.com".into());
+        let change = Change { domain, address, inbox: "work@example.org".into() };
+        let workers = Workers::default();
+        let path = env.clone();
+        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| run(ctx, path, change));
+        let crate::runner::Message::Ask(question) = crate::runner::tests::next(&operation) else {
+            panic!("the change did not ask")
+        };
+        assert_eq!(question.shown, ["hello@example.com: owner@example.net -> work@example.org"]);
+        question.answer(crate::runner::Answer::Yes);
+        let crate::runner::Message::Done(result, _) = crate::runner::tests::next(&operation) else {
+            panic!("the change asked again")
+        };
+        assert!(result.is_ok(), "{:?}", result.err().map(|error| describe(&error)));
+        let saved = |domain| Config::saved_in_split(env.clone(), domain).unwrap().get("DEST_EMAIL").to_string();
+        assert_eq!(saved("example.com"), "work@example.org");
+        assert_eq!(saved("example.org"), "owner@example.net", "the default domain is left alone");
+        let requests = requests.lock().unwrap();
+        let writes: Vec<_> = requests.iter().filter(|request| !request.starts_with("GET ")).collect();
+        assert_eq!(writes, [&format!("PUT /zones/{ZONE}/email/routing/rules/r1")]);
     }
 
     #[test]
@@ -831,7 +865,7 @@ mod tests {
 
     #[test]
     fn a_mouse_click_does_not_leave_the_focus_on_the_button_when_the_change_ends() {
-        let mut window = open(&[], "new@example.net");
+        let mut window = open("new@example.net");
         choose(&mut window, "hello@example.com", "new@example.net");
         press(&mut window, CHANGE);
         press(&mut window, "Yes");
@@ -840,8 +874,8 @@ mod tests {
     }
 
     #[test]
-    fn a_press_from_the_keyboard_gives_the_button_its_focus_back_when_the_change_ends() {
-        let mut window = open(&[], "new@example.net");
+    fn a_press_from_the_keyboard_keeps_the_focus_in_the_dialog_when_the_change_ends() {
+        let mut window = open("new@example.net");
         choose(&mut window, "hello@example.com", "new@example.net");
         window.get_by_label(CHANGE).focus();
         window.run();
@@ -849,7 +883,16 @@ mod tests {
         settle(&mut window);
         press(&mut window, "Yes");
         announced(&window, "hello@example.com now forwards to new@example.net (was owner@example.net)");
-        assert!(window.get_by_label(CHANGE).is_focused(), "a press from the keyboard gets the focus back");
+        assert!(window.get_by_label("Close").is_focused(), "nothing is left to change");
+        press(&mut window, "Close");
+        // One that was not made gives the button its focus back, to try again.
+        choose(&mut window, "hello@example.com", "work@example.org");
+        window.get_by_label(CHANGE).focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        settle(&mut window);
+        press(&mut window, "No");
+        assert!(window.get_by_label(CHANGE).is_focused());
     }
 
     #[test]
@@ -867,7 +910,7 @@ mod tests {
                 )),
             }],
         );
-        let mut window = open_answering(&[], "new@example.net", overrides);
+        let mut window = open_answering("new@example.net", overrides);
         choose(&mut window, "hello@example.com", "new@example.net");
         press(&mut window, CHANGE);
         press(&mut window, "Yes");
@@ -878,33 +921,68 @@ mod tests {
         assert_eq!(reload.accesskit_node().live(), Live::Polite, "the reload failure is read out");
         // The addresses on screen are the ones from before the change, and the typed inbox was used.
         window.get_by_label("owner@example.net (verified)");
-        assert_eq!(typed(&window), "", "a change that went through empties the field");
+        assert_eq!(window.query_all_by_role(Role::TextInput).count(), 0, "what was typed has been used");
     }
 
     #[test]
-    fn an_address_chosen_from_the_keyboard_closes_the_list() {
-        let mut window = open(&[], "new@example.net");
-        for key in [egui::Key::Space, egui::Key::Enter] {
-            window.get_by_role(Role::ComboBox).focus();
-            window.run();
-            window.key_press(egui::Key::Space);
-            window.run();
-            window.get_by_role_and_label(Role::Button, "hello@example.com").focus();
+    fn an_address_opens_from_the_keyboard_and_gets_the_focus_back_when_the_dialog_closes() {
+        let mut window = open("new@example.net");
+        for (key, close) in [(egui::Key::Space, egui::Key::Escape), (egui::Key::Enter, egui::Key::Enter)] {
+            window.get_by_label("hello@example.com").focus();
             window.run();
             window.key_press(key);
             window.run();
-            assert_eq!(window.state().panel.chosen.as_deref(), Some("hello@example.com"));
-            let entries = window.query_all_by_role_and_label(Role::Button, "hello@example.com").count();
-            assert_eq!(entries, 0, "{key:?} must close the list");
-            assert!(window.get_by_role(Role::ComboBox).is_focused(), "{key:?}: the keyboard goes back to the field");
+            assert!(window.get_by_label("owner@example.net (now)").is_focused(), "{key:?}: on the inbox picked now");
+            if close == egui::Key::Enter {
+                window.get_by_label("Close").focus();
+                window.run();
+            }
+            window.key_press(close);
+            window.run();
+            assert_eq!(window.query_all_by_label("Close").count(), 0, "{close:?} must close the dialog");
+            assert!(
+                window.get_by_label("hello@example.com").is_focused(),
+                "{key:?}: the keyboard goes back to the row"
+            );
         }
+    }
+
+    #[test]
+    fn a_click_anywhere_on_the_row_of_an_address_opens_it() {
+        let mut window = open("new@example.net");
+        window.get_by_label("owner@example.net (verified)").click();
+        window.run();
+        window.get_by_label("Forward hello@example.com to");
+        press(&mut window, "Close");
+        // It opens fresh the next time, without what was typed or the outcome of the last change.
+        choose(&mut window, "hello@example.com", "not an inbox");
+        press(&mut window, CHANGE);
+        window.get_by_label_contains("Not changed");
+        press(&mut window, "Close");
+        choose(&mut window, "hello@example.com", "");
+        assert_eq!(window.query_all_by_role(Role::TextInput).count(), 0);
+        assert_eq!(window.query_all_by_label_contains("Not changed").count(), 0);
+    }
+
+    #[test]
+    fn the_dialog_stays_open_while_a_change_is_in_progress() {
+        let mut window = open("new@example.net");
+        choose(&mut window, "hello@example.com", "new@example.net");
+        press(&mut window, CHANGE);
+        assert!(window.get_by_label("Close").accesskit_node().is_disabled());
+        // Escape answers the question, and does not close the dialog that says how the change ended.
+        window.key_press(egui::Key::Escape);
+        settle(&mut window);
+        window.get_by_label_contains("Not changed: cancelled");
+        press(&mut window, "Close");
+        assert_eq!(window.query_all_by_label("Close").count(), 0);
     }
 
     #[test]
     fn a_write_that_got_no_clear_answer_is_not_called_unchanged() {
         let put = format!("PUT /zones/{ZONE}/email/routing/rules/r1");
         let failed = Reply::Status(502, json!({"success": false, "errors": [{"code": 1, "message": "bad gateway"}]}));
-        let mut window = open_answering(&[], "new@example.net", HashMap::from([(put, vec![failed])]));
+        let mut window = open_answering("new@example.net", HashMap::from([(put, vec![failed])]));
         choose(&mut window, "hello@example.com", "new@example.net");
         press(&mut window, CHANGE);
         press(&mut window, "Yes");
@@ -923,12 +1001,12 @@ mod tests {
             target: "drop".into(),
             enabled: true,
         };
-        listing.rows = (0..60).map(row).collect();
+        listing.rows.extend((0..60).map(row));
         let mut window = crate::theme::harness().build_ui_state(
-            |ui, (state, panel): &mut (State<Listing>, Panel)| {
+            |ui, (state, panel): &mut (State<Listings>, Panel)| {
                 screen(ui, state, &mut false, panel);
             },
-            (State::Loaded(listing), Panel::default()),
+            (State::Loaded(listing.into()), Panel::default()),
         );
         window.set_size(egui::vec2(640.0, 420.0));
         window.run();
@@ -939,16 +1017,16 @@ mod tests {
             "the list must not fit"
         );
         // Choose an address, so the inbox field exists, and give it the focus.
-        window.get_by_role(Role::ComboBox).click();
+        window.get_by_label("hello@example.com").click();
         window.run();
-        window.get_by_role_and_label(Role::Button, "hello@example.com").click();
+        window.get_by_label(ANOTHER).click();
         window.run();
         window.get_by_role(Role::TextInput).focus();
         window.run();
         // Type an inbox, so the keys must move its text cursor and leave the text intact.
         window.get_by_role(Role::TextInput).type_text("owner@example");
         window.run();
-        let value = |window: &Harness<'_, (State<Listing>, Panel)>| {
+        let value = |window: &Harness<'_, (State<Listings>, Panel)>| {
             window.get_by_role(Role::TextInput).accesskit_node().value().unwrap_or_default().to_string()
         };
         let text = value(&window);
@@ -966,75 +1044,35 @@ mod tests {
             );
             assert_eq!(value(&window), text, "{key:?} must leave the typed inbox intact");
         }
-        // Once no field has the focus the same key does scroll, so the guard is what stops it.
+        // Once the dialog is closed the same key does scroll, so the guard is what stops it.
         window.key_press(egui::Key::Escape);
         window.run();
         window.key_press(egui::Key::PageDown);
         window.run();
         assert!(
             window.get_by_label("a0.with.a.long.address@example.com").rect().top() < start.top(),
-            "Page Down must scroll the table once no field has the focus"
+            "Page Down must scroll the table once the dialog is closed"
         );
     }
 
     #[test]
-    fn a_narrow_window_stacks_the_panel_under_the_table_and_keeps_its_controls_reachable() {
-        let listing = list::tests::parse(list::tests::SAMPLE);
-        let mut window = crate::theme::harness().build_ui_state(
-            |ui, (state, panel): &mut (State<Listing>, Panel)| {
-                screen(ui, state, &mut false, panel);
-            },
-            (State::Loaded(listing), Panel::default()),
-        );
-        let heading = "Change where an address forwards";
-        // Wide: the panel sits beside the table, its heading above the first row.
-        window.set_size(egui::vec2(720.0, 420.0));
-        window.run();
-        let row = window.get_by_label("hello@example.com").rect();
-        assert!(window.get_by_label(heading).rect().top() < row.top(), "wide: the panel is beside the table");
-        // Narrow: the panel stacks under the table, so the table keeps the whole width.
-        window.set_size(egui::vec2(500.0, 800.0));
-        window.run();
-        let row = window.get_by_label("hello@example.com").rect();
-        assert!(window.get_by_label(heading).rect().top() > row.top(), "narrow: the panel must stack under the table");
-        let status = window.get_by_label("Status").rect();
-        assert!(status.right() <= 500.0, "the Status column must stay in the window: {status:?}");
-        // Narrower still, the columns overflow the table, and the keyboard still reaches every header.
-        window.set_size(egui::vec2(360.0, 800.0));
-        window.run();
-        // The panel's combo shares the "Address" label with the first column header, so each header
-        // is read inside the Addresses table, where its label is unique.
-        let header = |window: &Harness<'_, (State<Listing>, Panel)>, text: &str| {
+    fn the_table_fills_the_window_and_the_dialog_fits_the_smallest_one() {
+        let mut window = open("new@example.net");
+        let table = |window: &Harness<'_, Window>, text: &str| {
             window.get_by_role_and_label(Role::Table, "Addresses").get_by_label(text).rect()
         };
-        let in_view = |rect: egui::Rect| rect.left() >= 8.0 && rect.right() <= 352.0;
-        let first = header(&window, "Address");
-        assert!(in_view(first), "the Address column header must start in view: {first:?}");
-        let status = header(&window, "Status");
-        assert!(!in_view(status), "at 360pt the table must be too narrow for every column: {status:?}");
-        window.key_press(egui::Key::ArrowRight);
+        // The columns spread over a wide window, and stay in a narrow one.
+        window.set_size(egui::vec2(800.0, 420.0));
         window.run();
-        for text in ["Forwards to", "Status"] {
-            let rect = header(&window, text);
-            assert!(in_view(rect), "Right must bring the {text} column header into view: {rect:?}");
+        assert!(table(&window, "Status").left() > 560.0, "{:?}", table(&window, "Status"));
+        window.set_size(egui::vec2(500.0, 420.0));
+        window.run();
+        assert!(table(&window, "Status").right() <= 500.0, "{:?}", table(&window, "Status"));
+        choose(&mut window, "hello@example.com", "");
+        for text in ["Forward hello@example.com to", CHANGE, "Close"] {
+            let rect = window.get_by_label(text).rect();
+            let inside = rect.left() >= 0.0 && rect.right() <= 500.0 && rect.top() >= 0.0 && rect.bottom() <= 420.0;
+            assert!(inside, "{text} is out of the window: {rect:?}");
         }
-        window.key_press(egui::Key::ArrowLeft);
-        window.run();
-        let back = header(&window, "Address");
-        assert_eq!(back.left(), first.left(), "Left must scroll back to the first column");
-        assert!(in_view(back), "Left must bring the Address column header back into view: {back:?}");
-        // Back to the narrow width, where the panel's controls stay reachable by keyboard.
-        window.set_size(egui::vec2(500.0, 800.0));
-        window.run();
-        // The panel's controls stay reachable by keyboard at the narrow width.
-        window.get_by_role(Role::ComboBox).click();
-        window.run();
-        window.get_by_role_and_label(Role::Button, "hello@example.com").click();
-        window.run();
-        window.get_by_role(Role::TextInput).focus();
-        window.run();
-        window.key_press(egui::Key::Tab);
-        window.run();
-        assert!(window.get_by_label(CHANGE).is_focused(), "Tab must reach the panel's buttons at a narrow width");
     }
 }

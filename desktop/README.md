@@ -1,11 +1,14 @@
 # cmail desktop trial
 
 A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with eight screens.
-**Addresses** shows what `cmail list` reports for the domain in your config: each
-address, where it forwards and whether it is enabled. A panel beside the list shows
-where the chosen address forwards, whether each inbox is verified, and the inboxes
-saved for it. It changes the address to a typed inbox, saves an inbox, or switches
-to a saved one, as `cmail forward` does. **Inboxes** shows the
+**Addresses** shows, in one table, what `cmail list` reports for every domain
+`cmail domains list` shows: each address, where it forwards and whether it is enabled.
+A domain that cannot be loaded is named below the table with the reason, and the
+others still show. A click on an address opens a dialog that shows
+every inbox registered in the domain's Cloudflare account, with the one it forwards to
+now picked. Pick another, or type one, and **Forward to this inbox** changes it with the
+settings and token of the address's own domain, as `cmail forward --destination` does.
+Saving inboxes to switch between is for a terminal only. **Inboxes** shows the
 destination inboxes of every domain `cmail domains list` shows, grouped by the
 Cloudflare account that owns the domain (one verification covers every domain in
 that account), with each inbox's state and the addresses that forward to it.
@@ -47,15 +50,14 @@ The app links the cmail core (the `cmail` library crate) and loads every screen 
 own process. It uses only its configuration files, the one given and the domain
 files in `domains/` beside it: settings exported in the
 environment, such as `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG` or
-`ENV_FILE`, are ignored. The sidebar names the file and says which tokens it
-sets, never their values. Every core operation runs on a worker thread; when it asks
+`ENV_FILE`, are ignored. The sidebar shows the app's version, names the file and
+says which tokens it sets, never their values. Every core operation runs on a worker thread; when it asks
 something, the window shows a dialog with what the change replaces and the question,
-and No, Escape or closing the window answers no. Saving an inbox asks first too,
-although `cmail forward --save` does not, so a closing window waits for a save that
-was approved. An inbox Cloudflare does not know is registered only after a yes,
-which sends Cloudflare's verification email; the panel then says to click its link
+and No, Escape or closing the window answers no. A closing window waits for a
+change that was approved. An inbox Cloudflare does not know is registered only after a yes,
+which sends Cloudflare's verification email; the dialog then says to click its link
 and try again. An inbox that is registered but not verified changes nothing, and the
-panel says how to verify it. The catch-all is shown but not changed. The crate has its own
+dialog says how to verify it. The catch-all is shown but not changed. The crate has its own
 `Cargo.lock` and is not part of the CLI crate; the CLI's dependencies, minimum Rust
 version and static Linux builds do not change.
 
@@ -77,7 +79,7 @@ Mono. All three are under the SIL Open Font License and built into the app
 drawn from [`assets/icon`](assets/icon) and [`assets/logo`](../assets/logo); the macOS bundles use
 [`cmail.icns`](../src/commands/cmail.icns), made from the same files. The
 window opens at 1040×680 and can be made as small as 720×420: under 900 points wide
-the sidebar narrows, and in a narrow window the Addresses panel moves below the table.
+the sidebar narrows.
 
 ## Run it
 
@@ -88,7 +90,7 @@ cargo run --manifest-path desktop/Cargo.toml
 ```
 
 This uses your default config file. Loading makes read-only Cloudflare requests; the
-Addresses panel writes only after you answer yes, and the Settings screen changes the
+Addresses screen writes only after you answer yes, and the Settings screen changes the
 file only after you answer Yes. The Sending screen reads public DNS for the
 domain's `_dmarc` record, onboards it only after you answer yes, and sends a test
 message when you press its button. Add
@@ -176,8 +178,7 @@ xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py    # Linux
 `cargo test` includes the parity tests in [`src/parity.rs`](src/parity.rs) (#90). Each
 takes one action through the app's own code and through the `cmail` built at the
 repository root, each against its own loopback Cloudflare with a copy of the same
-configuration file: changing where an address forwards, switching to a saved inbox,
-saving an inbox, saving a setting, the Setup screen's Preview against
+configuration file: changing where an address forwards, saving a setting, the Setup screen's Preview against
 `cmail setup --dry-run` (only reads, and the file is left as it was), and its setup
 run against `cmail setup` on a file that holds the token (the same rule created).
 Both must send the same writes, with the same bodies and in the same order, ask the
@@ -238,7 +239,7 @@ it on Linux.
 | Every address, destination and status is readable text | Same | Yes, `AXStaticText` | Yes, `label` |
 | Reload is a named button | Same | Yes, `AXButton` | Yes, `button` |
 | The window has a name | Same | Yes, `cmail` | Yes, a `frame` named `cmail` |
-| The domain is a heading | Same | Yes, role `Heading`, the name AccessKit gives it | Yes, `heading` |
+| The domain, or `Addresses` with several domains, is a heading | Same | Yes, role `Heading`, the name AccessKit gives it | Yes, `heading` |
 | The addresses are a table with rows and columns | Same | Yes, `AXTable` `Addresses` of `AXRow` and `AXCell` | Yes, `table` `Addresses` of `table row`, `column header` and `table cell` |
 | A finished or failed load is announced | The heading and the count or error are polite live regions that keep their place (`cargo test`) | Set; AccessKit turns a change into an announcement | Set; same |
 | VoiceOver or Orca reads the window well | A person listening | **Not verified** | **Not verified** |
@@ -250,8 +251,8 @@ window for the app while the window is off screen.
 What this means for the decision on egui (#76): `egui::Grid`, used here, adds no
 table information, so the window adds the table, row and cell roles and the
 heading, live regions and window name itself (#106). A full app would do the
-same. The addresses are not keyboard stops; Reload and the panel's controls are,
-and Reload keeps the focus through a reload started from the keyboard. Page Up, Page Down, Home and
+same. Reload and each address are keyboard stops: Space or Return on an address opens
+its dialog, and the address gets the focus back when the dialog closes. Reload keeps the focus through a reload started from the keyboard. Page Up, Page Down, Home and
 End scroll the list; Left and Right scroll it sideways when the window is too
 narrow or zoomed in for every column, except while a field is being typed in.
 
@@ -373,7 +374,7 @@ starts; they were found by adding them one at a time to containers without any:
 Open; Luong decides. What there is to judge by:
 
 - **Look:** the window on macOS, with made-up addresses.
-  ![The window: a sidebar of screens beside the addresses of example.com in black on white, with a panel to change where an address forwards](trial-window.png)
+  ![The window: a sidebar of screens beside a table of the addresses of example.com in black on white](trial-window.png)
 - **Install:** [time](#install-time), [disk space](#what-takes-the-space), [macOS](#does-macos-warn-about-or-block-it) and
   [Linux libraries](#linux-libraries) above.
 - **Screen readers:** [the text, a heading, a table and announcements are exposed](#screen-reader-support-checked-2026-12-17),

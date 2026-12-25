@@ -6,6 +6,19 @@
   app's window, of the `cmail.app` launcher and of the Homebrew app bundle, and it
   heads the README and every page of the website, which also has a favicon. Run `cmail app --install-launcher` again to give an existing
   launcher the icon.
+- The app's Addresses screen lists the addresses of every configured domain in one
+  table, not only those of the default file's domain, and changes each one with the
+  settings of its own domain. A domain that cannot be loaded is named below the table
+  with the reason.
+- The Addresses table takes the whole width of the window. A click on an address, or
+  Space or Return on it, opens a dialog to change where it forwards, in place of the
+  panel that was always beside the table. The dialog lists every inbox registered in
+  the domain's Cloudflare account to pick from, with one button, in place of typing an
+  inbox and choosing between Change, Save and Switch. Saved inboxes stay in
+  `cmail forward`. A change no longer warns that DEST_EMAIL stays because other
+  addresses forward elsewhere; `cmail forward` still does.
+- The app's sidebar shows the logo before the name, and below the screens the version
+  that is running.
 
 ## v0.9.0-beta.1 — 2026-12-24
 
