@@ -8,15 +8,14 @@
 //! table but not changed.
 
 use crate::list::{self, Forwarding, Listing, Listings};
-use crate::runner::{describe, describe_with, FileWords, Operation, Workers};
+use crate::runner::{describe, describe_with, DomainWords, Operation, Workers};
+use crate::site::{Home, Site};
 use crate::State;
-use cmail::config::{self, Place, Source};
 use cmail::context::Context;
 use cmail::error::{Error, Result};
-use cmail::forward::{quoted, Action, Forward, Request};
+use cmail::forward::{Action, Forward, Request};
 use eframe::egui;
 use egui::accesskit::Live;
-use std::path::{Path, PathBuf};
 
 /// The dialog's button. A next step names it too.
 pub const CHANGE: &str = "Forward to this inbox";
@@ -80,8 +79,8 @@ pub struct Panel {
     /// The change in progress. Its value is how the change ended, with the addresses loaded again
     /// after it, and whether a write was sent whose outcome is unknown.
     running: Option<Operation<(Result<Result<Listings>>, bool)>>,
-    /// The app's file and the domain of the last change, to word why it was refused.
-    changing: (PathBuf, String),
+    /// The domain of the last change, and whether the Settings screen edits it, to word why it was refused.
+    changing: Option<(Site, bool)>,
     /// Whether the button had the keyboard focus when it was pressed. Only a press from the
     /// keyboard gets the focus back when the change ends, as Reload does; a mouse click leaves no
     /// focus ring the user did not cause.
@@ -93,13 +92,16 @@ pub struct Panel {
 
 impl Panel {
     /// Start `change`, unless one is in progress: the panel runs one change at a time.
-    pub fn start(&mut self, workers: &Workers, window: &egui::Context, path: PathBuf, change: Change) {
+    pub fn start(&mut self, workers: &Workers, window: &egui::Context, home: &Home, change: Change) {
         if self.running.is_none() {
             // The last outcome goes, so a screen reader does not read it out again with the new question.
             self.outcome = None;
-            self.changing = (path.clone(), change.domain.clone());
+            let site = home.site_of(&change.domain);
+            let on_settings = home.site().is_ok_and(|shown| shown == site);
+            self.changing = Some((site, on_settings));
+            let home = home.clone();
             self.running = Some(Operation::start(workers, window, move |ctx| {
-                let ended = run(ctx, path, change);
+                let ended = run(ctx, &home, change);
                 Ok((ended, ctx.trail().outcome_unknown()))
             }));
         }
@@ -126,8 +128,10 @@ impl Panel {
                     _ if unknown => ("Outcome unknown", Outcome::Failed, true),
                     _ => ("Not changed", Outcome::Failed, false),
                 };
-                let (path, domain) = &self.changing;
-                let why = refusal(path, domain, &error);
+                let why = match &self.changing {
+                    Some((site, false)) => describe_with(&error, &DomainWords(site)),
+                    _ => describe(&error),
+                };
                 let lines = std::iter::once(format!("{cue}: {why}")).chain(lines).collect();
                 (outcome(lines), None, changed)
             }
@@ -345,45 +349,15 @@ pub fn screen(
     (reload, panel.dialog(ui.ctx(), state))
 }
 
-/// Where the settings of `domain` are, with `path` as the app's file: that file, the domain's own file beside
-/// it, or its record in `domains.json`.
-fn source(path: &Path, domain: &str) -> Source {
-    Source { path: config::home_path_in(path, domain), domain: Some(domain.to_string()) }
-}
-
 /// Make `change` as `cmail forward` makes it, with the settings of its domain, then load the addresses of
-/// every domain again from the app's file at `path`. An error when nothing was changed, or when the user must
-/// act first.
-pub(crate) fn run(ctx: &Context<'_>, path: PathBuf, change: Change) -> Result<Result<Listings>> {
+/// every domain of `home` again. An error when nothing was changed, or when the user must act first.
+pub(crate) fn run(ctx: &Context<'_>, home: &Home, change: Change) -> Result<Result<Listings>> {
     let Change { domain, address, inbox } = change;
-    let source = source(&path, &domain);
-    let place = source.place()?;
-    let mut cmail = program(&source.path);
-    if matches!(place, Place::Split { .. }) {
-        cmail += &format!(" --domain {domain}"); // the file alone does not say which domain
-    }
+    let site = home.site_of(&domain);
+    let cmail = site.program().to_string();
     let request = Request { address, domain: None, action: Action::Destination(inbox), cmail };
-    Forward::load(source, request)?.run_in(ctx)?;
-    Ok(list::load(ctx, path))
-}
-
-/// An error of a change on `domain`, as the panel shows it. The Settings screen edits only the app's file at
-/// `path`, so for a domain with its settings elsewhere it names the file that has them.
-fn refusal(path: &Path, domain: &str, error: &Error) -> String {
-    match source(path, domain).place() {
-        Ok(place) if place.settings_path() != path => {
-            describe_with(error, &FileWords::of(&place.settings_path(), place.path()))
-        }
-        _ => describe(error),
-    }
-}
-
-/// How the core's messages name cmail: run on this file, so a command they give works in a terminal.
-pub(crate) fn program(path: &Path) -> String {
-    if path == config::default_path() {
-        return "cmail".into();
-    }
-    format!("cmail --config {}", quoted(&path.display().to_string()))
+    Forward::load(site.source(), request)?.run_in(ctx)?;
+    Ok(list::load(ctx, home))
 }
 
 #[cfg(test)]
@@ -399,6 +373,7 @@ mod tests {
     };
     use serde_json::{json, Value};
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -465,7 +440,7 @@ mod tests {
             "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\n\
              CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n"
         ));
-        let listing = list::load(&Context::new(&Silent), path.clone()).unwrap();
+        let listing = list::load(&Context::new(&Silent), &path.clone().into()).unwrap();
         requests.lock().unwrap().clear();
         let window = Window {
             state: State::Loaded(listing),
@@ -484,7 +459,7 @@ mod tests {
                 }
                 let (_, change) = screen(ui, &window.state, &mut false, &mut window.panel);
                 if let Some(change) = change {
-                    window.panel.start(&window.workers, ui.ctx(), window.path.clone(), change);
+                    window.panel.start(&window.workers, ui.ctx(), &window.path.clone().into(), change);
                 }
                 let answer = match window.dialog.front_mut() {
                     Some((question, typed)) => crate::dialog(ui.ctx(), question, typed),
@@ -837,7 +812,8 @@ mod tests {
         let change = Change { domain, address, inbox: "work@example.org".into() };
         let workers = Workers::default();
         let path = env.clone();
-        let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| run(ctx, path, change));
+        let operation =
+            Operation::start(&workers, &egui::Context::default(), move |ctx| run(ctx, &path.into(), change));
         let crate::runner::Message::Ask(question) = crate::runner::tests::next(&operation) else {
             panic!("the change did not ask")
         };
@@ -853,14 +829,6 @@ mod tests {
         let requests = requests.lock().unwrap();
         let writes: Vec<_> = requests.iter().filter(|request| !request.starts_with("GET ")).collect();
         assert_eq!(writes, [&format!("PUT /zones/{ZONE}/email/routing/rules/r1")]);
-    }
-
-    #[test]
-    fn hints_name_cmail_with_the_file_unless_it_is_the_default() {
-        let _environment = environment();
-        assert_eq!(program(&config::default_path()), "cmail");
-        let path = Path::new("/home/me/Zoë's \"mail\"/<b>.env");
-        assert_eq!(program(path), r#"cmail --config '/home/me/Zoë'\''s "mail"/<b>.env'"#);
     }
 
     #[test]

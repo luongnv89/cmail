@@ -1,18 +1,18 @@
 //! The data behind the window: the addresses `cmail list` reports for every configured domain, and
 //! the inboxes each can forward to, loaded in this process.
 //!
-//! Only the configuration file counts: exported settings are dropped when the app starts, and
-//! [`Config::saved`] ignores the environment too.
+//! Only what is saved counts: exported settings are dropped when the app starts, and [`Entry::config`] ignores the
+//! environment too.
 
 use crate::runner::{describe_for, sentence_for, with_hints};
+use crate::site::Home;
 use cmail::cloudflare::{destination_state, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
-use cmail::domains::{self, Entry, State as FileState};
+use cmail::domains::{Entry, State as FileState};
 use cmail::error::{config_error, die, Input, Problem, Result, Step};
 use cmail::style::count;
 use serde_json::Value;
-use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -92,15 +92,15 @@ impl Listings {
     }
 }
 
-/// Every address of every configured domain, from Cloudflare: the configuration file at `path` and the
-/// domains beside it. A domain that cannot be loaded is named with the reason, and the others still show;
+/// Every address of every domain configured at `home`, from Cloudflare. A domain that cannot be loaded is named with the reason, and the others still show;
 /// it is an error when none can be.
-pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Listings> {
-    let mut entries = domains::list(&path)?;
+pub fn load(ctx: &Context<'_>, home: &Home) -> Result<Listings> {
+    let mut entries = home.entries()?;
     entries.retain(|entry| entry.state != FileState::Unused);
     if entries.iter().all(|entry| entry.default) {
         // At most the default domain: what is wrong with it is what is wrong with the screen.
-        return Ok(Listings { domains: vec![one(ctx, &Config::saved(path)?)?], skipped: Vec::new() });
+        let config = entries.first().map_or_else(|| home.site()?.config(), Entry::config)?;
+        return Ok(Listings { domains: vec![one(ctx, &config)?], skipped: Vec::new() });
     }
     let (mut listings, mut reasons) = (Listings::default(), Vec::new());
     for entry in &entries {
@@ -242,9 +242,11 @@ pub mod tests {
     use crate::drop_exported_settings;
     use crate::runner::describe;
     use crate::runner::tests::{recording, ACCOUNT};
+    use crate::site::tests::split;
     use crate::tests::{environment, Silent, TempDir};
     use serde_json::json;
     use std::collections::HashMap;
+    use std::path::PathBuf;
 
     /// What `cmail list --format json` puts in `data`. The `changeable` verdicts match what the
     /// core computes for these shapes: a worker action, two destinations and no address are refused.
@@ -409,7 +411,7 @@ pub mod tests {
             // The app's file is for this domain and is used instead: it is neither listed twice nor a failure.
             ("example.com", settings("example.com", 'd')),
         ];
-        let listings = load(&Context::new(&Silent), files(&directory, &own)).unwrap();
+        let listings = load(&Context::new(&Silent), &files(&directory, &own).into()).unwrap();
         let shown: Vec<_> =
             listings.addresses().map(|(listing, f)| (listing.domain.as_str(), f.address.as_str())).collect();
         assert_eq!(shown, [("example.com", "hello@example.com"), ("example.org", "hello@example.org")]);
@@ -434,7 +436,7 @@ pub mod tests {
         std::env::set_var("CMAIL_CF_API", url);
         let directory = TempDir::new();
         let path = files(&directory, &[("example.org", settings("example.org", 'c'))]);
-        let error = describe(&load(&Context::new(&Silent), path).unwrap_err());
+        let error = describe(&load(&Context::new(&Silent), &path.into()).unwrap_err());
         let lines: Vec<_> = error.lines().collect();
         assert_eq!(lines.len(), 2, "{error}");
         assert!(lines[0].starts_with("example.com: ") && lines[1].starts_with("example.org: "), "{error}");
@@ -449,7 +451,7 @@ pub mod tests {
         for text in ["", "DOMAIN=example.com\n", "CLOUDFLARE_API_TOKEN=synthetic-token\n"] {
             let path = directory.config(text);
             let prompts = crate::tests::Silent;
-            let error = load(&Context::new(&prompts), path).unwrap_err();
+            let error = load(&Context::new(&prompts), &path.into()).unwrap_err();
             assert_eq!(
                 crate::runner::describe(&error),
                 "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first",
@@ -458,6 +460,29 @@ pub mod tests {
             assert_eq!(error.code(), 3);
         }
         crate::drop_exported_settings();
+    }
+
+    /// One domain in `domains.json` is what one file was: the screen is about it, also for what is wrong with it.
+    #[test]
+    fn the_only_domain_in_domains_json_is_listed_as_the_one_of_a_file() {
+        let _environment = environment();
+        drop_exported_settings();
+        let (url, _, _) = recording(zone("example.com", 'a').into_iter().collect());
+        std::env::set_var("CMAIL_CF_API", url);
+        std::env::set_var("DOMAIN", "exported.example");
+        let directory = TempDir::new();
+        let record = json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": "a".repeat(32)});
+        let store = json!({"version": 1, "domains": {"example.com": record}});
+        let env = split(&directory, "CLOUDFLARE_API_TOKEN=synthetic-token\n", &store);
+        let listings = load(&Context::new(&Silent), &env.clone().into()).unwrap();
+        assert_eq!((listings.title(), listings.summary()), ("example.com".into(), "1 address, 1 enabled".into()));
+
+        std::fs::write(&env, "").unwrap();
+        let error = describe(&load(&Context::new(&Silent), &env.into()).unwrap_err());
+        assert_eq!(
+            error,
+            "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
+        );
     }
 
     #[test]

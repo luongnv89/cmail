@@ -5,9 +5,9 @@
 //! and tests as `cmail sending enable` and `cmail notify` do, and the steps of `cmail send-as` as a
 //! checklist.
 //!
-//! It links the cmail core and uses only its configuration file and the domain files beside it.
-//! Every core operation runs
-//! through [`runner`], whose dialogs show what a change does and ask first.
+//! It links the cmail core and uses only its configuration files: [`site`] says which domain a screen is for and where
+//! the settings of that domain are. Every core operation runs through [`runner`], whose dialogs show what a change
+//! does and ask first.
 
 mod addresses;
 mod domains;
@@ -23,6 +23,7 @@ mod send_as;
 mod sending;
 mod settings;
 mod setup;
+mod site;
 mod startup;
 mod theme;
 
@@ -35,6 +36,7 @@ use inboxes::Inboxes;
 use list::Listings;
 use runner::{Answer, Kind, Message, Operation, Question, Workers};
 use settings::Settings;
+use site::{Home, Site};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -178,7 +180,9 @@ type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
 pub type Dialogs = VecDeque<(Question, String)>;
 
 struct App {
-    config: PathBuf,
+    /// What the app was opened on, with every configured domain. [`App::site`] is the one that the screens for one
+    /// domain show.
+    home: Home,
     header: Header,
     screen: Screen,
     state: State<Listings>,
@@ -225,17 +229,11 @@ struct App {
 }
 
 impl App {
-    fn new(
-        ctx: &egui::Context,
-        config: PathBuf,
-        workers: Workers,
-        screenshot: Option<PathBuf>,
-        outcome: Outcome,
-    ) -> App {
+    fn new(ctx: &egui::Context, home: Home, workers: Workers, screenshot: Option<PathBuf>, outcome: Outcome) -> App {
         theme::install(ctx);
         let mut app = App {
-            header: Header::read(&config),
-            config,
+            header: Header::read(&home),
+            home,
             screen: Screen::Addresses,
             state: State::Loading,
             loading: None,
@@ -266,59 +264,65 @@ impl App {
         app
     }
 
+    /// The domain that the screens for one domain show: the default one. An error when there is none to choose.
+    fn site(&self) -> cmail::error::Result<Site> {
+        self.home.site()
+    }
+
     /// Load in the background, so the window stays responsive while Cloudflare answers.
     fn load(&mut self, ctx: &egui::Context) {
-        let path = self.config.clone();
-        self.header = Header::read(&path);
+        let home = self.home.clone();
+        self.header = Header::read(&home);
         self.state = State::Loading;
-        self.loading = Some(Operation::start(&self.workers, ctx, move |run| list::load(run, path)));
+        self.loading = Some(Operation::start(&self.workers, ctx, move |run| list::load(run, &home)));
     }
 
     fn load_inboxes(&mut self, ctx: &egui::Context) {
-        let path = self.config.clone();
-        self.header = Header::read(&path);
+        let home = self.home.clone();
+        self.header = Header::read(&home);
         self.inboxes = Some(State::Loading);
-        self.loading_inboxes = Some(Operation::start(&self.workers, ctx, move |run| inboxes::load(run, path)));
+        self.loading_inboxes = Some(Operation::start(&self.workers, ctx, move |run| inboxes::load(run, &home)));
     }
 
     fn load_domains(&mut self, ctx: &egui::Context) {
-        let path = self.config.clone();
-        self.header = Header::read(&path);
+        let home = self.home.clone();
+        self.header = Header::read(&home);
         self.domains = Some(State::Loading);
-        self.loading_domains = Some(Operation::start(&self.workers, ctx, move |run| domains::load(run, path)));
+        self.loading_domains = Some(Operation::start(&self.workers, ctx, move |run| domains::load(run, &home)));
     }
 
     fn load_health(&mut self, ctx: &egui::Context) {
-        let (path, offline) = (self.config.clone(), self.offline.on);
-        self.header = Header::read(&path);
+        let (site, offline) = (self.site(), self.offline.on);
+        self.header = Header::read(&self.home);
         self.health = Some(State::Loading);
-        self.loading_health = Some(Operation::start(&self.workers, ctx, move |run| health::load(run, path, offline)));
+        self.loading_health = Some(Operation::start(&self.workers, ctx, move |run| health::load(run, &site?, offline)));
     }
 
     fn load_settings(&mut self, ctx: &egui::Context) {
-        let path = self.config.clone();
-        self.header = Header::read(&path);
+        let site = self.home.site_if_any();
+        self.header = Header::read(&self.home);
         self.settings = Some(State::Loading);
-        self.loading_settings = Some(Operation::start(&self.workers, ctx, move |_| settings::load(&path)));
+        self.loading_settings = Some(Operation::start(&self.workers, ctx, move |_| settings::load(site)));
     }
 
     fn load_send_as(&mut self, ctx: &egui::Context) {
-        let path = self.config.clone();
-        self.header = Header::read(&path);
+        let site = self.site();
+        self.header = Header::read(&self.home);
         self.send_as = Some(State::Loading);
-        self.loading_send_as = Some(Operation::start(&self.workers, ctx, move |_| send_as::load(&path)));
+        self.loading_send_as = Some(Operation::start(&self.workers, ctx, move |_| send_as::load(&site?)));
     }
 
     /// Start the change the Settings screen asked for. It asks first, and the screen keeps showing
-    /// the settings until it ends.
+    /// the settings until it ends. A setting is saved for the domain whose settings are on screen.
     fn change_settings(&mut self, ctx: &egui::Context, action: settings::Action) {
-        let path = self.config.clone();
+        let Some(State::Loaded(settings)) = &self.settings else { return };
+        let (site, home) = (settings.site.clone(), self.home.clone());
         self.loading_settings = Some(match action {
             settings::Action::Save { key, value } => {
-                Operation::start(&self.workers, ctx, move |run| settings::save(run, path, key, value))
+                Operation::start(&self.workers, ctx, move |run| settings::save(run, site, key, value))
             }
             settings::Action::Import(sources) => {
-                Operation::start(&self.workers, ctx, move |run| settings::import(run, path, sources))
+                Operation::start(&self.workers, ctx, move |run| settings::import(run, &home, sources))
             }
         });
     }
@@ -331,7 +335,7 @@ impl App {
         if self.loading.is_none() && !self.panel.busy() {
             self.load(ctx);
         }
-        self.header = Header::read(&self.config);
+        self.header = Header::read(&self.home);
         if self.loading_settings.is_none() {
             self.settings = None;
         }
@@ -387,7 +391,7 @@ impl App {
             Some(State::Loaded(overview)) => Some(overview),
             _ => None,
         };
-        self.recheck.update(&self.workers, ctx, &self.config, overview);
+        self.recheck.update(&self.workers, ctx, &self.home, overview);
     }
 
     /// Whether the screen on show is loading.
@@ -482,7 +486,7 @@ impl eframe::App for App {
         self.sending.finished(&mut self.dialog);
         self.recheck_domains(ctx);
         if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
-            self.header = Header::read(&self.config);
+            self.header = Header::read(&self.home);
             if let Ok(settings) = &answer {
                 self.form.finished(settings);
             }
@@ -559,7 +563,7 @@ impl eframe::App for App {
                     Screen::Addresses => {
                         let (reload, change) = addresses::screen(ui, &self.state, refocus, &mut self.panel);
                         if let Some(change) = change {
-                            self.panel.start(&self.workers, ui.ctx(), self.config.clone(), change);
+                            self.panel.start(&self.workers, ui.ctx(), &self.home, change);
                         }
                         reload
                     }
@@ -576,12 +580,12 @@ impl eframe::App for App {
                         reload
                     }
                     Screen::Setup => {
-                        if let Some(action) = setup::view(ui, &mut self.setup, &self.config) {
+                        if let Some(action) = setup::view(ui, &mut self.setup, &self.home) {
                             self.setup.start(&self.workers, ui.ctx(), action);
                         }
                         false // nothing to reload
                     }
-                    Screen::Sending => self.sending.view(ui, refocus, &self.workers, &self.config),
+                    Screen::Sending => self.sending.view(ui, refocus, &self.workers),
                     Screen::SendAs => {
                         let state = self.send_as.as_ref().unwrap_or(&State::Loading);
                         send_as_view(ui, state, refocus, &mut self.ticks)
@@ -616,7 +620,7 @@ impl eframe::App for App {
         } else if screen == Screen::Settings && self.settings.is_none() {
             self.load_settings(ui.ctx());
         } else if screen == Screen::Sending && self.sending.unread() {
-            self.sending.load(&self.workers, ui.ctx(), self.config.clone(), false);
+            self.sending.load(&self.workers, ui.ctx(), self.site(), false);
         } else if screen == Screen::SendAs && self.send_as.is_none() {
             self.load_send_as(ui.ctx());
         } else if reload && !self.busy() {
@@ -627,7 +631,7 @@ impl eframe::App for App {
                 Screen::Health => self.load_health(ui.ctx()),
                 Screen::Settings => self.load_settings(ui.ctx()),
                 Screen::Setup => {}
-                Screen::Sending => self.sending.load(&self.workers, ui.ctx(), self.config.clone(), false),
+                Screen::Sending => self.sending.load(&self.workers, ui.ctx(), self.site(), false),
                 Screen::SendAs => self.load_send_as(ui.ctx()),
             }
         }
@@ -671,14 +675,14 @@ struct Header {
 
 impl Header {
     /// A file that cannot be read sets no token; the load then says why.
-    fn read(path: &Path) -> Header {
-        let saved = Config::saved(path.to_path_buf()).ok();
+    fn read(home: &Home) -> Header {
+        let saved = Config::saved(home.file().to_path_buf()).ok();
         let tokens = config::KEYS
             .into_iter()
             .filter(|key| config::is_secret(key))
             .map(|key| (token_name(key), saved.as_ref().is_some_and(|saved| !saved.get(key).is_empty())))
             .collect();
-        Header { config: path.to_path_buf(), tokens }
+        Header { config: home.file().to_path_buf(), tokens }
     }
 }
 
@@ -1419,7 +1423,7 @@ fn main() {
     if checking {
         loopback(std::env::var("CMAIL_CF_API").ok()).unwrap_or_else(|error| usage_error(error));
     }
-    let config = args.config.unwrap_or_else(config::default_path);
+    let opened = Home::new(args.config);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let (outcome, workers) = (Outcome::default(), Workers::with_tool_dirs(tool_dirs(home.as_deref())));
     let options = eframe::NativeOptions {
@@ -1433,7 +1437,7 @@ fn main() {
     };
     let (for_app, workers_for_app) = (outcome.clone(), workers.clone());
     let app = move |cc: &eframe::CreationContext<'_>| {
-        let mut app = App::new(&cc.egui_ctx, config, workers_for_app, args.screenshot, for_app);
+        let mut app = App::new(&cc.egui_ctx, opened, workers_for_app, args.screenshot, for_app);
         app.screen = args.screen.unwrap_or(Screen::Addresses);
         app
     };
@@ -2051,7 +2055,7 @@ mod tests {
         let directory = TempDir::new();
         let config = directory.config("DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n");
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, config.clone(), Workers::default(), None, Outcome::default());
+        let mut app = App::new(&ctx, config.clone().into(), Workers::default(), None, Outcome::default());
         let token = (token_name("CLOUDFLARE_API_TOKEN"), true);
         assert!(!app.header.tokens.contains(&token));
         // Setup saved the token.
@@ -2068,7 +2072,7 @@ mod tests {
         app.loading_health = Some(Operation::start(&app.workers, &ctx, |_| cmail::error::die("still loading")));
         app.state = State::Failed("old".into());
         // The Sending plan read before setup, such as an error that points to setup.
-        app.sending.load(&app.workers, &ctx, config.clone(), false);
+        app.sending.load(&app.workers, &ctx, app.site(), false);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.sending.busy() {
             app.sending.finished(&mut app.dialog);
@@ -2094,13 +2098,14 @@ mod tests {
         let directory = TempDir::new();
         let config = directory.config("DOMAIN=example.org\n");
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, config, Workers::default(), None, Outcome::default());
+        let mut app = App::new(&ctx, config.into(), Workers::default(), None, Outcome::default());
         for (outcome, stale) in [(Err("cancelled — nothing was changed".into()), true), (Ok(vec![]), false)] {
             app.loading = None;
             app.state = State::Loaded(sample());
             app.inboxes = Some(State::Failed("old".into()));
             app.domains = Some(State::Failed("old".into()));
-            let settings = Settings { rows: Vec::new(), outcome: Some(outcome), import: false, split: false };
+            let settings =
+                Settings { site: app.home.site_if_any(), rows: Vec::new(), outcome: Some(outcome), import: false };
             app.loading_settings = Some(Operation::start(&app.workers, &ctx, move |_| Ok(settings)));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while app.loading_settings.is_some() {
@@ -2247,7 +2252,7 @@ mod tests {
         let directory = TempDir::new();
         let token = "synthetic-token-7f3a";
         let path = directory.config(&format!("DOMAIN=example.com\nCLOUDFLARE_API_TOKEN={token}\nGDDY_PAT=\n"));
-        let header = Header::read(&path);
+        let header = Header::read(&path.clone().into());
         let mut window = crate::theme::harness().build_ui(move |ui| sidebar(ui, &mut Screen::Addresses, &header));
         window.run();
         window.get_by_label(TITLE); // one node: the logo beside the name adds none
@@ -2272,7 +2277,7 @@ mod tests {
         drop_exported_settings();
         let directory = TempDir::new();
         let config = directory.config("DOMAIN=example.com\n");
-        let mut app = App::new(&egui::Context::default(), config, Workers::default(), None, Outcome::default());
+        let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
         app.loading = None;
         app.state = State::Loaded(sample());
         let mut window =
@@ -2287,7 +2292,7 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_read_sets_no_token() {
-        let header = Header::read(Path::new("/does/not/exist/cmail.env"));
+        let header = Header::read(&PathBuf::from("/does/not/exist/cmail.env").into());
         assert_eq!(header.tokens, [("Cloudflare token", false), ("Sending token", false), ("GoDaddy token", false)]);
     }
 
@@ -2719,7 +2724,7 @@ mod tests {
              CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n"
         ));
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, config, Workers::default(), None, Outcome::default());
+        let mut app = App::new(&ctx, config.into(), Workers::default(), None, Outcome::default());
         settle_addresses(&mut app);
         assert!(matches!(app.state, State::Loaded(_)), "the addresses loaded");
         app.load_inboxes(&ctx);
@@ -2794,7 +2799,7 @@ mod tests {
         app.panel.start(
             &app.workers,
             &ctx,
-            app.config.clone(),
+            &app.home,
             addresses::Change {
                 domain: "example.com".into(),
                 address: "hello@example.com".into(),
@@ -2851,7 +2856,7 @@ mod tests {
         app.panel.start(
             &app.workers,
             &ctx,
-            app.config.clone(),
+            &app.home,
             addresses::Change {
                 domain: "example.com".into(),
                 address: "hello@example.com".into(),
@@ -2896,7 +2901,7 @@ mod tests {
         app.panel.start(
             &app.workers,
             &ctx,
-            app.config.clone(),
+            &app.home,
             addresses::Change {
                 domain: "example.com".into(),
                 address: "hello@example.com".into(),
@@ -2933,7 +2938,7 @@ mod tests {
         let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
         let inbox = "new@example.net".into();
         let change = addresses::Change { domain: "example.com".into(), address: "hello@example.com".into(), inbox };
-        app.panel.start(&app.workers, &ctx, app.config.clone(), change);
+        app.panel.start(&app.workers, &ctx, &app.home, change);
         run_change(&mut app, &ctx, Answer::Yes);
         assert!(app.loading.is_some() && app.inboxes.is_none(), "both screens must be read again");
         settle_addresses(&mut app);
@@ -2947,7 +2952,7 @@ mod tests {
         drop_exported_settings();
         let directory = TempDir::new();
         let config = directory.config("DOMAIN=example.com\n");
-        let mut app = App::new(&egui::Context::default(), config, Workers::default(), None, Outcome::default());
+        let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
         let mut listing = list::tests::parse(list::tests::SAMPLE);
         listing.rows = (0..60).map(|n| list::Row { address: format!("a{n}"), ..listing.rows[0].clone() }).collect();
         app.state = State::Loaded(listing.into());
@@ -3013,7 +3018,7 @@ mod tests {
         let png = directory.0.join("send-as.png");
         let ctx = egui::Context::default();
         let outcome = Outcome::default();
-        let mut app = App::new(&ctx, config, Workers::default(), Some(png.clone()), outcome.clone());
+        let mut app = App::new(&ctx, config.into(), Workers::default(), Some(png.clone()), outcome.clone());
         // What main() sets from --screen send-as; ui() loads the screen on demand.
         app.screen = Screen::SendAs;
         let mut frame = eframe::Frame::_new_kittest();
@@ -3064,5 +3069,53 @@ mod tests {
         assert!(matches!(app.send_as, Some(State::Loaded(_))), "the Send as screen did not load");
         let data = std::fs::read(&png).expect("the screenshot was not saved");
         assert!(data.starts_with(b"\x89PNG") && data.len() > 100, "the saved screenshot is not a PNG");
+    }
+
+    /// The four screens that show one domain load the default one, wherever its settings are.
+    #[test]
+    fn the_screens_for_one_domain_show_the_default_one_in_both_layouts() {
+        let _environment = environment();
+        drop_exported_settings();
+        sending::tests::serve(sending::tests::routes(vec![sending::tests::present()], true));
+        let (single, beside) = (TempDir::new(), TempDir::new());
+        let (zone, account) = (runner::tests::ZONE, runner::tests::ACCOUNT);
+        let record = serde_json::json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": zone,
+            "account_id": account});
+        let store = serde_json::json!({"version": 1, "default": "example.com",
+            "domains": {"example.org": {"destination": "org@example.net"}, "example.com": record}});
+        let tokens = "CLOUDFLARE_API_TOKEN=synthetic-token\nCF_SENDING_TOKEN=synthetic-sending-token\n";
+        for path in [single.config(&sending::tests::file(true)), site::tests::split(&beside, tokens, &store)] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(&ctx, path.into(), Workers::default(), None, Outcome::default());
+            app.offline.on = true;
+            app.load_health(&ctx);
+            app.load_settings(&ctx);
+            app.load_send_as(&ctx);
+            app.sending.load(&app.workers, &ctx, app.site(), false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.loading_health.is_some()
+                || app.loading_settings.is_some()
+                || app.loading_send_as.is_some()
+                || app.sending.busy()
+            {
+                app.logic(&ctx, &mut eframe::Frame::_new_kittest());
+                assert!(std::time::Instant::now() < deadline, "a screen never loaded");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let Some(State::Loaded(health)) = &app.health else { panic!("no checks") };
+            assert!(health.checks.iter().all(|check| check.state == "pass"), "{:?}", health.checks);
+            let Some(State::Loaded(settings)) = &app.settings else { panic!("no settings") };
+            assert_eq!(settings.site.domain(), "example.com");
+            let inbox = settings.rows.iter().find(|row| row.key == "DEST_EMAIL").unwrap();
+            assert_eq!(inbox.shown, "owner@example.net");
+            let Some(State::Loaded(guide)) = &app.send_as else { panic!("no guide") };
+            assert_eq!((guide.address.as_str(), guide.gmail.as_str()), ("hello@example.com", "owner@example.net"));
+            app.screen = Screen::Sending;
+            let mut window = theme::harness()
+                .build_ui_state(|ui, app: &mut App| app.ui(ui, &mut eframe::Frame::_new_kittest()), app);
+            window.run_steps(3);
+            window.get_by_label("Sending for example.com");
+            window.get_by_label("Email Sending is enabled");
+        }
     }
 }

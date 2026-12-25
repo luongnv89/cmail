@@ -17,6 +17,7 @@ use crate::runner::{describe, Answer, Kind, Message, Operation, Workers};
 use crate::sending;
 use crate::settings;
 use crate::setup::{self, Ran};
+use crate::site::tests::site;
 use crate::tests::{environment, TempDir};
 use cmail::config::{Config, Overrides};
 use cmail::context::Context;
@@ -211,7 +212,7 @@ fn run_app(app: &App, path: &Path) -> (Vec<String>, std::result::Result<(), Stri
     let path = path.to_path_buf();
     match app.clone() {
         App::Forward(change) => {
-            let (asked, result) = operate(move |ctx| addresses::run(ctx, path, change));
+            let (asked, result) = operate(move |ctx| addresses::run(ctx, &path.into(), change));
             let outcome = match result {
                 Ok(Ok(_)) => Ok(()),
                 Ok(Err(error)) => Err(format!("the app did not load the addresses again: {}", describe(&error))),
@@ -220,7 +221,7 @@ fn run_app(app: &App, path: &Path) -> (Vec<String>, std::result::Result<(), Stri
             (asked, outcome)
         }
         App::Set(key, value) => {
-            let (asked, result) = operate(move |ctx| settings::save(ctx, path, key, value.into()));
+            let (asked, result) = operate(move |ctx| settings::save(ctx, site(path), key, value.into()));
             let outcome = match result {
                 Ok(saved) if saved.changed() => Ok(()),
                 Ok(saved) => Err(format!("the app did not save {key}: {:?}", saved.outcome)),
@@ -229,7 +230,7 @@ fn run_app(app: &App, path: &Path) -> (Vec<String>, std::result::Result<(), Stri
             (asked, outcome)
         }
         App::Setup { preview } => {
-            let request = setup::Request { path, overrides: Overrides::default() };
+            let request = setup::Request { site: site(path), overrides: Overrides::default(), may_start: false };
             if preview {
                 let (asked, result) = operate(move |ctx| setup::preview(ctx, request));
                 (asked, result.map(drop).map_err(|error| format!("the app made no plan: {}", describe(&error))))
@@ -433,7 +434,7 @@ fn a_change_on_another_domain_uses_the_file_and_the_zone_of_that_domain() {
     std::env::set_var("CMAIL_CF_API", &url);
     let (_app_directory, default, app_own) = files();
     let path = default.clone();
-    let (_, result) = operate(move |ctx| addresses::run(ctx, path, change));
+    let (_, result) = operate(move |ctx| addresses::run(ctx, &path.into(), change));
     let listings = match result {
         Ok(Ok(listings)) => listings,
         Ok(Err(error)) | Err(error) => panic!("{}", describe(&error)),
@@ -591,7 +592,7 @@ fn both_send(case: &SendCase) -> (Run, Run) {
     let path = app_file.clone();
     let (asked, outcome) = match case.app.clone() {
         Sends::Enable(dmarc) => {
-            let (asked, result) = answering(case.answers, move |ctx| sending::enable(ctx, path, dmarc));
+            let (asked, result) = answering(case.answers, move |ctx| sending::enable(ctx, &site(path), dmarc));
             let outcome = match result {
                 Ok(Ok(_)) => Ok(()),
                 Ok(Err(error)) => Err(format!("the app did not read the plan again: {}", describe(&error))),
@@ -600,13 +601,13 @@ fn both_send(case: &SendCase) -> (Run, Run) {
             (asked, outcome)
         }
         Sends::Notify(message) => {
-            let (asked, result) = answering(case.answers, move |ctx| sending::notify(ctx, path, message));
+            let (asked, result) = answering(case.answers, move |ctx| sending::notify(ctx, &site(path), message));
             (asked, result.map(|_| ()).map_err(|error| format!("the app sent nothing: {}", describe(&error))))
         }
     };
     // Each program names its own copy of the file in a question; that is the only difference allowed.
     let named = |asked: Vec<String>, path: &Path| -> Vec<String> {
-        asked.iter().map(|question| question.replace(&addresses::program(path), "cmail --config FILE")).collect()
+        asked.iter().map(|question| question.replace(&crate::site::program(path), "cmail --config FILE")).collect()
     };
     let app = Run {
         requests: app_requests.lock().unwrap().clone(),

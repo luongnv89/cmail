@@ -6,27 +6,28 @@
 //! [`crate::runner`], with the step and every line on screen as they come, such as the nameservers to
 //! set while setup waits for Cloudflare. Cancel stops the run before its next step, or at once in a
 //! wait or a GoDaddy sign-in; what earlier steps saved is kept. While a GoDaddy domain is being
-//! chosen, the busy words name the choice instead of setup. A domain whose file exists is
-//! continued instead: setup runs again on that file, as it was saved, and skips every step that is
+//! chosen, the busy words name the choice instead of setup. A domain that has settings already is
+//! continued instead: setup runs again on them, as they were saved, and skips every step that is
 //! already done.
 //!
-//! The file is the one `cmail setup --domain` would use, beside the app's own file. A new domain is
+//! The settings are where `cmail setup --domain` would find them or put them: in `domains.json`, in the
+//! app's own file or in one beside it. As there, a fresh start at the default location creates
+//! `domains.json` and `.env`. A new domain is
 //! at any registrar, whose nameservers the user changes, or at GoDaddy: [`crate::godaddy`] then
 //! chooses or buys it first, and setup changes its nameservers once asked. A continued domain keeps
-//! the registrar of its file.
+//! the registrar it was saved with.
 
-use crate::addresses::program;
 use crate::godaddy::{self, Account, Chosen, CHOOSE};
 use crate::runner::{describe, describe_with, AppWords, Message, Operation, Workers};
+use crate::site::{Home, Site};
 use cmail::config::{self, Config, Overrides};
 use cmail::context::Context;
-use cmail::domains::{self, State};
+use cmail::domains::State;
 use cmail::error::{die, Error, Input, Part, Result, Step, Words};
 use cmail::program::Program;
 use cmail::setup::{self, Plan, Recovery, Setup, Stopped};
 use eframe::egui;
 use egui::accesskit::Live;
-use std::path::{Path, PathBuf};
 
 /// The screen's buttons.
 pub const PREVIEW: &str = "Preview";
@@ -48,21 +49,26 @@ pub const NEW_TOKEN: &str = "Enter a new token";
 /// Why a token saved for another domain was not used.
 const TOKEN_GONE: &str = "The token saved for that domain is no longer there; choose another one or enter a new token.";
 
-/// The file setup uses, and what replaces what it holds.
+/// The domain to set up, and what replaces its saved settings.
 #[derive(Clone, Debug)]
 pub struct Request {
-    pub path: PathBuf,
+    pub site: Site,
     pub overrides: Overrides,
+    /// Whether a first domain goes to a new `domains.json`: [`Home::may_start`].
+    pub may_start: bool,
 }
 
 impl Request {
-    /// How messages name cmail: for this file, and for the domain too while the file does not tell it.
-    fn program(&self) -> Program {
-        let name = program(&self.path);
-        if self.path == config::default_path() {
-            return name.into();
+    /// Setup for this request, with its settings loaded; nothing is saved or sent yet.
+    fn load(self) -> Result<Setup> {
+        let cmail = self.site.program();
+        let Request { site, mut overrides, may_start } = self;
+        if site.is_split() {
+            // The files have several domains. A single file tells its own, and a domain given again would clear
+            // its zone.
+            overrides.domain.get_or_insert_with(|| site.domain().to_string());
         }
-        Program::for_file(name, self.path.clone(), self.overrides.domain.as_deref(), None)
+        Ok(Setup::load(site.source().path, overrides)?.with_cmail(cmail).at_default(may_start))
     }
 }
 
@@ -93,8 +99,8 @@ impl Words for SetupWords {
 pub enum Action {
     Preview(Request),
     Run(Request),
-    /// Choose or buy a GoDaddy domain, with the app's file at this path.
-    Choose(PathBuf),
+    /// Choose or buy a GoDaddy domain, with the account of the app's file.
+    Choose(Home),
 }
 
 /// How a run of the nine steps ended, once it began.
@@ -142,10 +148,9 @@ pub struct Wizard {
     /// The GoDaddy domain chosen last, until setup ran. Setup uses the account it was chosen with, or asks for
     /// the choice again when the app's file has another one by then.
     chosen: Option<Chosen>,
-    /// The file of another domain whose saved token this domain uses instead of a typed one, while the
-    /// domain's own file holds none. The token is read again from it when Preview or Start is pressed,
-    /// and never shown or kept in the form.
-    reuse: Option<PathBuf>,
+    /// Another domain whose saved token this domain uses instead of a typed one, while it has none itself.
+    /// The token is read again when Preview or Start is pressed, and never shown or kept in the form.
+    reuse: Option<String>,
     /// The domain of the app's file was put in the form when the screen was first shown.
     filled: bool,
     running: Option<Operation<Outcome>>,
@@ -223,7 +228,7 @@ impl Wizard {
                 Ok(preview(ctx, request).map_or_else(|error| Outcome::Failed(describe(&error)), Outcome::Plan))
             }),
             Action::Run(request) => Operation::start(workers, window, move |ctx| {
-                let words = SetupWords(request.program());
+                let words = SetupWords(request.site.program());
                 Ok(match run(ctx, request) {
                     Ok(Ran::Finished(summary)) => Outcome::Finished(summary),
                     Ok(Ran::Stopped(error, recovery)) => {
@@ -232,8 +237,8 @@ impl Wizard {
                     Err(error) => Outcome::Failed(describe(&error)),
                 })
             }),
-            Action::Choose(config) => Operation::start(workers, window, move |ctx| {
-                Ok(godaddy::choose(ctx, &config)
+            Action::Choose(home) => Operation::start(workers, window, move |ctx| {
+                Ok(godaddy::choose(ctx, &home)
                     .map_or_else(|error| Outcome::NotChosen(describe(&error)), Outcome::Chosen))
             }),
         });
@@ -311,17 +316,17 @@ impl Wizard {
         }
     }
 
-    /// What the form asks for, with the app's file at `config`; why not, when it cannot be used.
-    fn request(&self, config: &Path, preview: bool) -> std::result::Result<Action, String> {
-        let Some(Target { path, continuing, token_saved }) = target(config, &self.domain) else {
+    /// What the form asks for; why not, when it cannot be used.
+    fn request(&self, home: &Home, preview: bool) -> std::result::Result<Action, String> {
+        let Some(Target { site, continuing, token_saved }) = target(home, &self.domain) else {
             return Err("Enter the domain as a name such as example.com, without https:// or a path.".into());
         };
         let typed = |value: &str| Some(value.trim().to_string()).filter(|value| !value.is_empty());
         let token = match &self.reuse {
-            // Only while this domain's file holds no token, and only a file still offered for it: never
-            // the domain's own, never one that lost its token.
+            // Only while this domain has no token, and only one still offered for it: never the domain's
+            // own, never that of a domain that lost its token.
             Some(source) if !token_saved => {
-                match saved_tokens(config, &path).into_iter().find(|shared| shared.path == *source) {
+                match saved_tokens(home, site.domain()).into_iter().find(|shared| shared.site.domain() == source) {
                     Some(shared) => Some(shared.token()?),
                     None => return Err(TOKEN_GONE.into()),
                 }
@@ -357,7 +362,7 @@ impl Wizard {
                 // From the file choose reads, so the run uses the same GoDaddy environment and token the
                 // domain was chosen with. When they changed since, the domain may not be in that account, and
                 // setup with the old ones would put a replaced token back.
-                let account = Account::read(config).map_err(|error| describe(&error))?;
+                let account = Account::read(home).map_err(|error| describe(&error))?;
                 let domain = self.domain.trim();
                 let chosen = self.chosen.as_ref().filter(|chosen| chosen.domain.eq_ignore_ascii_case(domain));
                 if chosen.is_some_and(|chosen| chosen.account != account) {
@@ -370,7 +375,7 @@ impl Wizard {
             }
             overrides
         };
-        let request = Request { path, overrides };
+        let request = Request { site, overrides, may_start: home.may_start() };
         Ok(if preview { Action::Preview(request) } else { Action::Run(request) })
     }
 }
@@ -380,8 +385,8 @@ impl Wizard {
 struct Shared {
     /// Every domain whose file holds that same token, by name.
     domains: Vec<String>,
-    /// The first of their files; the token is read again from it when it is used.
-    path: PathBuf,
+    /// The first of them; the token is read again from its file when it is used.
+    site: Site,
 }
 
 impl Shared {
@@ -392,7 +397,8 @@ impl Shared {
 
     /// The token, read from its file again: it may have changed since the form was drawn.
     fn token(&self) -> std::result::Result<String, String> {
-        Config::saved(self.path.clone())
+        self.site
+            .config()
             .ok()
             .map(|saved| saved.get("CLOUDFLARE_API_TOKEN").trim().to_string())
             .filter(|token| !token.is_empty())
@@ -400,65 +406,66 @@ impl Shared {
     }
 }
 
-/// The Cloudflare API tokens saved in the files of other domains than the one at `target`, beside the
-/// app's file at `config`: one for each different token, with the domains that share it. Only
-/// CLOUDFLARE_API_TOKEN is offered. A file that commands would not use is left out, and so is one
-/// without a domain or a token. The tokens are compared here and kept nowhere.
-fn saved_tokens(config: &Path, target: &Path) -> Vec<Shared> {
+/// The Cloudflare API tokens saved in the files of other domains than `domain`: one for each different token,
+/// with the domains that share it. Only CLOUDFLARE_API_TOKEN is offered. A file that commands would not use is
+/// left out, and so is one without a domain or a token. The tokens are compared here and kept nowhere.
+fn saved_tokens(home: &Home, domain: &str) -> Vec<Shared> {
     let mut found: Vec<(String, Shared)> = Vec::new();
     // A domain in domains.json uses a token in the app's own file, which is not another domain's to offer.
-    for entry in domains::list(config).unwrap_or_default().into_iter().filter(|entry| !entry.is_record()) {
-        if entry.path == target || entry.domain.is_empty() || matches!(entry.state, State::Invalid | State::Unused) {
+    for entry in home.entries().unwrap_or_default().into_iter().filter(|entry| !entry.is_record()) {
+        if entry.domain == domain || entry.domain.is_empty() || matches!(entry.state, State::Invalid | State::Unused) {
             continue;
         }
-        let Ok(saved) = Config::saved(entry.path.clone()) else { continue };
+        let Ok(saved) = entry.config() else { continue };
         let token = saved.get("CLOUDFLARE_API_TOKEN").trim();
         if token.is_empty() {
             continue;
         }
         match found.iter_mut().find(|(seen, _)| seen == token) {
             Some((_, shared)) => shared.domains.push(entry.domain),
-            None => found.push((token.to_string(), Shared { domains: vec![entry.domain], path: entry.path })),
+            None => {
+                let shared = Shared { site: (&entry).into(), domains: vec![entry.domain] };
+                found.push((token.to_string(), shared));
+            }
         }
     }
     found.into_iter().map(|(_, shared)| shared).collect()
 }
 
-/// The file setup uses for a domain.
+/// The domain in the form, as setup finds it.
 struct Target {
-    path: PathBuf,
-    /// The file is already that domain's, so setup continues on it.
+    site: Site,
+    /// The domain has settings already, so setup continues on them.
     continuing: bool,
-    /// That file holds a Cloudflare API token, never shown.
+    /// It has a Cloudflare API token, never shown.
     token_saved: bool,
 }
 
-/// The file setup uses for `domain` beside the app's file at `config`. None when `domain` is not a
-/// domain name.
-fn target(config: &Path, domain: &str) -> Option<Target> {
+/// `domain` as setup finds it in `home`. None when it is not a domain name.
+fn target(home: &Home, domain: &str) -> Option<Target> {
     let domain = domain.trim();
     if !config::field_valid("DOMAIN", domain) {
         return None;
     }
-    let path = config::home_path_in(config, domain);
-    let saved = Config::saved(path.clone()).ok().filter(|saved| saved.get("DOMAIN").eq_ignore_ascii_case(domain));
+    let site = home.site_of(domain);
+    let configured =
+        |saved: &Config| !saved.is_unconfigured() && saved.get("DOMAIN").eq_ignore_ascii_case(site.domain());
+    let saved = site.config().ok().filter(configured);
     let token_saved = saved.as_ref().is_some_and(|saved| !saved.get("CLOUDFLARE_API_TOKEN").is_empty());
-    Some(Target { path, continuing: saved.is_some(), token_saved })
+    Some(Target { site, continuing: saved.is_some(), token_saved })
 }
 
 /// Setup's read-only plan, as `cmail setup --dry-run` makes it: it asks nothing and sends only reads.
 pub(crate) fn preview(ctx: &Context<'_>, request: Request) -> Result<Plan> {
-    let cmail = request.program();
-    Setup::load(request.path, request.overrides)?.with_cmail(cmail).plan(ctx)
+    request.load()?.plan(ctx)
 }
 
 /// Ask first, then run the nine steps as `cmail setup` does. An error when nothing was started.
 pub(crate) fn run(ctx: &Context<'_>, request: Request) -> Result<Ran> {
-    let cmail = request.program();
-    let Request { path, overrides } = request;
-    let setup = Setup::load(path.clone(), overrides)?.with_cmail(cmail);
+    let file = request.site.file().display().to_string();
+    let setup = request.load()?;
     let domain = setup.config().get("DOMAIN").to_string();
-    if !ctx.prompts.confirm(&format!("Set up {domain} with {}?", path.display())) {
+    if !ctx.prompts.confirm(&format!("Set up {domain} with {file}?")) {
         return die("cancelled — nothing was changed");
     }
     Ok(match setup.run_in(ctx) {
@@ -471,13 +478,14 @@ pub(crate) fn run(ctx: &Context<'_>, request: Request) -> Result<Ran> {
     })
 }
 
-/// Draw the Setup screen for the app's file at `config`; what the user asked for, if anything.
-pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Action> {
+/// Draw the Setup screen for `home`; what the user asked for, if anything.
+pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, home: &Home) -> Option<Action> {
     if !std::mem::replace(&mut wizard.filled, true) && wizard.domain.is_empty() {
-        wizard.domain =
-            Config::saved(config.to_path_buf()).map(|saved| saved.get("DOMAIN").to_string()).unwrap_or_default();
+        // domains.json is for several domains, so there the form starts empty, for another one.
+        let site = home.site().ok().filter(|site| !site.is_split());
+        wizard.domain = site.map(|site| site.domain().to_string()).unwrap_or_default();
     }
-    let target = target(config, &wizard.domain);
+    let target = target(home, &wizard.domain);
     let status = match (&wizard.running, &wizard.outcome) {
         (Some(_), _) => wizard.running.as_ref().and_then(Operation::step).unwrap_or_else(|| "Starting…".into()),
         (None, Some(Outcome::Plan(_))) => "Preview ready: nothing was changed".into(),
@@ -489,7 +497,7 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
         (None, None) => "Set up receiving for a domain at any registrar".into(),
     };
     crate::headline(ui, "Setup", &status);
-    let file = target.as_ref().map_or(config, |target| target.path.as_path());
+    let file = target.as_ref().map_or(home.file(), |target| target.site.file());
     ui.label(egui::RichText::new(format!("Configuration file: {}", file.display())).color(crate::theme::MUTED));
     // While a run is under way, "Step 6 of 9: …" is also drawn as nine segments.
     let place = status.strip_prefix("Step ").and_then(|rest| rest.split_once(':')).and_then(|(place, _)| {
@@ -502,7 +510,7 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
     crate::rule(ui);
     let mut asked = None;
     egui::ScrollArea::vertical().id_salt("setup").show(ui, |ui| {
-        asked = form(ui, wizard, config, target.as_ref());
+        asked = form(ui, wizard, home, target.as_ref());
         progress(ui, wizard);
         outcome(ui, wizard);
         crate::scroll_with_keys(ui);
@@ -511,7 +519,7 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path) -> Option<Act
 }
 
 /// The fields and the buttons; what the user asked for, if anything.
-fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&Target>) -> Option<Action> {
+fn form(ui: &mut egui::Ui, wizard: &mut Wizard, home: &Home, target: Option<&Target>) -> Option<Action> {
     let busy = wizard.busy();
     let continuing = target.is_some_and(|target| target.continuing);
     let token_saved = target.is_some_and(|target| target.token_saved);
@@ -532,21 +540,23 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
             }
             choose = button.clicked().then(|| button.has_focus());
         }
-        if continuing {
-            let saved = target.and_then(|target| Config::saved(target.path.clone()).ok());
+        if let Some(site) = target.filter(|target| target.continuing).map(|target| &target.site) {
+            let saved = site.config().ok();
             let saved = |key| saved.as_ref().map_or("", |saved| saved.get(key)).to_string();
+            let has = if site.is_split() { "is in domains.json" } else { "has a configuration file" };
             ui.label(format!(
-                "This domain has a configuration file. Setup goes on with the inbox ({}) and the addresses ({}) saved there, and skips every step that is already done.",
+                "This domain {has}. Setup goes on with the inbox ({}) and the addresses ({}) saved there, and skips every step that is already done.",
                 saved("DEST_EMAIL"),
                 saved("ADDRESSES")
             ));
-            // The Settings screen edits only the app's own file.
-            ui.label(match target.map(|target| &target.path).filter(|path| *path != config) {
-                None => "To change them first, set DEST_EMAIL or ADDRESSES on the Settings screen.".to_string(),
-                Some(path) => format!(
+            // The Settings screen edits only one domain.
+            ui.label(if home.site().is_ok_and(|shown| shown == *site) {
+                "To change them first, set DEST_EMAIL or ADDRESSES on the Settings screen.".to_string()
+            } else {
+                format!(
                     "To change them first, run {} config set DEST_EMAIL you@example.net (or ADDRESSES hello,contact) in a terminal.",
-                    program(path)
-                ),
+                    site.program()
+                )
             });
         } else {
             field(ui, "Inbox that receives the mail", &mut wizard.inbox, "you@example.net", false);
@@ -556,7 +566,7 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
             wizard.reuse = None; // the domain has its own token now
             field(ui, "Cloudflare API token (leave empty to use the saved one)", &mut wizard.token, "", true);
         } else {
-            token_choice(ui, wizard, config, target);
+            token_choice(ui, wizard, home, target);
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -607,10 +617,10 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
     if let Some(focused) = choose {
         wizard.problem = None;
         wizard.refocus = focused.then_some(Pressed::Choose);
-        return Some(Action::Choose(config.to_path_buf()));
+        return Some(Action::Choose(home.clone()));
     }
     let (preview, focused) = pressed?;
-    match wizard.request(config, preview) {
+    match wizard.request(home, preview) {
         Ok(action) => {
             wizard.problem = None;
             wizard.refocus = focused.then_some(if preview { Pressed::Preview } else { Pressed::Run });
@@ -627,13 +637,13 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&T
 
 /// The token of a domain whose file holds none: a typed one, or one saved for other domains, named by
 /// those domains only. Typing a new one is the default, as a token for each domain is safer.
-fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: Option<&Target>) {
-    let offered = target.map_or_else(Vec::new, |target| saved_tokens(config, &target.path));
-    // Drop a chosen saved token only when the domain is valid and that file is no longer offered
+fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, home: &Home, target: Option<&Target>) {
+    let offered = target.map_or_else(Vec::new, |target| saved_tokens(home, target.site.domain()));
+    // Drop a chosen saved token only when the domain is valid and that token is no longer offered
     // for it. While the domain is being edited (target is None), the choice stays; when it is
     // dropped, the screen says why rather than silently switching back to a typed token.
     if target.is_some()
-        && wizard.reuse.as_ref().is_some_and(|source| !offered.iter().any(|shared| shared.path == *source))
+        && wizard.reuse.as_ref().is_some_and(|source| !offered.iter().any(|shared| shared.site.domain() == source))
     {
         wizard.reuse = None;
         wizard.problem = Some(TOKEN_GONE.to_string());
@@ -642,7 +652,7 @@ fn token_choice(ui: &mut egui::Ui, wizard: &mut Wizard, config: &Path, target: O
         let previous = wizard.reuse.clone();
         ui.radio_value(&mut wizard.reuse, None, NEW_TOKEN);
         for shared in &offered {
-            ui.radio_value(&mut wizard.reuse, Some(shared.path.clone()), shared.label());
+            ui.radio_value(&mut wizard.reuse, Some(shared.site.domain().to_string()), shared.label());
         }
         // A typed token is not used once a saved one is chosen; clear it so it is not kept.
         if previous != wizard.reuse && wizard.reuse.is_some() {
@@ -791,6 +801,7 @@ pub mod tests {
     use egui_kittest::{kittest::Queryable, Harness};
     use serde_json::{json, Value};
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     /// Mark the wizard's last run as a setup that finished `domain`, for a test of what follows a
@@ -828,7 +839,7 @@ pub mod tests {
         pub wizard: Wizard,
         pub dialog: crate::Dialogs,
         pub workers: Workers,
-        config: PathBuf,
+        home: Home,
         requests: Log<(String, String)>,
         _environment: Environment,
     }
@@ -840,7 +851,11 @@ pub mod tests {
 
     /// [`open`], with operations run by `workers`.
     pub fn open_with(config: &Path, status: &str, workers: Workers) -> Harness<'static, Window> {
-        let environment = environment();
+        open_home(environment(), config.to_path_buf().into(), status, workers)
+    }
+
+    /// The Setup screen of an app opened on `home`, holding the environment that the test may have changed.
+    fn open_home(environment: Environment, home: Home, status: &str, workers: Workers) -> Harness<'static, Window> {
         crate::drop_exported_settings();
         let (url, _, requests) = recording(cloudflare(status));
         std::env::set_var("CMAIL_CF_API", url);
@@ -848,14 +863,14 @@ pub mod tests {
             wizard: Wizard::default(),
             dialog: crate::Dialogs::new(),
             workers,
-            config: config.to_path_buf(),
+            home,
             requests,
             _environment: environment,
         };
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
                 window.wizard.finished(&mut window.dialog);
-                if let Some(action) = view(ui, &mut window.wizard, &window.config) {
+                if let Some(action) = view(ui, &mut window.wizard, &window.home) {
                     window.wizard.start(&window.workers, ui.ctx(), action);
                 }
                 let answer = match window.dialog.front_mut() {
@@ -1147,7 +1162,7 @@ pub mod tests {
 
         // The whole app on the Setup screen, during that wait: one control stops it.
         let ctx = egui::Context::default();
-        let mut app = crate::App::new(&ctx, config.clone(), Workers::default(), None, crate::Outcome::default());
+        let mut app = crate::App::new(&ctx, config.clone().into(), Workers::default(), None, crate::Outcome::default());
         app.screen = crate::Screen::Setup;
         std::mem::swap(&mut app.setup, &mut window.state_mut().wizard);
         let mut shown_app = crate::theme::harness().build_ui_state(
@@ -1480,11 +1495,11 @@ pub mod tests {
         type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
         window.get_by_label("Use the token saved for other.example").click();
         window.run();
-        assert_eq!(window.state().wizard.reuse.as_deref(), Some(config.as_path()));
+        assert_eq!(window.state().wizard.reuse.as_deref(), Some("other.example"));
 
         // Removed before Start is pressed: the request refuses it instead of sending an empty token.
         std::fs::write(&config, settings("other.example", "")).unwrap();
-        let problem = window.state().wizard.request(&config, false).err();
+        let problem = window.state().wizard.request(&config.clone().into(), false).err();
         assert_eq!(problem.as_deref(), Some(TOKEN_GONE));
 
         // The next frame no longer offers it, and a token must be typed.
@@ -1511,7 +1526,7 @@ pub mod tests {
         type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "typed-before-choosing");
         window.get_by_label("Use the token saved for other.example").click();
         window.run();
-        assert_eq!(window.state().wizard.reuse.as_deref(), Some(config.as_path()));
+        assert_eq!(window.state().wizard.reuse.as_deref(), Some("other.example"));
         assert_eq!(window.state().wizard.token, "", "the typed token is cleared when a saved one is chosen");
 
         // Editing the domain through a briefly invalid value keeps the choice.
@@ -1519,14 +1534,14 @@ pub mod tests {
         window.run();
         assert_eq!(
             window.state().wizard.reuse.as_deref(),
-            Some(config.as_path()),
+            Some("other.example"),
             "the choice survives a briefly invalid domain mid-edit"
         );
 
         // The domain valid again, the choice is still selected.
         type_into(&mut window, Role::TextInput, "Domain", "example.com");
         window.run();
-        assert_eq!(window.state().wizard.reuse.as_deref(), Some(config.as_path()));
+        assert_eq!(window.state().wizard.reuse.as_deref(), Some("other.example"));
 
         // The saved token removed while the domain stays valid: the choice is dropped and the
         // screen says why, instead of silently switching back to a typed token.
@@ -1552,8 +1567,10 @@ pub mod tests {
         window.run();
         assert_eq!(window.state().wizard.reuse, None, "the domain has its own token now");
         // Chosen before the file changed, it is ignored when the form is used, without waiting for a frame.
-        window.state_mut().wizard.reuse = Some(config.clone());
-        let Ok(Action::Run(request)) = window.state().wizard.request(&config, false) else { panic!("not a run") };
+        window.state_mut().wizard.reuse = Some("other.example".into());
+        let Ok(Action::Run(request)) = window.state().wizard.request(&config.clone().into(), false) else {
+            panic!("not a run")
+        };
         assert_eq!(request.overrides.token, None, "the saved one is used, not the other domain's");
         let typed = "typed-token";
         type_into(&mut window, Role::PasswordInput, "Cloudflare API token (leave empty to use the saved one)", typed);
@@ -1698,5 +1715,82 @@ pub mod tests {
         settle_until(&mut window, |window| !window.wizard.busy());
         window.get_by_label("Setup stopped");
         assert!(window.get_by_label(CONTINUE).is_focused(), "the button pressed gets the focus back");
+    }
+
+    /// The Setup screen of the app opened without a file, where the default one is in `directory`; that file.
+    fn open_default(directory: &TempDir, chosen: bool) -> (Harness<'static, Window>, PathBuf) {
+        let environment = environment();
+        std::env::set_var("XDG_CONFIG_HOME", &directory.0); // put back when the test ends
+        let default = config::default_path();
+        assert!(default.starts_with(&directory.0), "never the real one: {}", default.display());
+        let home = Home::new(chosen.then(|| default.clone()));
+        (open_home(environment, home, "active", Workers::default()), default)
+    }
+
+    #[test]
+    fn a_fresh_start_creates_both_files_as_cmail_setup_does() {
+        let directory = TempDir::new();
+        let (mut window, env) = open_default(&directory, false);
+        let store = env.with_file_name("domains.json");
+        fill(&mut window, "example.com");
+        press(&mut window, PREVIEW);
+        window.get_by_label("Preview ready: nothing was changed");
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0, "Preview creates nothing");
+        press(&mut window, START);
+        window.get_by_label(&format!("Set up example.com with {}?", env.display()));
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0, "nothing before the answer");
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(store).unwrap()).unwrap();
+        assert_eq!(saved["default"], "example.com");
+        let record = &saved["domains"]["example.com"];
+        assert_eq!((&record["destination"], &record["zone_id"]), (&json!("owner@example.net"), &json!(ZONE)));
+        let tokens = config::read_file(&env).unwrap();
+        assert_eq!(config::value_of(&tokens, "CLOUDFLARE_API_TOKEN"), "synthetic-token");
+        assert_eq!(config::domain_settings(&tokens), Vec::<&str>::new(), "only tokens are in .env");
+        assert!(!env.with_file_name("domains").exists());
+        // The app goes on with the domain there.
+        window.run();
+        window.get_by_label(CONTINUE);
+        assert_eq!(window.state().home.site().unwrap(), window.state().home.site_of("example.com"));
+    }
+
+    #[test]
+    fn a_file_given_with_config_stays_one_file_also_at_the_default_location() {
+        let directory = TempDir::new();
+        let (mut window, env) = open_default(&directory, true);
+        fill(&mut window, "example.com");
+        press(&mut window, START);
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        assert!(!env.with_file_name("domains.json").exists());
+        assert_eq!(Config::saved(env).unwrap().get("DOMAIN"), "example.com");
+    }
+
+    #[test]
+    fn a_domain_in_domains_json_is_continued_there() {
+        let directory = TempDir::new();
+        let record = json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": ZONE});
+        let other = json!({"destination": "other@example.net"});
+        let store = json!({"version": 1, "default": "other.example",
+            "domains": {"other.example": other, "example.com": record}});
+        let env = crate::site::tests::split(&directory, "CLOUDFLARE_API_TOKEN=synthetic-token\n", &store);
+        let mut window = open(&env, "active");
+        window.get_by_label(START); // the form is empty, for another domain
+        type_into(&mut window, Role::TextInput, "Domain", "example.com");
+        window.get_by_label("This domain is in domains.json. Setup goes on with the inbox (owner@example.net) and the addresses (hello) saved there, and skips every step that is already done.");
+        window.get_by_label(&format!(
+            "To change them first, run cmail --config {} --domain example.com config set DEST_EMAIL you@example.net (or ADDRESSES hello,contact) in a terminal.",
+            cmail::forward::quoted(&env.display().to_string())
+        ));
+        press(&mut window, CONTINUE);
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        assert_eq!(writes(&window), [format!("POST /zones/{ZONE}/email/routing/rules")]);
+        let sent = requests(&window);
+        assert!(sent.iter().all(|(request, _)| request != "GET /accounts"), "no account was looked for");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(directory.0.join("domains.json")).unwrap()).unwrap();
+        assert_eq!((&saved["default"], &saved["domains"]["other.example"]), (&json!("other.example"), &other));
     }
 }

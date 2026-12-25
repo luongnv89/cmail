@@ -2,10 +2,10 @@
 //!
 //! A nameserver change can take 24–48 hours, longer than setup waits for it. While the window is
 //! open, a read in the background lists the configured domains every [`INTERVAL`], whichever screen
-//! is shown, and reads Cloudflare again only for the files whose zone is not settled yet: pending,
+//! is shown, and reads Cloudflare again only for those whose zone is not settled yet: pending,
 //! initializing, or not read so far. An active zone, or one that needs attention, is not read again
 //! until setup runs in the app, which may change it.
-//! A domain set up later, on the Setup screen or in a terminal, is found by the next listing.
+//! A domain is followed by its name, wherever its settings are. One set up later, on the Setup screen or in a terminal, is found by the next listing.
 //!
 //! A zone seen pending or initializing and then active is announced in a banner above every screen,
 //! which a screen reader reads out, and the Domains screen shows its new row without loading again.
@@ -16,14 +16,13 @@
 
 use crate::domains::{self, Lookup, Overview, Routing, Row};
 use crate::runner::{Message, Operation, Workers};
+use crate::site::Home;
 use crate::{setup::Wizard, Screen};
-use cmail::config::Place;
 use cmail::domains::State as Setup;
 use cmail::setup::Activation;
 use eframe::egui;
 use egui::accesskit::Live;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How often the pending domains are read again.
@@ -41,9 +40,10 @@ pub struct Notice {
 pub struct Recheck {
     /// When the next read starts; never once stopped.
     next: Option<Instant>,
-    /// The last zone status read for each domain, by where it is configured.
-    seen: HashMap<Place, String>,
-    running: Option<Operation<Vec<(Place, Row)>>>,
+    /// The last zone status read for each domain, by its name: where its settings are can change, such as when
+    /// they move to `domains.json`.
+    seen: HashMap<String, String>,
+    running: Option<Operation<Vec<Row>>>,
     /// Shown until dismissed, oldest first.
     notices: Vec<Notice>,
     /// Domains whose setup finished in the app: the setup announced their activation itself, so
@@ -90,13 +90,7 @@ impl Recheck {
     /// Take the read that ended, and show its rows in `overview` when the Domains screen has loaded;
     /// start the next read once it is due. The window is woken for it, so it runs while nothing else
     /// happens on screen.
-    pub fn update(
-        &mut self,
-        workers: &Workers,
-        window: &egui::Context,
-        config: &Path,
-        overview: Option<&mut Overview>,
-    ) {
+    pub fn update(&mut self, workers: &Workers, window: &egui::Context, home: &Home, overview: Option<&mut Overview>) {
         if let Some(running) = &self.running {
             match running.poll() {
                 None => return, // its end wakes the window
@@ -109,8 +103,8 @@ impl Recheck {
                     self.running = None;
                     // A listing that failed, such as a missing file, is tried again at the next read.
                     if let Ok(read) = read {
-                        let rows = self.settle(read);
-                        overview.into_iter().for_each(|overview| overview.merge(&rows));
+                        self.settle(&read);
+                        overview.into_iter().for_each(|overview| overview.merge(&read));
                     }
                 }
             }
@@ -122,24 +116,24 @@ impl Recheck {
             return;
         }
         self.next = Some(now + INTERVAL);
-        let settled: HashSet<Place> = self.settled().cloned().collect();
-        let path = config.to_path_buf();
+        let settled: HashSet<String> = self.settled().cloned().collect();
+        let home = home.clone();
         self.running = Some(Operation::start(workers, window, move |ctx| {
-            domains::reread(ctx, path, |place| !settled.contains(place))
+            domains::reread(ctx, &home, |domain| !settled.contains(domain))
         }));
     }
 
     /// The domains whose zone is not read again: active, or needing attention.
-    fn settled(&self) -> impl Iterator<Item = &Place> {
-        self.seen.iter().filter(|(_, status)| Activation::of(status) != Activation::Waiting).map(|(place, _)| place)
+    fn settled(&self) -> impl Iterator<Item = &String> {
+        self.seen.iter().filter(|(_, status)| Activation::of(status) != Activation::Waiting).map(|(domain, _)| domain)
     }
 
-    /// Note what a read found, with a notice for each zone that went from waiting to active; the rows.
+    /// Note what a read found, with a notice for each zone that went from waiting to active.
     /// A zone that could not be read keeps what was seen before, and is read again next time.
-    fn settle(&mut self, read: Vec<(Place, Row)>) -> Vec<Row> {
-        for (place, row) in &read {
+    fn settle(&mut self, read: &[Row]) {
+        for row in read {
             let Lookup::Found(status) = &row.zone else { continue };
-            let before = self.seen.insert(place.clone(), status.clone());
+            let before = self.seen.insert(row.domain.clone(), status.clone());
             let waited = before.is_some_and(|before| Activation::of(&before) == Activation::Waiting);
             let active = Activation::of(status) == Activation::Active;
             // A domain set up in the app was announced by that setup itself: the first read that
@@ -154,7 +148,6 @@ impl Recheck {
                 self.notices.push(Notice { domain: row.domain.clone(), unfinished });
             }
         }
-        read.into_iter().map(|(_, row)| row).collect()
     }
 }
 
@@ -250,6 +243,7 @@ fn notices(ui: &mut egui::Ui, recheck: &mut Recheck, screen: &mut Screen, wizard
 mod tests {
     use super::*;
     use crate::runner::tests::cloudflare;
+    use crate::site::tests::{private, split};
     use crate::tests::{environment, TempDir};
     use egui::accesskit::Role;
     use egui_kittest::{
@@ -257,7 +251,7 @@ mod tests {
         Harness,
     };
     use serde_json::{json, Value};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     fn row(domain: &str, setup: Setup, zone: Lookup<String>, routing: bool) -> Row {
@@ -269,12 +263,8 @@ mod tests {
         Lookup::Found(status.into())
     }
 
-    fn read(rows: &[(&str, Row)]) -> Vec<(Place, Row)> {
-        rows.iter().map(|(path, row)| (Place::File(path.into()), row.clone())).collect()
-    }
-
     fn settled(recheck: &Recheck) -> Vec<String> {
-        let mut settled: Vec<_> = recheck.settled().map(|place| place.path().display().to_string()).collect();
+        let mut settled: Vec<_> = recheck.settled().cloned().collect();
         settled.sort();
         settled
     }
@@ -284,27 +274,26 @@ mod tests {
         let mut recheck = Recheck::new();
         let ready = |domain, zone| row(domain, Setup::Ready, zone, true);
         // First sight: nothing is announced, whatever the status.
-        recheck.settle(read(&[
-            ("a", ready("a.example", found("pending"))),
-            ("b", ready("b.example", found("active"))),
-            ("c", ready("c.example", found("initializing"))),
-            ("d", ready("d.example", Lookup::Failed("HTTP 500".into()))),
-        ]));
+        recheck.settle(&[
+            ready("a.example", found("pending")),
+            ready("b.example", found("active")),
+            ready("c.example", found("initializing")),
+            ready("d.example", Lookup::Failed("HTTP 500".into())),
+        ]);
         assert_eq!(recheck.notices, []);
-        assert_eq!(settled(&recheck), ["b"], "only an active zone is not read again");
+        assert_eq!(settled(&recheck), ["b.example"], "only an active zone is not read again");
         // A failed read keeps what was seen; a zone that needs attention is not read again.
-        recheck.settle(read(&[
-            ("a", ready("a.example", Lookup::Failed("HTTP 500".into()))),
-            ("c", ready("c.example", found("moved"))),
-            ("d", ready("d.example", found("pending"))),
-        ]));
+        recheck.settle(&[
+            ready("a.example", Lookup::Failed("HTTP 500".into())),
+            ready("c.example", found("moved")),
+            ready("d.example", found("pending")),
+        ]);
         assert_eq!(recheck.notices, []);
-        assert_eq!(settled(&recheck), ["b", "c"]);
-        let rows = recheck.settle(read(&[
-            ("a", ready("a.example", found("active"))),
-            ("d", row("d.example", Setup::Incomplete, found("active"), false)),
-        ]));
-        assert_eq!(rows.len(), 2, "the rows come back to be shown");
+        assert_eq!(settled(&recheck), ["b.example", "c.example"]);
+        recheck.settle(&[
+            ready("a.example", found("active")),
+            row("d.example", Setup::Incomplete, found("active"), false),
+        ]);
         assert_eq!(
             recheck.notices,
             [
@@ -313,30 +302,61 @@ mod tests {
             ]
         );
         // Active again: no second notice.
-        recheck.settle(read(&[("a", ready("a.example", found("active")))]));
+        recheck.settle(&[ready("a.example", found("active"))]);
         assert_eq!(recheck.notices.len(), 2);
-        assert_eq!(settled(&recheck), ["a", "b", "c", "d"]);
+        assert_eq!(settled(&recheck), ["a.example", "b.example", "c.example", "d.example"]);
     }
 
     #[test]
     fn after_setup_settled_zones_are_read_again_as_on_first_sight() {
         let mut recheck = Recheck::new();
         let ready = |domain, status| row(domain, Setup::Ready, found(status), true);
-        recheck.settle(read(&[("a", ready("a.example", "active")), ("b", ready("b.example", "pending"))]));
+        recheck.settle(&[ready("a.example", "active"), ready("b.example", "pending")]);
         recheck.due();
-        let seen: Vec<_> = recheck.seen.keys().map(|place| place.path().display().to_string()).collect();
-        assert_eq!(seen, ["b"], "only the waiting zone is remembered");
+        let seen: Vec<_> = recheck.seen.keys().cloned().collect();
+        assert_eq!(seen, ["b.example"], "only the waiting zone is remembered");
         assert_eq!(settled(&recheck), Vec::<String>::new());
-        recheck.settle(read(&[("a", ready("a.example", "active")), ("b", ready("b.example", "active"))]));
+        recheck.settle(&[ready("a.example", "active"), ready("b.example", "active")]);
         assert_eq!(recheck.notices, [Notice { domain: "b.example".into(), unfinished: false }]);
     }
 
     #[test]
     fn email_routing_that_is_off_leaves_setup_unfinished() {
         let mut recheck = Recheck::new();
-        recheck.settle(read(&[("a", row("a.example", Setup::Ready, found("pending"), false))]));
-        recheck.settle(read(&[("a", row("a.example", Setup::Ready, found("active"), false))]));
+        recheck.settle(&[row("a.example", Setup::Ready, found("pending"), false)]);
+        recheck.settle(&[row("a.example", Setup::Ready, found("active"), false)]);
         assert_eq!(recheck.notices, [Notice { domain: "a.example".into(), unfinished: true }]);
+    }
+
+    /// The settings of a domain can move, as `cmail config migrate` moves them, while its zone is pending: it is the
+    /// same domain, so it is announced, and not read again after that.
+    #[test]
+    fn a_domain_is_followed_by_name_when_its_settings_move_to_domains_json() {
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let directory = TempDir::new();
+        let settings = |zone: &str| {
+            format!("DEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={zone}\n")
+        };
+        let env = private(&directory, ".env", &format!("DOMAIN=example.dev\n{}", settings(OTHER)));
+        let own = private(&directory, "domains/example.com.env", &format!("DOMAIN=example.com\n{}", settings(ZONE)));
+        let (url, pending) = cloudflare(routes("pending"));
+        std::env::set_var("CMAIL_CF_API", url);
+        let mut recheck = Recheck::new();
+        tick(&mut recheck, &env, None);
+        assert!(requests(&pending).contains(&format!("GET /zones/{ZONE}")));
+        assert_eq!((settled(&recheck), &recheck.notices), (vec!["example.dev".to_string()], &vec![]));
+
+        let record = |zone: &str| json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": zone});
+        let domains = json!({"example.dev": record(OTHER), "example.com": record(ZONE)});
+        std::fs::remove_file(own).unwrap();
+        split(&directory, "CLOUDFLARE_API_TOKEN=synthetic-token\n", &json!({"version": 1, "domains": domains}));
+        let (url, active) = cloudflare(routes("active"));
+        std::env::set_var("CMAIL_CF_API", url);
+        tick(&mut recheck, &env, None);
+        assert!(!requests(&active).iter().any(|request| request.contains(OTHER)), "example.dev was settled before");
+        assert_eq!(recheck.notices, [notice("example.com", true)]);
+        assert_eq!(settled(&recheck), ["example.com", "example.dev"]);
     }
 
     const ZONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -355,15 +375,16 @@ mod tests {
     /// Run one read to its end, as the window's frames would.
     fn tick(recheck: &mut Recheck, config: &Path, mut overview: Option<&mut Overview>) {
         let (workers, window) = (Workers::default(), egui::Context::default());
+        let home = Home::from(config.to_path_buf());
         // Not due(), which would forget the settled zones.
         recheck.next = Some(Instant::now());
-        recheck.update(&workers, &window, config, None);
+        recheck.update(&workers, &window, &home, None);
         assert!(recheck.running.is_some(), "a read that is due starts");
         let deadline = Instant::now() + Duration::from_secs(10);
         while recheck.running.is_some() {
             assert!(Instant::now() < deadline, "the read never ended");
             std::thread::sleep(Duration::from_millis(5));
-            recheck.update(&workers, &window, config, overview.as_deref_mut());
+            recheck.update(&workers, &window, &home, overview.as_deref_mut());
         }
     }
 
@@ -436,7 +457,7 @@ mod tests {
             "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={zone}\n"
         ));
         let ctx = egui::Context::default();
-        let mut app = crate::App::new(&ctx, config, Workers::default(), None, crate::Outcome::default());
+        let mut app = crate::App::new(&ctx, config.into(), Workers::default(), None, crate::Outcome::default());
         // Only the Domains screen's read asks for Email Routing itself, and it does so last.
         let routing = format!("GET /zones/{zone}/email/routing");
         let read = |requests: &crate::runner::tests::Log<String>| requests.lock().unwrap().contains(&routing);
@@ -469,7 +490,7 @@ mod tests {
         // through egui_kittest's eframe feature so the change stays out of Cargo.toml; the app
         // never reads it.
         let ctx = egui::Context::default();
-        let app = crate::App::new(&ctx, config, Workers::default(), None, crate::Outcome::default());
+        let app = crate::App::new(&ctx, config.into(), Workers::default(), None, crate::Outcome::default());
         let mut frame = eframe::Frame::_new_kittest();
         let mut window = crate::theme::harness().build_ui_state(
             move |ui, app: &mut crate::App| {
@@ -512,7 +533,7 @@ mod tests {
         let (workers, window) = (Workers::default(), egui::Context::default());
         let mut recheck = Recheck::new();
         recheck.stop();
-        recheck.update(&workers, &window, Path::new("/does/not/exist/cmail.env"), None);
+        recheck.update(&workers, &window, &PathBuf::from("/does/not/exist/cmail.env").into(), None);
         assert!(!recheck.running.is_some());
     }
 
@@ -520,11 +541,12 @@ mod tests {
     fn window(notices: Vec<Notice>, config: PathBuf) -> Harness<'static, (Recheck, Screen, Wizard)> {
         let mut recheck = Recheck::new();
         recheck.notices = notices;
+        let home = Home::from(config);
         let mut harness = crate::theme::harness().build_ui_state(
             move |ui, (recheck, screen, wizard): &mut (Recheck, Screen, Wizard)| {
                 banner(ui, recheck, screen, wizard);
                 if *screen == Screen::Setup {
-                    crate::setup::view(ui, wizard, &config);
+                    crate::setup::view(ui, wizard, &home);
                 }
             },
             (recheck, Screen::Addresses, Wizard::default()),
@@ -553,15 +575,15 @@ mod tests {
         let mut recheck = Recheck::new();
         let ready = |domain, status| row(domain, Setup::Ready, found(status), true);
         // While its setup runs, the recheck reads the domain's zone as pending.
-        recheck.settle(read(&[("a", row("a.example", Setup::Incomplete, found("pending"), false))]));
+        recheck.settle(&[row("a.example", Setup::Incomplete, found("pending"), false)]);
         // Its setup finishes in the app, and the read after it sees the zone active.
         recheck.setup_finished("a.example");
         recheck.due();
-        recheck.settle(read(&[("a", ready("a.example", "active"))]));
+        recheck.settle(&[ready("a.example", "active")]);
         assert_eq!(recheck.notices, [], "the activation the setup announced itself is not repeated");
         // One shot: a zone that waits again and then activates is announced.
-        recheck.settle(read(&[("a", ready("a.example", "pending"))]));
-        recheck.settle(read(&[("a", ready("a.example", "active"))]));
+        recheck.settle(&[ready("a.example", "pending")]);
+        recheck.settle(&[ready("a.example", "active")]);
         assert_eq!(recheck.notices, [notice("a.example", false)], "a later activation is announced");
     }
 
@@ -573,21 +595,21 @@ mod tests {
         let directory = TempDir::new();
         let config = directory.config("DOMAIN=example.com\nDEST_EMAIL=owner@example.net\n");
         let ctx = egui::Context::default();
-        let mut app = crate::App::new(&ctx, config, Workers::default(), None, crate::Outcome::default());
+        let mut app = crate::App::new(&ctx, config.into(), Workers::default(), None, crate::Outcome::default());
         // Mid-setup the recheck saw the zone pending, then active before email routing was on, and
         // another domain's activation was announced.
-        app.recheck.settle(read(&[("a", row("example.com", Setup::Incomplete, found("pending"), false))]));
-        app.recheck.settle(read(&[("a", row("example.com", Setup::Incomplete, found("active"), false))]));
-        app.recheck.settle(read(&[("b", row("other.example", Setup::Ready, found("pending"), true))]));
-        app.recheck.settle(read(&[("b", row("other.example", Setup::Ready, found("active"), true))]));
+        app.recheck.settle(&[row("example.com", Setup::Incomplete, found("pending"), false)]);
+        app.recheck.settle(&[row("example.com", Setup::Incomplete, found("active"), false)]);
+        app.recheck.settle(&[row("other.example", Setup::Ready, found("pending"), true)]);
+        app.recheck.settle(&[row("other.example", Setup::Ready, found("active"), true)]);
         assert_eq!(app.recheck.notices, [notice("example.com", true), notice("other.example", false)]);
         // The setup of example.com finished in the app; a setup that stopped sets up nothing.
         crate::setup::tests::finished_setup(&mut app.setup, "example.com");
         app.after_setup(&ctx);
         assert_eq!(app.recheck.notices, [notice("other.example", false)], "no stale continue-setup notice remains");
         // The reads after setup see the zone wait and then activate: not announced again.
-        app.recheck.settle(read(&[("a", row("example.com", Setup::Ready, found("pending"), true))]));
-        app.recheck.settle(read(&[("a", row("example.com", Setup::Ready, found("active"), true))]));
+        app.recheck.settle(&[row("example.com", Setup::Ready, found("pending"), true)]);
+        app.recheck.settle(&[row("example.com", Setup::Ready, found("active"), true)]);
         assert_eq!(
             app.recheck.notices,
             [notice("other.example", false)],
@@ -727,14 +749,12 @@ mod tests {
         // the app takes the run's end, which this harness never does.
         let broken = directory.config("DOMAIN=a.example\nDOMAIN=b.example\n");
         let (workers, ctx) = (Workers::default(), egui::Context::default());
+        let site = Home::from(broken).site().unwrap();
+        let request = crate::setup::Request { site, overrides: Default::default(), may_start: false };
         {
             let wizard = &mut window.state_mut().2;
             wizard.prefill("example.org", false);
-            wizard.start(
-                &workers,
-                &ctx,
-                crate::setup::Action::Preview(crate::setup::Request { path: broken, overrides: Default::default() }),
-            );
+            wizard.start(&workers, &ctx, crate::setup::Action::Preview(request));
         }
         assert!(window.state().2.busy(), "a setup is running");
         window.run();

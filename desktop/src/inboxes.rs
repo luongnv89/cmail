@@ -2,21 +2,20 @@
 //! Cloudflare account that owns the domain. Cloudflare keeps destination addresses per account, so
 //! one verification covers every domain in that account.
 //!
-//! The domains are the configuration file and the domain files in `domains/` beside it, as
+//! The domains are those in `domains.json`, or in the configuration file, and in the files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
 
 use crate::list;
 use crate::runner::{describe_for, with_hints};
+use crate::site::Home;
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
-use cmail::config::Config;
 use cmail::context::Context;
-use cmail::domains::{self, Entry, State as FileState};
+use cmail::domains::{Entry, State as FileState};
 use cmail::error::{die, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inbox {
@@ -78,11 +77,11 @@ struct Zone {
 /// Every configured domain's inboxes, by account. A domain that cannot be loaded is named with the
 /// reason and the hints its read reported, such as the token permission to add, and the others
 /// still show.
-pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Inboxes> {
-    let entries = domains::list(&path)?;
+pub fn load(ctx: &Context<'_>, home: &Home) -> Result<Inboxes> {
+    let entries = home.entries()?;
     if entries.is_empty() {
         // No file at all: say what the addresses screen says.
-        list::required(&Config::saved(path)?)?;
+        list::required(&home.site()?.config()?)?;
     }
     let (mut zones, mut skipped, mut destinations) = (Vec::new(), Vec::new(), HashMap::new());
     for entry in entries {
@@ -406,7 +405,7 @@ mod tests {
         }
         // A file that cannot be used is named, and the others still load.
         private("broken.example", "DOMAIN=other.example\n");
-        let inboxes = load(&Context::new(&Silent), path).unwrap();
+        let inboxes = load(&Context::new(&Silent), &path.into()).unwrap();
         let used = |names: &[&str]| names.iter().map(|d| format!("hello@{d}")).collect::<Vec<_>>();
         assert_eq!(
             shown(&inboxes),
@@ -475,7 +474,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        let inboxes = load(&Context::new(&Silent), path).unwrap();
+        let inboxes = load(&Context::new(&Silent), &path.into()).unwrap();
         assert_eq!(
             shown(&inboxes),
             [(
@@ -522,7 +521,7 @@ mod tests {
         let (url, _) = cloudflare(routes);
         std::env::set_var("CMAIL_CF_API", url);
 
-        let inboxes = load(&Context::new(&Silent), path).unwrap();
+        let inboxes = load(&Context::new(&Silent), &path.into()).unwrap();
         assert_eq!(inboxes.skipped.len(), 2, "{:?}", inboxes.skipped);
         assert_eq!(inboxes.skipped[0].0, "example.com");
         assert_eq!(
@@ -531,7 +530,7 @@ mod tests {
         );
         assert_eq!(inboxes.skipped[1].0, "example.org");
         let expected = format!(
-            "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
+            "zone does not match DOMAIN or returned malformed data; check the settings for example.org in the configuration file {} and the Cloudflare dashboard",
             other.display()
         );
         assert_eq!(inboxes.skipped[1].1, expected);
@@ -541,7 +540,7 @@ mod tests {
     #[test]
     fn a_missing_file_says_what_is_required() {
         let directory = TempDir::new();
-        let error = load(&Context::new(&Silent), directory.0.join("missing.env")).unwrap_err();
+        let error = load(&Context::new(&Silent), &directory.0.join("missing.env").into()).unwrap_err();
         assert_eq!(
             describe(&error),
             "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
@@ -562,7 +561,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        let inboxes = load(&Context::new(&Silent), path).unwrap();
+        let inboxes = load(&Context::new(&Silent), &path.into()).unwrap();
         assert_eq!(inboxes.skipped.len(), 2, "{:?}", inboxes.skipped);
         assert_eq!(inboxes.skipped[0].0, "example.com");
         assert_eq!(
@@ -571,7 +570,7 @@ mod tests {
         );
         assert_eq!(inboxes.skipped[1].0, "example.org");
         let expected = format!(
-            "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file {} are required; run setup on the Setup screen first",
+            "DOMAIN and CLOUDFLARE_API_TOKEN for example.org in the configuration file {} are required; run setup on the Setup screen first",
             other.display()
         );
         assert_eq!(inboxes.skipped[1].1, expected);

@@ -8,11 +8,11 @@
 //! gddy is looked for on PATH, then in the directories the app's operations get: an app opened from
 //! Finder does not get the PATH a shell sets up.
 
+use crate::site::Home;
 use cmail::config::{self, Config, Overrides};
 use cmail::context::Context;
 use cmail::error::{die, Result};
 use cmail::godaddy;
-use std::path::Path;
 
 /// The Setup screen's button that starts [`choose`].
 pub const CHOOSE: &str = "Choose GoDaddy domain";
@@ -32,9 +32,9 @@ impl Account {
         Account { env: config.get("GDDY_ENV").into(), pat: config.get("GDDY_PAT").into() }
     }
 
-    /// The one that the app's file at `config` gives now.
-    pub fn read(config: &Path) -> Result<Account> {
-        load(config).map(|config| Account::of(&config))
+    /// The one that the app's file gives now.
+    pub fn read(home: &Home) -> Result<Account> {
+        load(home).map(|config| Account::of(&config))
     }
 }
 
@@ -45,15 +45,15 @@ pub struct Chosen {
     pub account: Account,
 }
 
-fn load(config: &Path) -> Result<Config> {
+fn load(home: &Home) -> Result<Config> {
     let overrides = Overrides { registrar: Some("godaddy".into()), ..Overrides::default() };
-    Config::load(config.to_path_buf(), &overrides)
+    Config::load(home.file().to_path_buf(), &overrides)
 }
 
 /// Sign in to GoDaddy, then the domain to set up: one the account has, or a new one, bought once
-/// approved. GDDY_ENV and GDDY_PAT come from the app's file at `config`, which this never changes.
-pub fn choose(ctx: &Context<'_>, config: &Path) -> Result<Chosen> {
-    let config = load(config)?;
+/// approved. GDDY_ENV and GDDY_PAT come from the app's file, which this never changes.
+pub fn choose(ctx: &Context<'_>, home: &Home) -> Result<Chosen> {
+    let config = load(home)?;
     let domain = choose_domain(ctx, &config)?;
     Ok(Chosen { domain, account: Account::of(&config) })
 }
@@ -96,7 +96,7 @@ mod tests {
     use eframe::egui::accesskit::Role;
     use egui_kittest::{kittest::Queryable, Harness};
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     /// Signed out, and owns owned.example; example.com can be bought, and is the account's once
@@ -529,8 +529,7 @@ esac
         window.get_by_label("Setup stopped");
         let before = calls(&gddy).len();
         std::fs::write(&env, "CLOUDFLARE_API_TOKEN=synthetic-token\nGDDY_PAT=replaced-pat\n").unwrap();
-        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
-        press(&mut window, START);
+        press(&mut window, CONTINUE); // the first run saved the domain and its token
         reply(&mut window, "Yes");
         reply(&mut window, "Yes");
         window.get_by_label("Receiving is set up");
@@ -624,7 +623,7 @@ esac
         let config = directory.0.join("config.env");
         let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| {
             released.recv().unwrap();
-            choose(ctx, &config).map(|chosen| chosen.domain)
+            choose(ctx, &config.into()).map(|chosen| chosen.domain)
         });
         operation.stop_waiting();
         release.send(()).unwrap();
@@ -647,7 +646,7 @@ esac
         );
         let config = directory.0.join("config.env");
         let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| {
-            choose(ctx, &config).map(|chosen| chosen.domain)
+            choose(ctx, &config.into()).map(|chosen| chosen.domain)
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !calls(&gddy).iter().any(|call| call.starts_with("auth login")) {
@@ -679,7 +678,7 @@ esac
         );
         let config = directory.0.join("config.env");
         let operation = Operation::start(&workers, &egui::Context::default(), move |ctx| {
-            choose(ctx, &config).map(|chosen| chosen.domain)
+            choose(ctx, &config.into()).map(|chosen| chosen.domain)
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while calls(&gddy).is_empty() {

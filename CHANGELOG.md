@@ -19,6 +19,15 @@
   addresses forward elsewhere; `cmail forward` still does.
 - The app's sidebar shows the logo before the name, and below the screens the version
   that is running.
+- The app works with `domains.json`. Health, Settings, Send as and Sending are about its
+  default domain, or the only one, and no longer say that the configuration is
+  incomplete; with several domains and no default they say how to choose one. A change
+  is made for the domain on screen, also when another program has changed the default
+  one since, and the cron command names the domain. On Settings, the question about a
+  token says which domains use it. Setup continues a domain that is in `domains.json`,
+  and on a fresh start it creates `.env` and `domains.json`, as `cmail setup` does. A
+  problem of a domain that Settings does not edit names the domain beside the file
+  (#275).
 
 ## v0.9.0-beta.1 — 2026-12-24
 

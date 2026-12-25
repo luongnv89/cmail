@@ -1,4 +1,4 @@
-//! The Sending screen: Cloudflare Email Sending for the domain of the configuration file, as
+//! The Sending screen: Cloudflare Email Sending for one domain, the one whose plan is on screen, as
 //! `cmail sending enable` and `cmail notify` do it.
 //!
 //! The screen first shows the read-only plan of `cmail sending enable --dry-run`: the DNS records
@@ -13,8 +13,8 @@
 //! scheduled as typed — a line break in it, or a backslash right before a % — gets no command, and
 //! the screen says why and what to change.
 
-use crate::addresses::program;
 use crate::runner::{describe, AppWords, Operation, Workers};
+use crate::site::Site;
 use crate::State;
 use cmail::context::Context;
 use cmail::error::{Error, Result, Step, Words};
@@ -24,7 +24,6 @@ use cmail::output::Check;
 use cmail::sending::{Dmarc, Enable, Plan};
 use eframe::egui;
 use egui::accesskit::{Live, Role};
-use std::path::{Path, PathBuf};
 
 /// The screen's buttons. A next step names Enable sending too.
 pub const ENABLE: &str = "Enable sending";
@@ -107,16 +106,19 @@ const CRON_LINE_BREAK: &str =
 const CRON_BACKSLASH_PERCENT: &str =
     "a backslash right before % cannot be escaped reliably in crontab; remove the backslash or the % and send again to get a cron command";
 
-/// The crontab command that sends `message` as the screen sent it, through the file at `path`, or
-/// why none is offered. `cmail` is the program cron runs: give its full path, because cron runs
-/// with a short PATH. The file is always named, because cron does not set XDG_CONFIG_HOME, and
-/// every % is escaped, because cron turns an unescaped one into a line break. A message with a line
-/// break, or with a backslash right before a %, is declined with the reason instead: a line break
-/// would end the crontab line, and cron versions disagree on whether a backslash before % leaves
-/// the % escaped. The caller gives `path` absolute: cron would read a relative one from HOME, not
-/// from where the app ran.
-pub fn cron(cmail: &str, path: &Path, message: &Message) -> std::result::Result<String, &'static str> {
+/// The crontab command that sends `message` as the screen sent it, for the domain of `site`, or why
+/// none is offered. `cmail` is the program cron runs: give its full path, because cron runs with a
+/// short PATH. The file is always named, because cron does not set XDG_CONFIG_HOME, and by its absolute
+/// path, because cron would read a relative one from HOME, not from where the app ran. Every % is
+/// escaped, because cron turns an unescaped one into a line break. A message with a line break, or with
+/// a backslash right before a %, is declined with the reason instead: a line break would end the crontab
+/// line, and cron versions disagree on whether a backslash before % leaves the % escaped.
+pub fn cron(cmail: &str, site: &Site, message: &Message) -> std::result::Result<String, &'static str> {
+    let path = std::path::absolute(site.file()).unwrap_or_else(|_| site.file().to_path_buf());
     let mut words = vec![cmail.to_string(), "--config".into(), path.display().to_string()];
+    if site.is_split() {
+        words.extend(["--domain".into(), site.domain().into()]); // the file does not say which one
+    }
     words.extend(message.args());
     if words.iter().any(|word| word.contains(['\n', '\r'])) {
         return Err(CRON_LINE_BREAK);
@@ -132,22 +134,22 @@ pub fn cron(cmail: &str, path: &Path, message: &Message) -> std::result::Result<
 }
 
 /// The read-only plan for `dmarc`, as `cmail sending enable --dry-run --dmarc NAME` makes it.
-pub(crate) fn plan(ctx: &Context<'_>, path: PathBuf, dmarc: Dmarc) -> Result<Plan> {
-    Enable::load(path.clone(), dmarc)?.with_cmail(program(&path)).plan(ctx)
+pub(crate) fn plan(ctx: &Context<'_>, site: &Site, dmarc: Dmarc) -> Result<Plan> {
+    Enable::load(site.source(), dmarc)?.with_cmail(site.program()).plan(ctx)
 }
 
 /// Onboard the domain as `cmail sending enable --dmarc NAME` does, then make the plan again. An
 /// error when nothing was enabled.
-pub(crate) fn enable(ctx: &Context<'_>, path: PathBuf, dmarc: Dmarc) -> Result<Result<Plan>> {
-    Enable::load(path.clone(), dmarc)?.with_cmail(program(&path)).run_in(ctx)?;
-    Ok(plan(ctx, path, dmarc))
+pub(crate) fn enable(ctx: &Context<'_>, site: &Site, dmarc: Dmarc) -> Result<Result<Plan>> {
+    Enable::load(site.source(), dmarc)?.with_cmail(site.program()).run_in(ctx)?;
+    Ok(plan(ctx, site, dmarc))
 }
 
 /// Send `message` as `cmail notify` sends it: what Cloudflare answered, and the recipient.
-pub(crate) fn notify(ctx: &Context<'_>, path: PathBuf, message: Message) -> Result<(Sent, String)> {
+pub(crate) fn notify(ctx: &Context<'_>, site: &Site, message: Message) -> Result<(Sent, String)> {
     let [(_, subject), (_, to), (_, from)] = message.given();
     let options = Options::new(subject, to, from)?;
-    let notify = Notify::load(path.clone(), options, message.text)?.with_cmail(program(&path));
+    let notify = Notify::load(site.source(), options, message.text)?.with_cmail(site.program());
     let sent = notify.run_in(ctx)?;
     Ok((sent, notify.recipient().to_string()))
 }
@@ -210,6 +212,9 @@ enum Asked {
 /// What the Sending screen shows, what has been typed into it, and what it is doing.
 #[derive(Default)]
 pub struct Page {
+    /// The domain that the plan is for, or that is being read. Enable sending and the test message are for the
+    /// same one, also when another domain is the default one by then.
+    site: Option<Site>,
     /// None until the screen is first shown.
     plan: Option<State<Plan>>,
     /// Reading the plan.
@@ -228,8 +233,8 @@ pub struct Page {
     message: Message,
     /// Sending a test message.
     sending: Option<Operation<(Sent, String)>>,
-    /// The message being sent, and the file it is sent through.
-    outgoing: Option<(Message, PathBuf)>,
+    /// The message being sent, and the domain it is sent for.
+    outgoing: Option<(Message, Site)>,
     /// What the last test message did.
     sent: Option<Vec<String>>,
     /// The crontab command that sends the last message sent again, and whether it names cmail by
@@ -265,15 +270,16 @@ impl Page {
         (self.sent, self.cron, self.cron_declined, self.copied) = (None, None, None, false);
     }
 
-    /// Read the plan again, for the DMARC choice on screen. `keep` keeps the plan shown until the new
+    /// Read the plan of `site`, for the DMARC choice on screen. `keep` keeps the plan shown until the new
     /// one is read.
-    pub fn load(&mut self, workers: &Workers, window: &egui::Context, path: PathBuf, keep: bool) {
+    pub fn load(&mut self, workers: &Workers, window: &egui::Context, site: Result<Site>, keep: bool) {
         if !keep || self.plan.is_none() {
             self.plan = Some(State::Loading);
         }
         self.planned = self.choice;
         let dmarc = CHOICES[self.choice].dmarc;
-        self.loading = Some(Operation::start(workers, window, move |ctx| plan(ctx, path, dmarc)));
+        self.site = site.as_ref().ok().cloned();
+        self.loading = Some(Operation::start(workers, window, move |ctx| plan(ctx, &site?, dmarc)));
     }
 
     /// Something is running: the buttons are off until it ends.
@@ -346,9 +352,8 @@ impl Page {
                         Some(found) => (found.display().to_string(), true),
                         None => ("cmail".to_string(), false),
                     };
-                    if let Some((message, path)) = outgoing {
-                        let path = std::path::absolute(&path).unwrap_or(path);
-                        match cron(&cmail, &path, &message) {
+                    if let Some((message, site)) = outgoing {
+                        match cron(&cmail, &site, &message) {
                             Ok(line) => {
                                 self.cron = Some((line, full));
                                 self.cron_declined = None;
@@ -369,17 +374,17 @@ impl Page {
     }
 
     /// Start what the user asked for, unless something is running.
-    fn start(&mut self, asked: Asked, workers: &Workers, window: &egui::Context, path: &Path) {
+    fn start(&mut self, asked: Asked, workers: &Workers, window: &egui::Context) {
         if self.busy() {
             return;
         }
-        let path = path.to_path_buf();
+        let Some(site) = self.site.clone() else { return }; // no plan was read, so there is nothing to act on
         match asked {
             Asked::Choose => {
                 if self.choice != self.planned {
                     self.enabled = None; // it was about the other choice
                 }
-                self.load(workers, window, path, true)
+                self.load(workers, window, Ok(site), true)
             }
             Asked::Enable => {
                 // The last outcome goes, so a screen reader does not read it out again with the question.
@@ -388,20 +393,20 @@ impl Page {
                     self.forget_sent(); // a message that was not sent may be sent after this
                 }
                 let dmarc = CHOICES[self.choice].dmarc;
-                self.enabling = Some(Operation::start(workers, window, move |ctx| enable(ctx, path, dmarc)));
+                self.enabling = Some(Operation::start(workers, window, move |ctx| enable(ctx, &site, dmarc)));
             }
             Asked::Send => {
                 self.forget_sent();
                 self.pressed = Some(SEND);
                 let message = self.message.clone();
-                self.outgoing = Some((message.clone(), path.clone()));
-                self.sending = Some(Operation::start(workers, window, move |ctx| notify(ctx, path, message)));
+                self.outgoing = Some((message.clone(), site.clone()));
+                self.sending = Some(Operation::start(workers, window, move |ctx| notify(ctx, &site, message)));
             }
         }
     }
 
     /// Draw the Sending screen and start what the user asks for; true when the user asked to reload.
-    pub fn view(&mut self, ui: &mut egui::Ui, refocus: &mut bool, workers: &Workers, path: &Path) -> bool {
+    pub fn view(&mut self, ui: &mut egui::Ui, refocus: &mut bool, workers: &Workers) -> bool {
         let words = crate::Words {
             loading: ("Sending", "Reading the Email Sending plan…"),
             failed: "Could not read the Email Sending plan",
@@ -445,7 +450,7 @@ impl Page {
         // sending is only ever offered with the plan of the choice on screen.
         let asked = asked.or((self.choice != self.planned || self.reread).then_some(Asked::Choose));
         if let Some(asked) = asked {
-            self.start(asked, workers, ui.ctx(), path);
+            self.start(asked, workers, ui.ctx());
         }
         reload
     }
@@ -709,6 +714,7 @@ pub mod tests {
     use super::*;
     use crate::runner::tests::{done, question, serving, Log, Reply, ACCOUNT, ZONE};
     use crate::runner::{Answer, Kind};
+    use crate::site::tests::site;
     use crate::tests::{environment, Environment, Silent, TempDir};
     use cmail::sending::DmarcState;
     use egui_kittest::{
@@ -717,6 +723,7 @@ pub mod tests {
     };
     use serde_json::{json, Value};
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     /// The public DNS request for example.com's DMARC record.
@@ -797,7 +804,7 @@ pub mod tests {
             let directory = TempDir::new();
             let path = directory.config(&file(true));
             let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| {
-                enable(ctx, path, Dmarc::Reject)
+                enable(ctx, &site(path), Dmarc::Reject)
             });
             let asked = question(&operation);
             let shown = asked.shown.join("\n");
@@ -839,7 +846,7 @@ pub mod tests {
         let directory = TempDir::new();
         let path = directory.config(&file(true));
         let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| {
-            enable(ctx, path, Dmarc::Monitor)
+            enable(ctx, &site(path), Dmarc::Monitor)
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while operation.waiting().is_none() {
@@ -857,7 +864,7 @@ pub mod tests {
 
     #[test]
     fn the_cron_command_names_the_file_and_escapes_what_cron_and_the_shell_would_change() {
-        let path = Path::new("/home/me/My mail/it's.env");
+        let path = site("/home/me/My mail/it's.env");
         let message = Message {
             subject: " Disk 90% full ".into(),
             text: "it's done".into(),
@@ -865,24 +872,24 @@ pub mod tests {
             from: "alerts".into(),
         };
         assert_eq!(
-            cron("/usr/local/bin/cmail", path, &message),
+            cron("/usr/local/bin/cmail", &path, &message),
             Ok(
                 r"/usr/local/bin/cmail --config '/home/me/My mail/it'\''s.env' notify --subject 'Disk 90\% full' --from alerts 'it'\''s done'".to_string()
             )
         );
         let message = Message { text: "-1 day".into(), ..Message::default() };
         assert_eq!(
-            cron("cmail", Path::new("/c.env"), &message),
+            cron("cmail", &site("/c.env"), &message),
             Ok("cmail --config /c.env notify --subject 'cmail test' -- '-1 day'".to_string())
         );
         let message = Message { subject: "-1 day".into(), from: "--to".into(), ..Message::default() };
         assert_eq!(
-            cron("cmail", Path::new("/c.env"), &message),
+            cron("cmail", &site("/c.env"), &message),
             Ok("cmail --config /c.env notify '--subject=-1 day' --from=--to 'it works'".to_string())
         );
         let message = Message { text: "two\nlines".into(), ..Message::default() };
         assert_eq!(
-            cron("cmail", Path::new("/c.env"), &message),
+            cron("cmail", &site("/c.env"), &message),
             Err(CRON_LINE_BREAK),
             "a line break would end the crontab line"
         );
@@ -928,7 +935,7 @@ pub mod tests {
         crate::drop_exported_settings();
         serve(routes(vec![missing()], false));
         let directory = TempDir::new();
-        plan(&Context::new(&Silent), directory.config(&file(token)), dmarc).unwrap()
+        plan(&Context::new(&Silent), &site(directory.config(&file(token))), dmarc).unwrap()
     }
 
     /// The screen with `plan` read, drawn as the app draws it but starting nothing.
@@ -940,8 +947,7 @@ pub mod tests {
     fn shown(page: Page) -> Harness<'static, Page> {
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, page: &mut Page| {
-                let (workers, path) = (Workers::default(), PathBuf::from("/does/not/exist/cmail.env"));
-                page.view(ui, &mut false, &workers, &path);
+                page.view(ui, &mut false, &Workers::default());
             },
             page,
         );
@@ -1004,7 +1010,7 @@ pub mod tests {
     fn the_cron_command_names_a_relative_file_by_its_absolute_path() {
         let sent = Sent { message_id: Some("m1".into()), delivered: Vec::new(), queued: Vec::new() };
         let mut page = Page {
-            outgoing: Some((Message::default(), PathBuf::from("relative.env"))),
+            outgoing: Some((Message::default(), site("relative.env"))),
             sending: Some(Operation::start(&Workers::default(), &egui::Context::default(), move |_| {
                 Ok((sent, "owner@example.net".to_string()))
             })),
@@ -1102,9 +1108,9 @@ pub mod tests {
             |ui, window: &mut Window| {
                 window.page.finished(&mut window.dialog);
                 if window.page.unread() {
-                    window.page.load(&window.workers, ui.ctx(), window.path.clone(), false);
+                    window.page.load(&window.workers, ui.ctx(), Ok(site(&window.path)), false);
                 }
-                window.page.view(ui, &mut false, &window.workers, &window.path);
+                window.page.view(ui, &mut false, &window.workers);
                 let answer = match window.dialog.front_mut() {
                     Some((question, typed)) => crate::dialog(ui.ctx(), question, typed),
                     None => None,
@@ -1234,13 +1240,13 @@ pub mod tests {
         // in the message text or in another field.
         for text in [r"Disk 90\% full", r"\%", r"a\%b", r"100\%"] {
             let message = Message { text: text.into(), ..Message::default() };
-            assert_eq!(cron("cmail", Path::new("/c.env"), &message), Err(CRON_BACKSLASH_PERCENT), "{text}");
+            assert_eq!(cron("cmail", &site("/c.env"), &message), Err(CRON_BACKSLASH_PERCENT), "{text}");
         }
         let message = Message { subject: r"90\%".into(), ..Message::default() };
-        assert_eq!(cron("cmail", Path::new("/c.env"), &message), Err(CRON_BACKSLASH_PERCENT));
+        assert_eq!(cron("cmail", &site("/c.env"), &message), Err(CRON_BACKSLASH_PERCENT));
         // A % with no backslash before it still gets a command, escaped for cron.
         let message = Message { text: "Disk 90% full".into(), ..Message::default() };
-        assert!(cron("cmail", Path::new("/c.env"), &message).is_ok(), "a plain % is escaped and offered");
+        assert!(cron("cmail", &site("/c.env"), &message).is_ok(), "a plain % is escaped and offered");
     }
 
     #[test]
@@ -1345,7 +1351,7 @@ pub mod tests {
         let run = Operation::start(&window.state().workers, &window.ctx, move |ctx| {
             let mut quick = Context::new(ctx.prompts);
             quick.wait_timeout = 1;
-            enable(&quick, path, Dmarc::Monitor)
+            enable(&quick, &site(path), Dmarc::Monitor)
         });
         window.state_mut().page.enabling = Some(run);
         settle(&mut window);
@@ -1370,7 +1376,7 @@ pub mod tests {
         let directory = TempDir::new();
         let path = directory.config(&file(true));
         let mut page = Page::default();
-        page.load(&Workers::default(), &egui::Context::default(), path, false);
+        page.load(&Workers::default(), &egui::Context::default(), Ok(site(path)), false);
         let deadline = Instant::now() + Duration::from_secs(10);
         while page.busy() {
             page.finished(&mut crate::Dialogs::new());
@@ -1406,7 +1412,7 @@ pub mod tests {
         (state.page.choice, state.page.planned) = (0, 0);
         state.page.loading = Some(Operation::start(&state.workers, &context, move |ctx| {
             released.recv().ok();
-            plan(ctx, path, Dmarc::Auto)
+            plan(ctx, &site(path), Dmarc::Auto)
         }));
         window.run();
         let none = format!("none: {}", CHOICES[1].does);
@@ -1432,7 +1438,7 @@ pub mod tests {
         let no_domain = format!(
             "DEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\nCF_SENDING_TOKEN=synthetic-sending-token\n"
         );
-        let without_domain = plan(&Context::new(&Silent), directory.config(&no_domain), Dmarc::Auto).unwrap();
+        let without_domain = plan(&Context::new(&Silent), &site(directory.config(&no_domain)), Dmarc::Auto).unwrap();
         assert_eq!(without_domain.domain, "");
         let window = drawn(without_domain);
         window.get_by_label("Sending (DOMAIN not set)");
@@ -1445,7 +1451,7 @@ pub mod tests {
         let no_zone = format!(
             "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ACCOUNT_ID={ACCOUNT}\nCF_SENDING_TOKEN=synthetic-sending-token\n"
         );
-        let without_zone = plan(&Context::new(&Silent), directory.config(&no_zone), Dmarc::Auto).unwrap();
+        let without_zone = plan(&Context::new(&Silent), &site(directory.config(&no_zone)), Dmarc::Auto).unwrap();
         let window = drawn(without_zone);
         window.get_by_label("Sending for example.com");
         window.get_by_label("blocked: CF_ZONE_ID is not set.");
@@ -1465,7 +1471,7 @@ pub mod tests {
         let send = |plan: Plan| {
             let mut page = Page {
                 plan: Some(State::Loaded(plan)),
-                outgoing: Some((Message::default(), directory.0.join("cmail.env"))),
+                outgoing: Some((Message::default(), site(directory.0.join("cmail.env")))),
                 sending: Some(Operation::start(&Workers::default(), &egui::Context::default(), move |_| {
                     Ok((
                         Sent { message_id: Some("m1".into()), delivered: Vec::new(), queued: Vec::new() },
@@ -1515,7 +1521,7 @@ pub mod tests {
         let unreadable = directory.0.join("unreadable.env");
         std::fs::write(&unreadable, "DOMAIN=example.com\n").unwrap();
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let error = match plan(&Context::new(&Silent), unreadable, Dmarc::Auto) {
+        let error = match plan(&Context::new(&Silent), &site(unreadable), Dmarc::Auto) {
             Err(error) => error,
             Ok(_) => panic!("a file the read refuses, no plan"),
         };
@@ -1577,7 +1583,7 @@ pub mod tests {
             let prompts = Elapsed;
             let mut ctx = Context::new(&prompts);
             ctx.wait_timeout = 1;
-            match enable(&ctx, directory.config(&file(true)), Dmarc::Monitor) {
+            match enable(&ctx, &site(directory.config(&file(true))), Dmarc::Monitor) {
                 Err(error) => error,
                 Ok(_) => panic!("none mode never onboards while _dmarc is missing"),
             }
@@ -1611,7 +1617,7 @@ pub mod tests {
         let mut window = open(vec![missing()]);
         press(&mut window, ENABLE);
         // The command is for the file that the app was opened on, which is not the default one.
-        let cmail = program(&window.state().path);
+        let cmail = crate::site::program(&window.state().path);
         assert!(cmail.starts_with("cmail --config '"), "{cmail}");
         window.get_by_label(&format!("Do you send as @example.com from Gmail ({cmail} send-as) or any other service?"));
         window.get_by_label("Yes").click();
@@ -1666,5 +1672,49 @@ pub mod tests {
         let named = Plan { domain: "example.com".into(), dmarc: None, actions: Vec::new() };
         assert_eq!(heading(&named), "Sending for example.com");
         assert_eq!(summary(&named), "Read-only Email Sending plan");
+    }
+
+    /// With `domains.json`, the domain is the one whose plan is on screen, also after another program has changed the
+    /// default one.
+    #[test]
+    fn a_message_is_sent_for_the_domain_on_screen_and_its_cron_command_names_it() {
+        let _environment = environment();
+        crate::drop_exported_settings();
+        let (_, bodies) = serve(routes(vec![present()], true));
+        let directory = TempDir::new();
+        let record = json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": ZONE,
+            "account_id": ACCOUNT});
+        let store = json!({"version": 1, "default": "example.com",
+            "domains": {"example.com": record, "example.org": {"destination": "org@example.net"}}});
+        let tokens = "CLOUDFLARE_API_TOKEN=synthetic-token\nCF_SENDING_TOKEN=synthetic-sending-token\n";
+        let env = crate::site::tests::split(&directory, tokens, &store);
+        let (workers, window) = (Workers::default(), egui::Context::default());
+        let end = |page: &mut Page| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while page.busy() {
+                page.finished(&mut crate::Dialogs::new());
+                assert!(Instant::now() < deadline, "the operation never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut page = Page::default();
+        page.load(&workers, &window, Ok(site(&env)), false);
+        end(&mut page);
+        let Some(State::Loaded(plan)) = &page.plan else { panic!("the plan was not read") };
+        assert_eq!(
+            (plan.domain.as_str(), refused(plan)),
+            ("example.com", Some("Email Sending is already enabled for example.com.".into()))
+        );
+
+        cmail::domains::set_default(&env, "example.org").unwrap();
+        page.message.from = "hello".into();
+        page.start(Asked::Send, &workers, &window);
+        end(&mut page);
+        assert_eq!(page.sent.as_ref().unwrap()[0], "Sent (message_id m1) to owner@example.net");
+        let bodies = bodies.lock().unwrap();
+        let (_, sent) = bodies.iter().find(|(request, _)| request.ends_with("/email/sending/send")).unwrap();
+        assert!(sent.contains("hello@example.com"), "{sent}");
+        let (line, _) = page.cron.expect("a cron command once the message is sent");
+        assert!(line.contains(&format!(" --config {} --domain example.com notify ", env.display())), "{line}");
     }
 }
