@@ -3661,6 +3661,75 @@ mod tests {
         assert_eq!(inboxes.accounts[0].domains, ["example.com", "example.org"]);
     }
 
+    #[test]
+    fn a_row_that_the_recheck_reads_replaces_the_one_on_screen_and_stays() {
+        let mut several = Several::new();
+        several.read_everything();
+        let zones = |several: &Several| {
+            let Some(State::Loaded(overview)) = &several.app.domains.state else { panic!("no domains") };
+            overview.rows.iter().map(Row::zone_text).collect::<Vec<_>>()
+        };
+        let Some(State::Loaded(overview)) = &several.app.domains.state else { panic!("no domains") };
+        let pending = Row { zone: domains::Lookup::Found("pending".into()), ..overview.rows[0].clone() };
+        several.app.domains.merge(&[pending]);
+        assert_eq!(zones(&several), ["pending", "active", "active"]);
+        several.app.recheck.due();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while zones(&several)[0] == "pending" {
+            several.app.recheck_domains(&several.ctx);
+            assert!(!several.app.domains.busy(), "the screen does not load again");
+            assert!(Instant::now() < deadline, "the row never changed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Another domain that is read again leaves it as it is.
+        several.app.domains.forget(&several.site("example.org"));
+        several.app.load_domains(&several.ctx);
+        several.settle(Answer::No);
+        assert_eq!(zones(&several), ["active", "active", "active"]);
+    }
+
+    #[test]
+    fn an_import_is_about_no_domain_on_screen_and_reads_only_the_new_one() {
+        let mut several = Several::new();
+        several.read_everything();
+        let text = format!("DOMAIN=example.net\nCLOUDFLARE_API_TOKEN=shared-token\nCF_ZONE_ID={}\n", id('f'));
+        let source = site::tests::private(&several._directory, "old.env", &text);
+        several.app.change_settings(&several.ctx, settings::Action::Import(vec![source]));
+        let asked = several.settle(Answer::Yes);
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("Add the settings in these files to "), "{asked:?}");
+        assert_eq!((several.unread(), several.read()), (vec![], vec![]), "the other domains are as they were");
+        let Some(State::Loaded(listings)) = &several.app.addresses.state else { panic!("no addresses") };
+        assert_eq!((listings.domains.len(), listings.skipped[0].0.as_str()), (3, "example.net"), "it has no zone here");
+    }
+
+    #[test]
+    fn the_first_domain_is_shown_with_the_outcome_of_the_import_that_added_it() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        let env = site::tests::split(&directory, "", &json!({"version": 1, "domains": {}}));
+        let source = site::tests::private(&directory, "old.env", "DOMAIN=example.net\n");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, env.into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        assert_eq!(app.shown.domain(), "");
+        app.kept().settings.state = Some(State::Loaded(settings::load(app.shown.clone()).unwrap()));
+        app.change_settings(&ctx, settings::Action::Import(vec![source]));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.kept.values().any(|kept| kept.changing.is_some()) {
+            app.finish_kept(&ctx);
+            if let Some((question, _)) = app.dialog.pop_front() {
+                question.answer(Answer::Yes);
+            }
+            assert!(Instant::now() < deadline, "the import never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.shown.domain(), "example.net");
+        let Some(State::Loaded(settings)) = &app.kept().settings.state else { panic!("the settings are not there") };
+        assert!(settings.changed() && settings.import && settings.site.domain() == "example.net");
+    }
+
     /// The table loads other domains again after the change, and the dialog over it must not offer the old inbox.
     #[test]
     fn after_a_change_the_dialog_has_the_new_inbox_picked_while_other_domains_load() {
