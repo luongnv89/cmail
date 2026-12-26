@@ -192,8 +192,8 @@ that, a banner above every screen offers what `cmail config migrate` does: one
 - **Not now** hides the banner until the app starts again.
 
 As the command does, it moves only the default files, so with `--config` on a file
-elsewhere there is no banner. The way back to 0.8.0 is a command that only
-`cmail config migrate` prints.
+elsewhere there is no banner. The command also prints how to go back to 0.8.0, only in
+the run that moves the files, and the app does not: to have that, use the command instead.
 
 ## Check it offline
 

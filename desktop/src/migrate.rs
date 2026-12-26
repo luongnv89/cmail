@@ -12,6 +12,7 @@ use crate::site::Home;
 use crate::{theme, Dialogs};
 use cmail::config;
 use cmail::context::Context;
+use cmail::domains;
 use cmail::error::{Input, Part, Result, Step, Words};
 use cmail::migrate::{self, Done};
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
@@ -42,6 +43,9 @@ pub enum Ended {
 
 /// Show the plan for the files at `default` and do it after a yes.
 pub fn run(ctx: &Context<'_>, default: &Path) -> Result<Ended> {
+    if domains::is_fresh(default) {
+        return Ok(Ended::Nothing("The old files are gone, so there is nothing to move.".into()));
+    }
     let plan = migrate::plan(default)?;
     let preview = "to see one first, use Preview on the Setup screen";
     let lines = plan.lines(preview, "in a terminal, run cmail domains import").join("\n");
@@ -176,7 +180,7 @@ pub struct Offer {
     /// A run failed: it can have stopped with `domains.json` in use and old files left, which another one removes.
     stopped: bool,
     running: Option<Operation<Ended>>,
-    /// What the last run did, or why it stopped, until it is closed.
+    /// What the last run did, or why it stopped, until it is closed or another run ends that was not declined.
     outcome: Vec<String>,
     /// The button had the keyboard focus when it was pressed. A click leaves no focus ring the user did not cause.
     keyboard: bool,
@@ -204,7 +208,6 @@ impl Offer {
         if self.busy() {
             return;
         }
-        self.outcome.clear();
         let default = config::default_path();
         self.running = Some(Operation::start(workers, window, move |ctx| run(ctx, &default)));
     }
@@ -297,7 +300,7 @@ pub mod tests {
     use crate::runner::tests::{cloudflare, Log};
     use crate::site::tests::{private, split};
     use crate::tests::{app_window, environment, selector_value, shown_screen, tree_text, Environment, TempDir};
-    use crate::{selector, settings, App, Outcome, Screen, State};
+    use crate::{addresses, selector, settings, setup, App, Outcome, Screen, State};
     use egui::accesskit::Role;
     use egui_kittest::{kittest::NodeT, kittest::Queryable, Harness};
     use serde_json::json;
@@ -488,6 +491,8 @@ pub mod tests {
             opened.ask(SHOW);
             opened.shows(&PLAN);
             opened.shows(&["The default domain is example.com.", QUESTION]);
+            let is_off = |opened: &Opened| opened.window.get_by_label("Reload").accesskit_node().is_disabled();
+            assert!(is_off(&opened), "nothing on the screen below can start a change now");
             assert_eq!(opened.tree(), before, "nothing before the answer");
             if no == "Escape" {
                 opened.window.key_press(egui::Key::Escape);
@@ -496,6 +501,7 @@ pub mod tests {
                 opened.answer(no);
             }
             assert_eq!(opened.tree(), before, "{no}: no file and no backup");
+            assert!(!is_off(&opened));
             assert!(opened.has(OFFER) && opened.has(SHOW), "{no}: it is still offered");
             assert_eq!(opened.window.query_all_by_label_contains("cancelled").count(), 0, "a no is not a failure");
         }
@@ -687,6 +693,10 @@ pub mod tests {
         assert_eq!((app.home.selected(), app.shown.is_split()), (Some("example.org"), true));
         opened.ask(SHOW);
         opened.shows(&["domains.json is in use already; remove what is left of the old files."]);
+        opened.answer("No");
+        opened.shows(&["Stopped: domains.json is in use, but could not delete "]); // that is still so
+        assert!(!opened.has(OFFER));
+        opened.ask(SHOW);
         fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
         opened.answer("Yes");
         opened.shows(&["Removed what was left of the old files."]);
@@ -721,6 +731,38 @@ pub mod tests {
         opened.press("No");
         opened.wait("the change never ended", |app| !app.changing());
         assert!(!opened.window.get_by_label(SHOW).accesskit_node().is_disabled() && !opened.has(WAIT));
+    }
+
+    #[test]
+    fn a_setup_an_address_and_sending_are_changes_too() {
+        let mut opened = Opened::selecting(&files(), Some("example.org"), egui::vec2(1040.0, 900.0));
+        let app = opened.window.state_mut();
+        let (workers, ctx) = (Workers::default(), egui::Context::default());
+        assert!(!app.changing());
+        let request = setup::Request { site: app.shown.clone(), overrides: Default::default(), may_start: false };
+        app.setup.start(&workers, &ctx, setup::Action::Preview(request));
+        assert!(app.changing(), "a setup");
+        app.setup = setup::Wizard::default();
+        assert!(!app.changing());
+        let (domain, address) = ("example.org".into(), "hello@example.org".into());
+        let change = addresses::Change { domain, address, inbox: "new@example.net".into() };
+        app.panel.start(&workers, &ctx, &app.home, change);
+        assert!(app.changing(), "an address");
+        app.panel = addresses::Panel::default();
+        assert!(!app.changing());
+        app.kept().sending.enable_with(Operation::start(&workers, &ctx, |_| cmail::error::die("stopped")));
+        assert!(app.changing(), "sending");
+    }
+
+    #[test]
+    fn files_that_are_gone_by_now_are_not_moved() {
+        let mut opened = Opened::new(&files()[..1]);
+        fs::remove_file(&opened.env).unwrap();
+        opened.press(SHOW);
+        opened.wait("the run never ended", |app| !app.migrate.busy());
+        opened.shows(&["The old files are gone, so there is nothing to move."]);
+        assert_eq!(opened.tree(), BTreeMap::new());
+        assert!(!opened.has(SHOW) && opened.has(CLOSE));
     }
 
     #[test]
