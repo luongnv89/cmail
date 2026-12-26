@@ -3585,6 +3585,53 @@ mod tests {
         assert_eq!(accounts, [&read('b'), &read('e')]);
     }
 
+    #[test]
+    fn the_screens_about_every_domain_wait_for_a_free_slot() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let mut held = Vec::new();
+        for _ in 0..runner::LOADS {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (started, has_started) = std::sync::mpsc::channel();
+            let load = Operation::load(&several.app.workers, &several.ctx, move |_| {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+                Ok(())
+            });
+            has_started.recv_timeout(Duration::from_secs(10)).unwrap();
+            held.push((release, load));
+        }
+        several.read();
+        several.app.addresses.clear();
+        several.app.load(&several.ctx);
+        several.app.load_inboxes(&several.ctx);
+        several.app.load_domains(&several.ctx);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(several.read(), Vec::<&str>::new(), "four loads are running");
+        drop(held);
+        several.settle(Answer::No);
+        assert_eq!(several.read(), ["example.com", "example.org", "example.dev"]);
+    }
+
+    #[test]
+    fn addresses_that_cannot_be_read_say_what_the_token_needs() {
+        let refused = json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}]});
+        let _environment = environment();
+        drop_exported_settings();
+        let routes = HashMap::from([(format!("GET /zones/{ZONE}"), vec![Reply::Status(403, refused)])]);
+        std::env::set_var("CMAIL_CF_API", serving(routes).0);
+        let directory = TempDir::new();
+        let config =
+            directory.config(&format!("DOMAIN=example.com\nCLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\n"));
+        let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
+        settle_addresses(&mut app);
+        let Some(State::Failed(error)) = &app.addresses.state else { panic!("the addresses loaded") };
+        let lines: Vec<&str> = error.lines().collect();
+        assert_eq!(lines.len(), 2, "{error}");
+        assert!(lines[0].starts_with("Cloudflare API error: GET /zones/"), "{error}");
+        assert_eq!(lines[1], "Warning: check Zone Resources includes example.com; grant Zone > Zone > Read");
+    }
+
     /// Enable sending can save a token of the domain's own. Its screen has read the plan again by itself.
     #[test]
     fn a_token_that_enable_sending_saves_is_shown_on_the_other_screens() {
