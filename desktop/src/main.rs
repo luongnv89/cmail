@@ -1457,6 +1457,10 @@ fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
     let area = egui::ScrollArea::both().auto_shrink([false, true]).content_margin(egui::Margin::symmetric(REACH, 0));
     // Not a scope: that would widen the screen, and move what is drawn below the area out of line.
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
+    let content = |ui: &mut egui::Ui| {
+        content(ui);
+        scroll_to_focused(ui);
+    };
     let shown = area.show(&mut child, content).inner_rect;
     ui.advance_cursor_after_rect(child.min_rect().intersect(screen));
     shown
@@ -1492,6 +1496,29 @@ fn scroll_by_page(ui: &egui::Ui) {
         (egui::Key::End, egui::vec2(0.0, -all)),
     ];
     scroll_on(ui, keys);
+}
+
+/// Scroll the widget that has just got the keyboard focus into view, if it is in the scroll area `ui` is in: egui does
+/// not. Only once, so the user can scroll away from it, and not when the screen scrolls to something else, such as the
+/// outcome of a change. Call it after the content.
+fn scroll_to_focused(ui: &egui::Ui) {
+    if ui.memory(|memory| memory.top_modal_layer().is_some()) {
+        return; // the focus is in the dialog
+    }
+    let focused = ui.memory(egui::Memory::focused);
+    let last = egui::Id::unique("last focused widget");
+    let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(last), focused));
+    let Some(id) = focused.filter(|_| focused != before) else { return };
+    let target = ui.ctx().viewport(|viewport| {
+        let pass = &viewport.this_pass;
+        let ((layer, area), (its_layer, place)) = (pass.widgets.order(ui.unique_id())?, pass.widgets.order(id)?);
+        // What the area holds comes after it; what is drawn below the area is not there yet.
+        let is_here = its_layer == layer && place > area && pass.scroll_target.iter().all(Option::is_none);
+        pass.widgets.get(id).filter(|_| is_here).map(|widget| widget.rect)
+    });
+    if let Some(rect) = target {
+        ui.scroll_to_rect(rect, None);
+    }
 }
 
 fn scroll_on<const N: usize>(ui: &egui::Ui, keys: [(egui::Key, egui::Vec2); N]) {

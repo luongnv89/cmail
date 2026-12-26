@@ -773,6 +773,43 @@ pub mod tests {
         assert!(app.changing(), "sending");
     }
 
+    /// `cmail config migrate` can do it in a terminal while the banner is on screen.
+    #[test]
+    fn files_that_were_moved_meanwhile_are_read_again_and_nothing_is_asked() {
+        let mut opened = Opened::selecting(&files(), Some("example.org"), egui::vec2(1040.0, 900.0));
+        let (env, (done, ended)) = (opened.env.clone(), std::sync::mpsc::channel());
+        let _elsewhere = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| {
+            let moved = migrate::plan(&env)?.run(ctx, true)?;
+            let _ = done.send(moved.moved);
+            Ok(())
+        });
+        assert_eq!(ended.recv(), Ok(Some(3)));
+        assert!(opened.has(OFFER) && opened.has(SHOW), "the banner does not know yet");
+        let moved = opened.tree();
+        opened.press(SHOW);
+        opened.wait("the run never ended", |app| !app.migrate.busy());
+        assert!(opened.window.state().dialog.is_empty(), "there is nothing to say yes to");
+        opened.shows(&["domains.json is in use already; there is nothing to migrate."]);
+        assert!(!opened.has(SHOW) && opened.has(CLOSE));
+        let app = opened.window.state();
+        assert_eq!((app.home.selected(), app.shown.is_split()), (Some("example.org"), true));
+        assert_eq!(opened.tree(), moved);
+    }
+
+    /// Where the plan names what to do next, it is what the app has for it, or a command for a terminal.
+    #[test]
+    fn the_plan_names_the_next_steps_in_the_words_of_the_app() {
+        let mut files = files();
+        files[1].1 += "DRY_RUN=1\n";
+        files.push(("work.env", "DOMAIN=example.edu\nDEST_EMAIL=me@example.edu\n".into()));
+        let mut opened = Opened::new(&files);
+        opened.ask(SHOW);
+        opened.shows(&[
+            "is no longer only a preview — to see one first, use Preview on the Setup screen",
+            "work.env; to add it: in a terminal, run cmail domains import ",
+        ]);
+    }
+
     #[test]
     fn files_that_are_gone_by_now_are_not_moved() {
         let mut opened = Opened::new(&files()[..1]);
@@ -833,6 +870,57 @@ pub mod tests {
         opened.wait("the change never ended", |app| !app.changing());
         assert!(!opened.has(WAIT));
         assert!(opened.window.get_by_label(LATER).is_focused(), "the change ended");
+    }
+
+    /// The banner takes room from the screen below, so more of it starts out of view. What Tab reaches there scrolls into
+    /// view, once: the page can be scrolled away from it, and the focus outside the page leaves the page where it is.
+    #[test]
+    fn what_the_keyboard_reaches_below_the_banner_scrolls_into_view() {
+        let size = egui::vec2(1040.0, 680.0);
+        for (screen, label) in [(Screen::Setup, setup::START), (Screen::Settings, "Import")] {
+            let mut opened = Opened::selecting(&files(), Some("example.org"), size);
+            opened.window.state_mut().setup.prefill("example.edu", false); // a new domain has every field
+            opened.window.state_mut().screen = screen;
+            shown_screen(&mut opened.window);
+            assert!(opened.has(OFFER));
+            // The page ends at the bottom margin of 24.
+            let end = size.y + 8.0 - 24.0;
+            let place = |opened: &Opened| opened.window.get_by_role_and_label(Role::Button, label).rect();
+            let at_first = place(&opened);
+            assert!(at_first.bottom() > end, "{label} starts out of view: {at_first:?}");
+            let mut presses = 0;
+            while !opened.window.get_by_role_and_label(Role::Button, label).is_focused() {
+                presses += 1;
+                assert!(presses < 80, "Tab never got to {label}");
+                opened.window.key_press(egui::Key::Tab);
+                opened.window.run_steps(2);
+            }
+            opened.window.run_steps(30);
+            let banner = opened.window.get_by_label(LATER).rect();
+            let is_seen = |rect: egui::Rect| rect.top() > banner.bottom() && rect.bottom() <= end;
+            assert!(is_seen(place(&opened)), "{label}: {:?}", place(&opened));
+
+            opened.window.hover_at(place(&opened).center());
+            let wheel = |opened: &mut Opened, down: f32| {
+                opened.window.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -down),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                opened.window.run_steps(30);
+            };
+            wheel(&mut opened, -1000.0);
+            assert!(opened.window.get_by_role_and_label(Role::Button, label).is_focused());
+            assert_eq!(place(&opened), at_first, "{label}: the wheel scrolls away from the focus");
+            wheel(&mut opened, 1000.0);
+            let scrolled = place(&opened);
+            assert!(scrolled.bottom() < at_first.bottom());
+            opened.window.get_by_role_and_label(Role::Button, LATER).focus();
+            opened.window.run_steps(30);
+            assert_eq!(place(&opened), scrolled, "the banner's button is not on the page");
+        }
     }
 
     #[test]
