@@ -736,11 +736,18 @@ fn app_next(recovery: &Recovery) -> String {
 }
 
 /// [`app_next`] for a stopped setup of `domain`. The Settings screen edits only one domain, so for another one the
-/// advice names the command that changes the setting there.
+/// advice names the command that changes the setting there. One without settings yet has only the form.
 fn next_for(home: &Home, domain: &str, recovery: &Recovery) -> String {
-    let (advice, site) = (app_next(recovery), home.site_of(domain));
+    let (mut advice, site) = (app_next(recovery), home.site_of(domain));
     if home.is_on_settings(&site) {
         return advice;
+    }
+    let has_settings = match site.is_split() {
+        true => !site.config().is_ok_and(|saved| saved.is_unconfigured()),
+        false => config::exists_or_link(site.file()),
+    };
+    if !has_settings {
+        advice = advice.replace(", or any setting on the Settings screen", ""); // config set would refuse it
     }
     // The setting that the advice is about: a token can be shared, and is then not changed for one domain.
     let steps = [("Cloudflare API token", "CLOUDFLARE_API_TOKEN"), ("GoDaddy authentication", "GDDY_PAT")];
@@ -1156,7 +1163,15 @@ pub mod tests {
                 let of_default = next_for(&home, "example.com", &recovery(step));
                 assert_eq!(of_default, app_next(&recovery(step)), "{step}: the default domain is on that screen");
             }
+            // Nothing is saved for this one, so no command can change a setting of it.
+            let advice = next_for(&home, "new.example", &recovery("Configuration"));
+            assert_eq!(advice, "Next: set the domain, the inbox that receives the mail and the addresses in the form on this screen (a bare domain such as example.com; local parts only, e.g. hello,contact). Keep the config private.");
         }
+        // Setup creates the domain's own file before it checks the answers, and config set works on that.
+        let file = single.0.join("config.env");
+        let own = domain_file(&file, "new.example", "");
+        let advice = next_for(&Home::from(file), "new.example", &recovery("Configuration"));
+        assert!(advice.contains(&named(&own, " --domain new.example")), "{advice}");
     }
 
     /// Nothing is saved yet, so the file is for no domain; the form and the Settings screen are still the way on.

@@ -29,6 +29,8 @@ pub struct Setting {
     pub shown: String,
     /// What a change starts with: the value, unless it is a token or redacted.
     pub start: String,
+    /// A token of the domain's own beside `domains.json`: it cannot be removed, only replaced.
+    pub own_token: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,7 +78,8 @@ pub fn load(site: Site) -> Result<Settings> {
                 (false, false) => value.clone(),
             };
             let start = if value == "<redacted>" { String::new() } else { value };
-            Setting { key, secret, shown, start }
+            let own_token = secret && config.token_key(key).is_some_and(|used| used != key);
+            Setting { key, secret, shown, start, own_token }
         })
         .collect();
     Ok(Settings { site, rows, outcome: None, import: false })
@@ -105,6 +108,9 @@ fn set(ctx: &Context<'_>, site: &Site, key: &'static str, value: &str) -> Result
     if site.is_split() && config::is_secret(key) {
         return set_token(ctx, site, change, key, value);
     }
+    if site.is_split() {
+        refuse_unsaved(site, key, value)?;
+    }
     let of_domain = match site.domain() {
         domain if site.is_split() && !domain.is_empty() => format!(" for {domain}"),
         _ => String::new(),
@@ -115,6 +121,21 @@ fn set(ctx: &Context<'_>, site: &Site, key: &'static str, value: &str) -> Result
     site.check_place()?; // again: the question can stay open for long
     config::set_checked(|| site.config(), None, key, value)?;
     Ok(vec![format!("Updated {key} (value hidden).")])
+}
+
+/// The core's refusal of a change that `domains.json` never takes, to be shown instead of a question: another DOMAIN,
+/// or a setting without a domain to save it for. This saves nothing. DRY_RUN is refused after the question, as the core
+/// refuses it only while it saves.
+fn refuse_unsaved(site: &Site, key: &str, value: &str) -> Result<()> {
+    let saved = site.config()?;
+    if saved.token_key(key).is_none() {
+        return Ok(()); // domains.json is gone by now, and a single file takes every setting
+    }
+    match key {
+        "DOMAIN" => config::set_checked(|| Ok(saved), None, key, value),
+        _ if site.domain().is_empty() => saved.check_saveable(),
+        _ => Ok(()),
+    }
 }
 
 /// Change the token `key` that the domain uses beside `domains.json`: its own if it names one, else the shared one.
@@ -386,14 +407,18 @@ fn outcome(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) {
 fn change(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<Action> {
     let (key, typed) = form.editing.as_mut()?;
     let key = *key;
-    let secret = settings.rows.iter().any(|row| row.key == key && row.secret);
+    let row = settings.rows.iter().find(|row| row.key == key);
+    let (secret, own_token) = row.map_or((false, false), |row| (row.secret, row.own_token));
     ui.add_space(8.0);
     let heading = if secret { format!("Replacing {key}") } else { format!("Changing {key}") };
     crate::subheading(ui, &heading);
-    let hint = if secret {
-        "Type the new token. It is saved as typed and never shown. An empty field removes the token."
-    } else {
-        "An empty field clears the setting."
+    let hint = match (secret, own_token) {
+        (true, true) => {
+            "Type the new token. It is saved as typed and never shown. The field must not be empty: this domain has a \
+             token of its own."
+        }
+        (true, false) => "Type the new token. It is saved as typed and never shown. An empty field removes the token.",
+        (false, _) => "An empty field clears the setting.",
     };
     let label = ui.label(format!("New value of {key}. {hint}"));
     let field = ui.add(egui::TextEdit::singleline(typed).id(field_id(key)).password(secret)).labelled_by(label.id);
@@ -1130,6 +1155,60 @@ mod tests {
         assert_eq!(shown(&settings, "DEST_EMAIL").0, "new@example.net");
         let saved = |domain| Config::saved_in_split(env.clone(), domain).unwrap().get("DEST_EMAIL").to_string();
         assert_eq!((saved("example.com"), saved("example.org")), ("new@example.net".into(), "org@example.net".into()));
+    }
+
+    #[test]
+    fn with_domains_json_a_change_that_is_never_saved_is_refused_without_a_question() {
+        let fixed = "DOMAIN cannot be changed: domains.json has the settings of each domain; nothing was saved";
+        let none = "the domain is required, because domains.json has the settings of each domain; nothing was saved";
+        let directory = TempDir::new();
+        let env = three(&directory);
+        let store = directory.0.join("domains.json");
+        let refuse = |site: Site, key: &'static str, value: &str, refused: &str| {
+            let before = [&env, &store].map(|path| std::fs::read(path).unwrap());
+            let (asked, settings) = run_on(site, save_of(key, value), None);
+            assert_eq!((asked, outcome(&settings)), (None, Err(refused.into())), "{key}");
+            assert_eq!([&env, &store].map(|path| std::fs::read(path).unwrap()), before, "{key}");
+        };
+        refuse(site(&env), "DOMAIN", "example.net", fixed);
+        // Several domains and no default: the screen has no domain to save a setting for.
+        let text = std::fs::read_to_string(&store).unwrap();
+        let mut without: serde_json::Value = serde_json::from_str(&text).unwrap();
+        without.as_object_mut().unwrap().remove("default");
+        std::fs::write(&store, without.to_string()).unwrap();
+        let no_domain = Home::from(env.clone()).site_if_any();
+        assert_eq!(no_domain.domain(), "");
+        let settings = [("DEST_EMAIL", "a@example.net"), ("ADDRESSES", ""), ("DRY_RUN", "1")];
+        for (key, value, refused) in
+            settings.map(|(key, value)| (key, value, none)).into_iter().chain([("DOMAIN", "example.net", fixed)])
+        {
+            refuse(no_domain.clone(), key, value, refused);
+        }
+    }
+
+    #[test]
+    fn the_token_field_promises_to_remove_only_a_token_that_can_be_removed() {
+        const REMOVES: &str =
+            "Type the new token. It is saved as typed and never shown. An empty field removes the token.";
+        const OWN: &str =
+            "Type the new token. It is saved as typed and never shown. The field must not be empty: this \
+            domain has a token of its own.";
+        let (single, beside) = (TempDir::new(), TempDir::new());
+        let home = Home::from(three(&beside));
+        let token = "CLOUDFLARE_API_TOKEN";
+        for (site, key, hint) in [
+            (site(file(&single)), token, REMOVES),
+            (home.site_of("example.com"), token, REMOVES),
+            (home.site_of("example.org"), "GDDY_PAT", REMOVES),
+            (home.site_of("example.org"), token, OWN),
+        ] {
+            let domain = site.domain().to_string();
+            let mut window = window(load(site).unwrap());
+            window.get_by_label(&format!("Replace {key}")).click();
+            window.run();
+            let said = format!("New value of {key}. {hint}");
+            assert!(tree_text(&window).contains(&said), "{domain}, {key}: {:?}", tree_text(&window));
+        }
     }
 
     /// `cmail config migrate` can move the settings while they are on screen. A token of the file is then the shared
