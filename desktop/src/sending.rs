@@ -309,7 +309,7 @@ impl Page {
 
     /// Enabling or sending: the DMARC choice is off until it ends. Reading the plan leaves it on, so
     /// a choice made from the keyboard keeps the focus.
-    fn writing(&self) -> bool {
+    pub fn writing(&self) -> bool {
         self.enabling.is_some() || self.sending.is_some()
     }
 

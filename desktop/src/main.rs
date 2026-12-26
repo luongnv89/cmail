@@ -5,6 +5,8 @@
 //! and tests as `cmail sending enable` and `cmail notify` do, and the steps of `cmail send-as` as a
 //! checklist.
 //!
+//! It can also move the files of cmail 0.8.0 to `domains.json`, as `cmail config migrate` does.
+//!
 //! It links the cmail core and uses only its configuration files: [`site`] says which domain a screen is for and where
 //! the settings of that domain are. Every core operation runs through [`runner`], whose dialogs show what a change
 //! does and ask first.
@@ -16,6 +18,7 @@ mod health;
 mod inboxes;
 mod kept;
 mod list;
+mod migrate;
 #[cfg(test)]
 mod parity;
 mod recheck;
@@ -230,6 +233,8 @@ struct App {
     setup: setup::Wizard,
     /// Pending domains read again in the background, and the banner of those that became active.
     recheck: recheck::Recheck,
+    /// The banner that offers to move the files of cmail 0.8.0 to `domains.json`.
+    migrate: migrate::Offer,
     /// The questions waiting for an answer; the front one is on screen.
     dialog: Dialogs,
     workers: Workers,
@@ -258,6 +263,7 @@ impl App {
             offline: health::Offline::default(),
             setup: setup::Wizard::default(),
             recheck: recheck::Recheck::new(),
+            migrate: migrate::Offer::default(),
             dialog: Dialogs::new(),
             workers,
             screenshot,
@@ -290,6 +296,7 @@ impl App {
             self.choices = choices;
         }
         self.select(selected);
+        self.migrate.look(&self.home);
     }
 
     /// Read the sidebar again before a load of a screen about one domain: the domain to load. An error when there is none.
@@ -549,6 +556,34 @@ impl App {
         self.load(ctx);
     }
 
+    /// Whether a change is in progress that saves settings, or can: the files must not move under it.
+    fn changing(&self) -> bool {
+        let changes = |kept: &Kept| kept.changing.is_some() || kept.sending.writing();
+        self.setup.busy() || self.panel.busy() || self.kept.values().any(changes)
+    }
+
+    /// The files of the old layout were moved, or some of them. Every domain has its settings in another place then,
+    /// so each screen reads all of them again when next shown, and the one on show now. The same domain stays
+    /// selected, and what was typed for a domain goes with it.
+    fn after_migration(&mut self, ctx: &egui::Context) {
+        if self.stamps.renew(&self.home).is_empty() {
+            self.refresh(); // nothing that a screen shows has changed
+            return;
+        }
+        self.addresses.clear();
+        self.inboxes.clear();
+        self.domains.clear();
+        for (site, mut kept) in std::mem::take(&mut self.kept) {
+            kept.forget();
+            let domain = site.domain();
+            let now = if domain.is_empty() { self.home.shared() } else { self.home.site_of(domain) };
+            self.kept.insert(now, kept);
+        }
+        self.load(ctx);
+        self.recheck.stop(); // it reads the old files
+        self.recheck.due();
+    }
+
     /// Read pending domains again when due, whichever screen is shown; the Domains screen
     /// shows what was read.
     fn recheck_domains(&mut self, ctx: &egui::Context) {
@@ -738,6 +773,9 @@ impl eframe::App for App {
             self.after_setup(ctx);
         }
         self.finish_kept(ctx);
+        if self.migrate.finished(&mut self.dialog) {
+            self.after_migration(ctx);
+        }
         self.recheck_domains(ctx);
         self.take_screenshot(ctx);
     }
@@ -775,10 +813,17 @@ impl eframe::App for App {
             margin.bottom += 2 * 26;
         }
         let page = egui::Frame::NONE.fill(theme::SURFACE).inner_margin(margin);
+        let changing = self.changing();
         let (reload, stop) = egui::CentralPanel::default()
             .frame(page)
             .show(ui, |ui| {
                 recheck::banner(ui, &mut self.recheck, &mut screen, &mut self.setup);
+                if migrate::banner(ui, &mut self.migrate, changing) {
+                    self.migrate.start(&self.workers, ui.ctx());
+                }
+                if self.migrate.busy() {
+                    ui.disable(); // no change starts while the files move
+                }
                 if self.asks(screen) {
                     let above = |ui: &mut egui::Ui| {
                         if screen == Screen::SendAs {
@@ -867,6 +912,7 @@ impl eframe::App for App {
         self.domains = Every::default();
         self.panel = addresses::Panel::default();
         self.setup = setup::Wizard::default();
+        self.migrate = migrate::Offer::default();
         self.kept.clear();
         self.recheck.stop();
     }
@@ -925,6 +971,9 @@ fn dialog(ctx: &egui::Context, question: &Question, typed: &mut String) -> Optio
         egui::ScrollArea::vertical().max_height(room).stick_to_bottom(at_end).show(ui, |ui| {
             for line in shown {
                 ui.label(line);
+            }
+            if matches!(kind, Kind::Confirm(_) | Kind::Choose { .. } | Kind::Pause) {
+                scroll_by_page(ui); // no field here needs the keys
             }
         });
         let mut answer = None;
@@ -1408,6 +1457,10 @@ fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
     let area = egui::ScrollArea::both().auto_shrink([false, true]).content_margin(egui::Margin::symmetric(REACH, 0));
     // Not a scope: that would widen the screen, and move what is drawn below the area out of line.
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
+    let content = |ui: &mut egui::Ui| {
+        content(ui);
+        scroll_to_focused(ui);
+    };
     let shown = area.show(&mut child, content).inner_rect;
     ui.advance_cursor_after_rect(child.min_rect().intersect(screen));
     shown
@@ -1428,16 +1481,47 @@ fn scroll_with_keys(ui: &egui::Ui) {
     if ui.ctx().text_edit_focused() || ui.memory(|memory| memory.top_modal_layer().is_some()) {
         return;
     }
-    let (clip, all) = (ui.clip_rect(), ui.min_rect().height());
-    let (page, side) = (clip.height() * 0.8, clip.width() * 0.8);
+    scroll_by_page(ui);
+    let side = ui.clip_rect().width() * 0.8;
+    scroll_on(ui, [(egui::Key::ArrowLeft, egui::vec2(side, 0.0)), (egui::Key::ArrowRight, egui::vec2(-side, 0.0))]);
+}
+
+/// Page Up, Page Down, Home and End scroll what `ui` is in.
+fn scroll_by_page(ui: &egui::Ui) {
+    let (page, all) = (ui.clip_rect().height() * 0.8, ui.min_rect().height());
     let keys = [
         (egui::Key::PageUp, egui::vec2(0.0, page)),
         (egui::Key::PageDown, egui::vec2(0.0, -page)),
         (egui::Key::Home, egui::vec2(0.0, all)),
         (egui::Key::End, egui::vec2(0.0, -all)),
-        (egui::Key::ArrowLeft, egui::vec2(side, 0.0)),
-        (egui::Key::ArrowRight, egui::vec2(-side, 0.0)),
     ];
+    scroll_on(ui, keys);
+}
+
+/// Scroll the widget that has just got the keyboard focus into view, if it is in the scroll area `ui` is in: egui does
+/// not. Only once, so the user can scroll away from it, and not when the screen scrolls to something else, such as the
+/// outcome of a change. Call it after the content.
+fn scroll_to_focused(ui: &egui::Ui) {
+    if ui.memory(|memory| memory.top_modal_layer().is_some()) {
+        return; // the focus is in the dialog
+    }
+    let focused = ui.memory(egui::Memory::focused);
+    let last = egui::Id::unique("last focused widget");
+    let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(last), focused));
+    let Some(id) = focused.filter(|_| focused != before) else { return };
+    let target = ui.ctx().viewport(|viewport| {
+        let pass = &viewport.this_pass;
+        let ((layer, area), (its_layer, place)) = (pass.widgets.order(ui.unique_id())?, pass.widgets.order(id)?);
+        // What the area holds comes after it; what is drawn below the area is not there yet.
+        let is_here = its_layer == layer && place > area && pass.scroll_target.iter().all(Option::is_none);
+        pass.widgets.get(id).filter(|_| is_here).map(|widget| widget.rect)
+    });
+    if let Some(rect) = target {
+        ui.scroll_to_rect(rect, None);
+    }
+}
+
+fn scroll_on<const N: usize>(ui: &egui::Ui, keys: [(egui::Key, egui::Vec2); N]) {
     for (key, delta) in keys {
         if ui.input(|input| input.key_pressed(key)) {
             ui.scroll_with_delta(delta);
@@ -1726,11 +1810,13 @@ mod tests {
     }
 
     /// The environment is one per process and tests run in threads: tests that change it take
-    /// turns, and leave no exported setting behind and PATH and XDG_CONFIG_HOME as they were.
+    /// turns, and leave no exported setting behind and PATH and XDG_CONFIG_HOME as they were. Public DNS cannot be reached.
     pub fn environment() -> Environment {
         static ENVIRONMENT: Mutex<()> = Mutex::new(());
         let guard = ENVIRONMENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let kept = ["PATH", "XDG_CONFIG_HOME"].map(|name| (name, std::env::var_os(name)));
+        // No test asks public DNS: one that needs an answer serves it.
+        std::env::set_var("CMAIL_DOH_URL", "http://127.0.0.1:9/dns-query");
         Environment { kept, _guard: guard }
     }
 
@@ -3436,7 +3522,11 @@ mod tests {
                 ]);
             }
             lists.extend(routes.into_iter().map(|(request, result)| (request, vec![Reply::Result(result)])));
+            lists.extend(DOMAINS.map(|(domain, ..)| {
+                (format!("GET /dns-query?name=_dmarc.{domain}&type=TXT"), vec![sending::tests::missing()])
+            }));
             let (url, requests, _) = serving(lists);
+            std::env::set_var("CMAIL_DOH_URL", format!("{url}/dns-query"));
             std::env::set_var("CMAIL_CF_API", url);
             // As setup saves them: without the account.
             let record =
@@ -3647,7 +3737,7 @@ mod tests {
 
     /// A window that draws `app` and takes what its operations did, as the real one does. The harness puts a margin of 8
     /// around the app, which the real window does not have.
-    fn app_window(app: App, size: egui::Vec2) -> Harness<'static, App> {
+    pub fn app_window(app: App, size: egui::Vec2) -> Harness<'static, App> {
         let mut window = theme::harness().build_ui_state(
             |ui, app: &mut App| {
                 let mut frame = eframe::Frame::_new_kittest();
@@ -3662,7 +3752,7 @@ mod tests {
     }
 
     /// Draw frames until the screen on show has been read.
-    fn shown_screen(window: &mut Harness<'_, App>) {
+    pub fn shown_screen(window: &mut Harness<'_, App>) {
         let deadline = Instant::now() + Duration::from_secs(10);
         window.step();
         while window.state().unread() || window.state().busy() {
@@ -3674,7 +3764,7 @@ mod tests {
     }
 
     /// The value of the selector, as a screen reader reads it with its name.
-    fn selector_value(window: &Harness<'_, App>) -> Option<String> {
+    pub fn selector_value(window: &Harness<'_, App>) -> Option<String> {
         let selector = window.get_by_role_and_label(Role::ComboBox, selector::NAME);
         let node = selector.accesskit_node();
         if cfg!(target_os = "linux") {

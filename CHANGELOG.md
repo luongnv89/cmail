@@ -40,6 +40,16 @@
   With all of them selected, Settings, Sending and Send as ask for a domain and load
   nothing, and Health checks the default one and says so. Addresses, Inboxes and Domains
   list every domain, whichever is selected (#277).
+- The app offers to move v0.8.0 files to `domains.json`, in a banner above every screen.
+  **Show the plan** shows what `cmail config migrate` prints and then asks; No changes
+  nothing, and Yes writes the same files as the command, the backup included. Then every
+  screen reads its domains again, and the same domain stays selected. **Not now** hides
+  the banner until the app starts again. As the command does, it moves only the files at
+  the default location (#278).
+- In the app's dialogs, Page Up, Page Down, Home and End scroll a long text above a
+  question that is answered with buttons (#278).
+- In the app, a control that Tab reaches outside the visible part of a screen scrolls
+  into view (#278).
 
 ## v0.9.0-beta.1 — 2026-12-24
 

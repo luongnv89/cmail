@@ -531,6 +531,7 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, home: &Home) -> Option<Actio
         progress(ui, wizard);
         outcome(ui, wizard, home);
         crate::scroll_with_keys(ui);
+        crate::scroll_to_focused(ui);
     });
     asked
 }

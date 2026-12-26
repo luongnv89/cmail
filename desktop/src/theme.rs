@@ -339,6 +339,13 @@ pub fn invert(ui: &mut egui::Ui) {
     visuals.selection.stroke.color = SURFACE;
 }
 
+/// The frame of an offer above every screen, which stays there until it is answered: only outlined, so that the black
+/// band is left for news.
+pub fn offer_frame() -> egui::Frame {
+    let line = Stroke::new(1.0, LINE);
+    egui::Frame::NONE.stroke(line).corner_radius(CornerRadius::same(RADIUS)).inner_margin(Margin::symmetric(16, 12))
+}
+
 /// The frame of the banner above every screen: a black band, the one inverted region.
 pub fn banner_frame() -> egui::Frame {
     egui::Frame::NONE.fill(TEXT).corner_radius(CornerRadius::same(RADIUS)).inner_margin(Margin::symmetric(16, 12))

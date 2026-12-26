@@ -7,11 +7,13 @@
 //! share one file between the two: a change one makes shows in the other when it reads again.
 //!
 //! An app task that adds an action adds its case to [`cases`]. The Sending screen's actions leave the
-//! file as it was and write other bodies than a rule, so they have their own [`sending_cases`].
+//! file as it was and write other bodies than a rule, so they have their own [`sending_cases`]. Moving the files to
+//! `domains.json` is about a whole directory, so it has a test of its own.
 //!
 //! Needs `cmail` built: `cargo build` at the repository root, or `CMAIL_BIN` set to the binary.
 
 use crate::addresses::{self, Change};
+use crate::migrate;
 use crate::runner::tests::{next, recording, rule, serving, Reply, ACCOUNT, ZONE};
 use crate::runner::{describe, Answer, Kind, Message, Operation, Workers};
 use crate::sending;
@@ -25,10 +27,10 @@ use cmail::error::Result;
 use cmail::sending::Dmarc;
 use eframe::egui;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// What the app does, as its screen starts it.
 #[derive(Clone)]
@@ -285,32 +287,35 @@ fn newest(directory: &Path) -> SystemTime {
     latest
 }
 
-/// Run `cmail --config PATH ARGS` at a terminal that types `typed`, against the Cloudflare at
-/// `url`, with no exported setting and nothing else to read; its standard output and standard
-/// error, after it exited 0.
+/// Run `cmail --config PATH ARGS` as [`at_terminal`] does; its standard output and standard error, after it exited 0.
 fn run_cli(path: &Path, url: &str, args: &[&str], typed: &str) -> (String, String) {
-    let home = TempDir::new();
+    let args = [&["--config", path.to_str().unwrap()], args].concat();
+    let (code, stdout, stderr) = at_terminal(&TempDir::new(), url, &args, typed);
+    assert_eq!(code, Some(0), "cmail {args:?} failed:\n{stdout}{stderr}");
+    (stdout, stderr)
+}
+
+/// Run `cmail ARGS` at a terminal that types `typed`, against the Cloudflare at `url`, with no exported setting and
+/// its default files in `home`; its exit code, standard output and standard error.
+fn at_terminal(home: &TempDir, url: &str, args: &[&str], typed: &str) -> (Option<i32>, String, String) {
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tty_answer.py");
     let output = Command::new("python3")
         .arg(helper)
         .arg(typed)
         .arg(cmail())
-        .arg("--config")
-        .arg(path)
         .args(args)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &home.0)
-        .env("XDG_CONFIG_HOME", home.0.join("config"))
+        .env("XDG_CONFIG_HOME", &home.0)
         .env("LANG", "C.UTF-8")
         .env("NO_COLOR", "1")
         .env("CMAIL_CF_API", url)
         .env("CMAIL_DOH_URL", format!("{url}/dns-query"))
         .output()
         .expect("python3 runs desktop/tests/tty_answer.py");
-    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    assert!(output.status.success(), "cmail {args:?} failed ({}):\n{stdout}{stderr}", output.status);
-    (stdout.into_owned(), stderr.into_owned())
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (output.status.code(), text(&output.stdout), text(&output.stderr))
 }
 
 /// The questions `cmail` asked in `stderr`, each the text between its `?` mark and its `[y/N]`.
@@ -476,6 +481,81 @@ fn a_setting_the_app_saves_shows_in_cmail_when_it_reads_again() {
 
     run_app(&App::Set("NOTIFY_FROM", "alerts"), &path).1.unwrap();
     assert_eq!(shown("NOTIFY_FROM"), "alerts");
+}
+
+/// Everything in the directory of the default files, with a backup under a name without its time.
+fn left_by(home: &TempDir) -> BTreeMap<String, (u32, String)> {
+    let time = "backup-YYYYMMDD-HHMMSS".len();
+    let named = |name: String| if name.starts_with("backup-") { format!("backup{}", &name[time..]) } else { name };
+    migrate::tests::tree(&home.0.join("cmail")).into_iter().map(|(name, data)| (named(name), data)).collect()
+}
+
+/// The banner's button and `cmail config migrate` (#278): the same plan, the same questions, and then the same files
+/// with the same modes, the backup included. Neither asks Cloudflare.
+#[test]
+fn the_app_moves_the_files_as_cmail_config_migrate_does() {
+    let _environment = environment();
+    crate::drop_exported_settings();
+    let mut mixed = migrate::tests::files();
+    mixed[1].1 += "GDDY_PAT=token-pat\nGDDY_ENV=ote\nREGISTRAR=godaddy\n";
+    mixed[2].1 += "CLOUDFLARE_API_TOKEN__SPARE=token-spare\n";
+    mixed.push(("domains/example.com.env", mixed[0].1.replace("alerts", "unused"))); // the default file goes first
+    let only_own = migrate::tests::files().split_off(1);
+    let (yes, no) = (Answer::Yes, Answer::No);
+    let cases = [
+        ("several domains", migrate::tests::files(), vec![yes.clone()], "y\n"),
+        ("every kind of token", mixed, vec![yes.clone()], "y\n"),
+        ("one domain", migrate::tests::files()[..1].to_vec(), vec![yes.clone()], "y\n"),
+        ("a default domain chosen", migrate::tests::without_default(), vec![Answer::Pick(1), yes.clone()], "2\ny\n"),
+        ("no default domain", only_own, vec![Answer::Pick(2), yes], "3\ny\n"),
+        ("no", migrate::tests::files(), vec![no.clone()], "n\n"),
+        ("no after a choice", migrate::tests::without_default(), vec![Answer::Pick(0), no], "1\nn\n"),
+    ];
+    for (name, files, answers, typed) in cases {
+        let (url, _, requests) = recording(HashMap::new());
+        std::env::set_var("CMAIL_CF_API", &url);
+        let (app, cli) = (TempDir::new(), TempDir::new());
+        let env = migrate::tests::write(&app, &files);
+        migrate::tests::write(&cli, &files);
+        let before = left_by(&app);
+        assert_eq!(before, left_by(&cli));
+
+        std::env::set_var("XDG_CONFIG_HOME", &app.0); // put back when the test ends
+        assert_eq!(cmail::config::default_path(), env, "never the real one");
+        let (mut offer, mut dialog, mut shown) = (migrate::Offer::default(), crate::Dialogs::new(), Vec::new());
+        let changes = answers.last() == Some(&Answer::Yes);
+        let mut answers = answers.into_iter();
+        offer.start(&Workers::default(), &egui::Context::default());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while offer.busy() {
+            assert!(Instant::now() < deadline, "{name}: the app never ended");
+            offer.finished(&mut dialog);
+            let Some((question, _)) = dialog.pop_front() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let (Kind::Confirm(text) | Kind::Choose { question: text, .. }) = &question.kind else {
+                panic!("{name}: the app asked {:?}", question.kind)
+            };
+            shown.push((question.shown.join("\n\n"), text.clone()));
+            question.answer(answers.next().unwrap_or_else(|| panic!("{name}: one question too many")));
+        }
+        assert_eq!(answers.next(), None, "{name}: a question too few");
+
+        let (code, stdout, stderr) = at_terminal(&cli, &url, &["config", "migrate"], typed);
+        assert_eq!(code, Some(if changes { 0 } else { 1 }), "{name}: {stdout}{stderr}");
+        assert_eq!(left_by(&app), left_by(&cli), "{name}: the files the app left, then those cmail left");
+        assert_eq!(left_by(&app) != before, changes, "{name}");
+        let printed = (stdout + &stderr).replace(&cli.0.display().to_string(), "HOME");
+        for (index, (plan, question)) in shown.iter().enumerate() {
+            let plan = plan.replace(&app.0.display().to_string(), "HOME");
+            // Only the app says again what was chosen before.
+            let plan = if index == 0 { plan.as_str() } else { plan.rsplit_once("\n\n").unwrap().0 };
+            assert!(plan.contains("Steps:") && printed.contains(plan), "{name}: {plan}\nin\n{printed}");
+            assert!(printed.contains(question), "{name}: {question}\nin\n{printed}");
+        }
+        assert_eq!(*requests.lock().unwrap(), Vec::new(), "{name}: neither asks Cloudflare");
+    }
 }
 
 /// What the Sending screen does, as it starts it (#94).

@@ -97,7 +97,8 @@ cargo run --manifest-path desktop/Cargo.toml
 
 This uses your default config file. Loading makes read-only Cloudflare requests; the
 Addresses screen writes only after you answer yes, and the Settings screen changes the
-file only after you answer Yes. The Sending screen reads public DNS for the
+file only after you answer Yes, as does the banner that
+[moves the files of cmail 0.8.0](#moving-the-files-of-cmail-080). The Sending screen reads public DNS for the
 domain's `_dmarc` record, onboards it only after you answer yes, and sends a test
 message when you press its button. Add
 `--config FILE` for another file, and `--domain DOMAIN` to open with that configured
@@ -174,6 +175,26 @@ has the new status, and **Dismiss** clears the banner. What the app has seen is
 kept in memory only, so a domain that became active while the app was closed
 shows as active, without a banner.
 
+## Moving the files of cmail 0.8.0
+
+cmail 0.8.0 kept each domain in a file of its own. While the default files are still like
+that, a banner above every screen offers what `cmail config migrate` does: one
+`domains.json` with the settings of every domain, and the tokens in the `.env` beside it.
+
+- **Show the plan** shows the plan that command prints and asks below it. No, Escape or
+  closing the window changes nothing. If no file says which domain is the default one,
+  that is asked first. It is off while a setup or another change runs.
+- After Yes, the files are the ones `cmail config migrate` would write. Every screen
+  reads its domains again, the same domain stays selected, and the banner says where the
+  old files are: that backup holds your tokens.
+- A run that stopped says why, and the banner stays to finish it. After a restart the app
+  no longer offers that once `domains.json` is in use; `cmail config migrate` finishes it.
+- **Not now** hides the banner until the app starts again.
+
+As the command does, it moves only the default files, so with `--config` on a file
+elsewhere there is no banner. The command also prints how to go back to 0.8.0, only in
+the run that moves the files, and the app does not: to have that, use the command instead.
+
 ## Check it offline
 
 ```bash
@@ -198,6 +219,8 @@ the screen copies. Another test checks that the screen's DMARC choices are the o
 `cmail sending enable --help` lists. Two more share one file: an inbox `cmail forward --save` saves shows in the
 app when it loads again, and a setting and an inbox the app saves show in
 `cmail config show`. An app task that adds an action adds its case to `cases()` there.
+Moving the files of cmail 0.8.0 is compared with `cmail config migrate` over the whole
+directory: the plan, the questions, and each file with its mode, the backup included.
 
 The parity tests run `target/debug/cmail`, or the binary `CMAIL_BIN` names, and fail
 when it is missing or older than `src/`, so run `cargo build` first; `make test-app`
