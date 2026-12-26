@@ -121,20 +121,28 @@ pub fn view(ui: &mut egui::Ui, domains: &Domains, selected: Option<&str>) -> Opt
             node.set_description(shown);
         }
     });
-    if selected.is_some_and(|name| theme::width(ui, name) > room - 40.0) {
-        selector.on_hover_text(shown);
+    let spacing = ui.spacing();
+    let room = room - 2.0 * spacing.button_padding.x - spacing.icon_width - spacing.icon_spacing;
+    if theme::width(ui, shown) > room {
+        selector.on_hover_text(shown); // it is cut off
     }
     choice
 }
 
-/// Draw the screen called `heading`, which needs one domain, while all of them are selected; the domain chosen on it,
-/// and whether that was from the keyboard.
-pub fn ask(ui: &mut egui::Ui, heading: &str, domains: &Domains) -> Option<(String, bool)> {
+/// Draw the screen called `heading`, which needs one domain, while all of them are selected, with what `above` draws
+/// first; the domain chosen on it, and whether that was from the keyboard.
+pub fn ask(
+    ui: &mut egui::Ui,
+    heading: &str,
+    domains: &Domains,
+    above: impl FnOnce(&mut egui::Ui),
+) -> Option<(String, bool)> {
     let mut chosen = None;
     crate::headline(ui, heading, ASK);
     crate::rule(ui);
     crate::page(ui, |ui| {
-        ui.label("This screen is about one domain. Choose it here, or above the screens on the left:");
+        above(ui);
+        ui.label("This screen is about one domain. Choose it here, or under Domain, above the screens on the left:");
         ui.add_space(theme::GAP);
         for name in &domains.names {
             let button = ui.add(egui::Button::new(name.as_str()).wrap());

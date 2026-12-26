@@ -143,7 +143,7 @@ impl Home {
     pub fn own_domain(&self) -> Option<String> {
         match Place::at(&self.file).ok()? {
             Place::Split { domain, .. } => domain,
-            Place::File(_) => Some(self.site().ok()?.domain).filter(|domain| !domain.is_empty()),
+            Place::File(_) => Some(self.own_site().ok()?.domain).filter(|domain| !domain.is_empty()),
         }
     }
 
@@ -363,8 +363,9 @@ pub mod tests {
         private(&single, "domains/example.org.env", "DOMAIN=example.org\n");
         for path in [single.config("DOMAIN=example.com\n"), split(&beside, "", &two("example.com"))] {
             let mut home = Home::from(path);
-            let own = home.site().unwrap();
+            let (own, own_domain) = (home.site().unwrap(), home.own_domain());
             home.select(Some("example.org".into()));
+            assert_eq!(home.own_domain(), own_domain, "the app's file is still for that one");
             assert_eq!(
                 (home.site().unwrap(), home.site_if_any()),
                 (home.site_of("example.org"), home.site_of("example.org"))

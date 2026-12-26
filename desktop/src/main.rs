@@ -780,13 +780,14 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 recheck::banner(ui, &mut self.recheck, &mut screen, &mut self.setup);
                 if self.asks(screen) {
-                    if let Some((domain, by_keyboard)) = selector::ask(ui, screen.title(), &self.choices) {
+                    let above = |ui: &mut egui::Ui| {
+                        if screen == Screen::SendAs {
+                            send_as_notice(ui); // it shows in every state
+                        }
+                    };
+                    if let Some((domain, by_keyboard)) = selector::ask(ui, screen.title(), &self.choices, above) {
                         self.select(Some(domain));
                         self.refocus = by_keyboard; // its button is gone, so the screen's own takes the focus
-                    }
-                    if screen == Screen::SendAs {
-                        ui.add_space(theme::GAP * 2.0);
-                        send_as_notice(ui);
                     }
                     return (false, false);
                 }
@@ -1219,8 +1220,8 @@ fn health_view(
             page(ui, |ui| {
                 if let Some(default) = default {
                     ui.label(format!(
-                        "These checks are for {default}, the default domain. To check another one, choose it above the \
-                         screens on the left."
+                        "These checks are for {default}, the default domain. To check another one, choose it under \
+                         Domain, above the screens on the left."
                     ));
                 }
                 turned = health::view(ui, loaded, offline);
@@ -3948,6 +3949,24 @@ mod tests {
                 assert!(option.right() < 8.0 + 720.0, "the name leaves the window: {option:?}");
             }
         }
+    }
+
+    /// The notice about Gmail shows in every state, also above a list of domains that fills the window.
+    #[test]
+    fn the_send_as_notice_stays_in_the_window_above_many_domains() {
+        let _environment = environment();
+        drop_exported_settings();
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        let domains: serde_json::Map<String, serde_json::Value> =
+            (10..50).map(|index| (format!("d{index}.example"), json!({}))).collect();
+        let directory = TempDir::new();
+        let env = site::tests::split(&directory, "", &json!({"version": 1, "domains": domains}));
+        let mut app = App::new(&egui::Context::default(), env.into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        app.screen = Screen::SendAs;
+        let window = app_window(app, egui::vec2(720.0, 420.0));
+        let notice = window.get_by_label(send_as::NOTICE).rect();
+        assert!(notice.bottom() < 8.0 + 420.0, "the notice is below the window: {notice:?}");
     }
 
     #[test]
