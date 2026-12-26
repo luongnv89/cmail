@@ -5,9 +5,11 @@
 //! The domains are those in `domains.json`, or in the configuration file, and in the files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
 
-use crate::kept::Part;
+use crate::kept::{self, Part};
 use crate::list;
 use crate::runner::{describe_for, locked, with_hints};
+use crate::site::Site;
+use crate::State;
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
 use cmail::context::Context;
 use cmail::domains::Entry;
@@ -123,14 +125,15 @@ pub fn read(ctx: &Context<'_>, entry: &Entry, accounts: &Accounts) -> Read {
         Some(reason) => Err(reason),
         None => zone(ctx, entry, accounts).map_err(|error| with_hints(ctx, mark, describe_for(entry, &error))),
     };
-    read.map_err(|reason| (list::name(entry), reason))
+    read.map_err(|reason| (Site::from(entry).name(), reason))
 }
 
 impl Part for Read {
     type Screen = Inboxes;
 
     /// A domain that could not be read is named, and the others still show.
-    fn join(parts: &[&Read]) -> std::result::Result<Inboxes, String> {
+    fn join(parts: &[(&Site, Option<&Read>)]) -> State<Inboxes> {
+        let Some(parts) = kept::all(parts) else { return State::Loading };
         let (mut zones, mut skipped) = (Vec::new(), Vec::new());
         let mut listed: HashMap<String, Listed> = HashMap::new();
         for part in parts {
@@ -146,7 +149,7 @@ impl Part for Read {
             }
         }
         let destinations = listed.into_iter().map(|(account, listed)| (account, listed.destinations.to_vec()));
-        Ok(group(zones, &destinations.collect(), skipped))
+        State::Loaded(group(zones, &destinations.collect(), skipped))
     }
 }
 
@@ -413,9 +416,13 @@ mod tests {
         };
         let old = found("example.com", 0, vec![verified("owner@example.net")]);
         let new = found("example.org", 1, vec![verified("owner@example.net"), verified("new@example.net")]);
+        let site = Home::from(std::path::PathBuf::from("cmail.env")).shared();
         for parts in [[&old, &new], [&new, &old]] {
-            assert_eq!(Read::join(&parts).unwrap().summary(), "2 inboxes in 1 account");
+            let State::Loaded(inboxes) = Read::join(&parts.map(|part| (&site, Some(part)))) else { panic!() };
+            assert_eq!(inboxes.summary(), "2 inboxes in 1 account");
         }
+        let one_unread = [(&site, Some(&old)), (&site, None)];
+        assert!(matches!(Read::join(&one_unread), State::Loading), "the accounts show once every domain is read");
     }
 
     #[test]

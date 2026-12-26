@@ -444,6 +444,7 @@ impl Page {
         let reload = crate::screen(
             ui,
             plan.as_ref().unwrap_or(&State::Loading),
+            false,
             refocus,
             words,
             |plan| (heading(plan), summary(plan)),

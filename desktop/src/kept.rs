@@ -114,11 +114,21 @@ impl Kept {
 pub trait Part: Sized {
     type Screen;
 
-    /// The screen, from the part of each domain in the order they are listed; why there is none to show.
-    fn join(parts: &[&Self]) -> std::result::Result<Self::Screen, String>;
+    /// The screen, from each domain in the order they are listed and its part, None while it is being read.
+    fn join(parts: &[(&Site, Option<&Self>)]) -> State<Self::Screen>;
 
     /// The lines that the load reported, for a part that shows them.
     fn reported(&mut self, _lines: Vec<String>) {}
+
+    /// The part of a domain whose load stopped with `error`. None when the screen cannot say it for one domain.
+    fn stopped(_error: String) -> Option<Self> {
+        None
+    }
+}
+
+/// The part of each domain, once every one has been read: for a screen that shows them only together.
+pub fn all<'a, T>(parts: &[(&Site, Option<&'a T>)]) -> Option<Vec<&'a T>> {
+    parts.iter().map(|(_, part)| *part).collect()
 }
 
 /// A screen about every configured domain.
@@ -163,12 +173,12 @@ impl<T: Part> Every<T> {
         self.settle();
     }
 
-    /// Take what has ended. The screen shows once every domain has been read.
+    /// Take what has ended.
     pub fn finished(&mut self) {
         if self.running.is_empty() {
             return;
         }
-        let mut broken = None;
+        let (mut broken, mut is_new) = (None, false);
         for (site, operation) in std::mem::take(&mut self.running) {
             match operation.poll() {
                 None => self.running.push((site, operation)),
@@ -177,23 +187,31 @@ impl<T: Part> Every<T> {
                 Some(Message::Done(Ok(mut part), lines)) => {
                     part.reported(lines);
                     self.parts.insert(site, part);
+                    is_new = true;
                 }
-                Some(Message::Done(Err(error), _)) => broken = Some(describe(&error)),
+                Some(Message::Done(Err(error), _)) => match T::stopped(describe(&error)) {
+                    Some(part) => {
+                        self.parts.insert(site, part);
+                        is_new = true;
+                    }
+                    None => broken = Some(describe(&error)),
+                },
             }
         }
         match broken {
             Some(error) if self.state.is_some() => {
                 (self.running, self.state) = (Vec::new(), Some(State::Failed(error)))
             }
-            _ => self.settle(),
+            _ if is_new => self.settle(),
+            _ => {}
         }
     }
 
-    /// Show the parts, unless one is still being read, or was forgotten since the last load: the next one reads it.
+    /// Show what has been read, unless a part was forgotten since the last load: the next one reads it.
     fn settle(&mut self) {
-        if self.running.is_empty() && self.state.is_some() {
-            let parts: Vec<&T> = self.domains.iter().filter_map(|site| self.parts.get(site)).collect();
-            self.state = Some(T::join(&parts).map_or_else(State::Failed, State::Loaded));
+        if self.state.is_some() {
+            let parts: Vec<_> = self.domains.iter().map(|site| (site, self.parts.get(site))).collect();
+            self.state = Some(T::join(&parts));
         }
     }
 
@@ -225,6 +243,17 @@ impl<T: Part> Every<T> {
 
     pub fn busy(&self) -> bool {
         !self.running.is_empty()
+    }
+
+    /// Whether `domain` is being read, or any of them without one.
+    pub fn is_reading(&self, domain: Option<&str>) -> bool {
+        self.running.iter().any(|(site, _)| domain.is_none_or(|domain| site.domain() == domain))
+    }
+
+    /// Whether `domain` was not configured yet when the domains were last listed.
+    pub fn misses(&self, domain: Option<&str>) -> bool {
+        let is_listed = |domain: &str| self.domains.iter().any(|site| site.domain() == domain);
+        !self.domains.is_empty() && domain.is_some_and(|domain| !is_listed(domain))
     }
 
     pub fn shown(&self) -> &State<T::Screen> {
@@ -304,7 +333,12 @@ pub mod tests {
         entries: Result<Vec<Entry>>,
         read: impl Fn(&Entry) -> T,
     ) -> std::result::Result<T::Screen, String> {
-        let parts: Vec<T> = entries.map_err(|error| describe(&error))?.iter().map(read).collect();
-        T::join(&parts.iter().collect::<Vec<_>>())
+        let entries = entries.map_err(|error| describe(&error))?;
+        let parts: Vec<(Site, T)> = entries.iter().map(|entry| (entry.into(), read(entry))).collect();
+        match T::join(&parts.iter().map(|(site, part)| (site, Some(part))).collect::<Vec<_>>()) {
+            State::Loaded(screen) => Ok(screen),
+            State::Failed(error) => Err(error),
+            State::Loading => panic!("a domain was not read"),
+        }
     }
 }

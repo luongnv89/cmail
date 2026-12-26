@@ -17,7 +17,8 @@ and an empty HOME, so no real config, token or network is involved:
      The tree must also name the window and hold the domain as a heading and the
      addresses as a table, and say which tokens the file sets, never their values.
   3. With a second domain: the tree has the domain selector with its name and
-     value, which is all of them, or the domain given with --domain. A screenshot
+     value, which is all of them, or the domain given with --domain. With all of
+     them each domain has a heading, also the one that fails to load. A screenshot
      of a screen about one domain is taken with and without one, and a domain that
      is not configured opens no window.
   4. Both again when Cloudflare refuses the request with an error that repeats
@@ -59,6 +60,8 @@ DUMP = ['swift', str(HERE / 'ax_tree.swift')] if sys.platform == 'darwin' else \
 STRUCTURE = ("AXWindow 'cmail'", "Heading 'example.com'", "AXTable 'Addresses'", 'AXRow', 'AXCell') \
     if sys.platform == 'darwin' else \
     ("frame 'cmail'", "heading 'example.com'", "table 'Addresses'", 'table row', 'column header', 'table cell')
+
+HEADING, TABLE = ('Heading {!r}', 'AXTable {!r}') if sys.platform == 'darwin' else ('heading {!r}', 'table {!r}')
 
 # The domain selector, by its role, name and value.
 SELECTOR = "AXPopUpButton 'Domain' {!r}" if sys.platform == 'darwin' else "combo box 'Domain' {!r}"
@@ -169,13 +172,17 @@ def main():
         other.write_text(f'DOMAIN=example.org\nCLOUDFLARE_API_TOKEN={TOKEN}\n')
         other.chmod(0o600)
         several_outputs = []
-        for given, value in (((), 'All domains'), (('--domain', 'example.org'), 'example.org')):
-            several, several_printed = read_tree([*command, *given], env, [SELECTOR.format(value)])
+        # The fixture has no zone for the second domain, so its section says why, below its own heading.
+        sections = [HEADING.format('example.com'), TABLE.format('Addresses of example.com'), HEADING.format('example.org')]
+        alone = [HEADING.format('Could not load addresses')]
+        for given, value, shown in (((), 'All domains', sections), (('--domain', 'example.org'), 'example.org', alone)):
+            several, several_printed = read_tree([*command, *given], env, [SELECTOR.format(value), *shown])
             selected = subprocess.run([*command, *given, '--screenshot', str(png), '--screen', 'settings'], env=env,
                                   text=True, capture_output=True, timeout=60)
             check(selected.returncode == 0, f'--screen settings exited {selected.returncode}: {selected.stderr}')
             several_outputs += [several, several_printed, selected.stdout, selected.stderr]
         print('PASS the domain selector has a name and a value, and --domain sets it')
+        print('PASS each domain has a heading, and the one given with --domain is shown by itself')
         unknown = subprocess.run([*command, '--domain', 'example.net'], env=headless, text=True, capture_output=True,
                                  timeout=10)
         check(unknown.returncode == 3 and 'example.net is not one of the configured domains' in unknown.stderr,

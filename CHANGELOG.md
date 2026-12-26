@@ -6,11 +6,12 @@
   app's window, of the `cmail.app` launcher and of the Homebrew app bundle, and it
   heads the README and every page of the website, which also has a favicon. Run `cmail app --install-launcher` again to give an existing
   launcher the icon.
-- The app's Addresses screen lists the addresses of every configured domain in one
-  table, not only those of the default file's domain, and changes each one with the
-  settings of its own domain. A domain that cannot be loaded is named below the table
-  with the reason.
-- The Addresses table takes the whole width of the window. A click on an address, or
+- The app's Addresses screen lists the addresses of every configured domain, not only
+  those of the default file's domain, and changes each one with the settings of its own
+  domain. Each domain has a section, which shows as soon as that domain has loaded; one
+  that cannot be loaded says why in its section. With a domain selected in the sidebar,
+  the screen shows only that one, and Reload reads only that one again (#279).
+- The Addresses tables take the whole width of the window. A click on an address, or
   Space or Return on it, opens a dialog to change where it forwards, in place of the
   panel that was always beside the table. The dialog lists every inbox registered in
   the domain's Cloudflare account to pick from, with one button, in place of typing an
@@ -38,8 +39,8 @@
   them. With one domain it is only its name. The app opens on all of them, on the only
   one, or on the one given with `--domain`, which `cmail app` and `cmail-app` now take.
   With all of them selected, Settings, Sending and Send as ask for a domain and load
-  nothing, and Health checks the default one and says so. Addresses, Inboxes and Domains
-  list every domain, whichever is selected (#277).
+  nothing, and Health checks the default one and says so. Inboxes and Domains list every
+  domain, whichever is selected (#277).
 - The app offers to move v0.8.0 files to `domains.json`, in a banner above every screen.
   **Show the plan** shows what `cmail config migrate` prints and then asks; No changes
   nothing, and Yes writes the same files as the command, the backup included. Then every
@@ -49,7 +50,8 @@
 - In the app's dialogs, Page Up, Page Down, Home and End scroll a long text above a
   question that is answered with buttons (#278).
 - In the app, a control that Tab reaches outside the visible part of a screen scrolls
-  into view (#278).
+  into view (#278). One that is clicked does not, so a click in a field cut off by the
+  window edge no longer selects its text (#279).
 
 ## v0.9.0-beta.1 — 2026-12-24
 

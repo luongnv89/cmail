@@ -346,15 +346,24 @@ impl Panel {
     }
 }
 
-/// Draw the Addresses screen: the table, and over it the dialog of the address chosen there. True when the
-/// user asked to reload, and the change they asked for, if any.
+/// Draw the Addresses screen: the domain `selected` in the sidebar or all of them, and over them the dialog of the
+/// address chosen there. True when the user asked to reload, and the change they asked for, if any.
 pub fn screen(
     ui: &mut egui::Ui,
     state: &State<Listings>,
+    selected: Option<&str>,
     refocus: &mut bool,
     panel: &mut Panel,
 ) -> (bool, Option<Change>) {
-    let reload = crate::view(ui, state, refocus, panel);
+    // The row of a closed dialog can be away while its domain loads: it does not take the focus later.
+    let forget = |ui: &egui::Ui, panel: &mut Panel| {
+        if panel.give_back.is_some() && crate::has_gone_on(ui) {
+            panel.give_back = None;
+        }
+    };
+    forget(ui, panel);
+    let reload = crate::view(ui, state, selected, refocus, panel);
+    forget(ui, panel);
     (reload, panel.dialog(ui.ctx(), state))
 }
 
@@ -364,6 +373,7 @@ pub(crate) fn run(ctx: &Context<'_>, home: &Home, change: Change) -> Result<Resu
     let Change { domain, address, inbox } = change;
     let site = home.site_of(&domain);
     let cmail = site.program().to_string();
+    // The source names the domain: in the request too, a command to run next would name it twice.
     let request = Request { address, domain: None, action: Action::Destination(inbox), cmail };
     Forward::load(site.source(), request)?.run_in(ctx)?;
     Ok(list::one(ctx, &site))
@@ -466,7 +476,7 @@ mod tests {
                 if let Some(Ended { listing: Some(listing), .. }) = window.panel.finished(&mut window.dialog) {
                     window.state = State::Loaded(listing.into());
                 }
-                let (_, change) = screen(ui, &window.state, &mut false, &mut window.panel);
+                let (_, change) = screen(ui, &window.state, None, &mut false, &mut window.panel);
                 if let Some(change) = change {
                     window.panel.start(&window.workers, ui.ctx(), &window.path.clone().into(), change);
                 }
@@ -752,7 +762,7 @@ mod tests {
         listing.addresses.clear();
         let mut window = crate::theme::harness().build_ui_state(
             move |ui, panel: &mut Panel| {
-                screen(ui, &State::Loaded(listing.clone().into()), &mut false, panel);
+                screen(ui, &State::Loaded(listing.clone().into()), None, &mut false, panel);
             },
             Panel::default(),
         );
@@ -765,10 +775,10 @@ mod tests {
     fn an_address_of_another_domain_is_changed_on_that_domain() {
         let sample = list::tests::SAMPLE;
         let other = sample.replace("example.com", "example.dev");
-        let listings = Listings { domains: [sample, &other].map(list::tests::parse).into(), skipped: Vec::new() };
+        let listings = Listings { sections: [sample, &other].map(|json| list::tests::parse(json).into()).into() };
         let mut window = crate::theme::harness().build_ui_state(
             |ui, (state, panel, asked): &mut (State<Listings>, Panel, Option<Change>)| {
-                let (_, change) = screen(ui, state, &mut false, panel);
+                let (_, change) = screen(ui, state, None, &mut false, panel);
                 *asked = change.or(asked.take());
             },
             (State::Loaded(listings), Panel::default(), None),
@@ -982,7 +992,7 @@ mod tests {
         listing.rows.extend((0..60).map(row));
         let mut window = crate::theme::harness().build_ui_state(
             |ui, (state, panel): &mut (State<Listings>, Panel)| {
-                screen(ui, state, &mut false, panel);
+                screen(ui, state, None, &mut false, panel);
             },
             (State::Loaded(listing.into()), Panel::default()),
         );

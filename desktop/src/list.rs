@@ -7,6 +7,7 @@
 use crate::kept::Part;
 use crate::runner::{describe_for, sentence_for, with_hints};
 use crate::site::{Home, Site};
+use crate::State;
 use cmail::cloudflare::{destination_state, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
@@ -58,58 +59,129 @@ impl Listing {
     }
 }
 
-/// The addresses of every configured domain, the default one first, as `cmail domains list` orders them.
+/// One domain on the Addresses screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section {
+    /// The domain, as the window names it.
+    pub name: String,
+    /// None while it is being read.
+    pub read: Option<Read>,
+}
+
+/// Every configured domain, the default one first, as `cmail domains list` orders them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listings {
-    pub domains: Vec<Listing>,
-    /// Each configured domain that could not be loaded, and why.
-    pub skipped: Vec<(String, String)>,
+    pub sections: Vec<Section>,
 }
 
 impl Listings {
-    /// The domain, when it is the only one configured: then nothing on the screen needs to name it again.
-    pub fn only(&self) -> Option<&Listing> {
-        match self.domains.as_slice() {
-            [listing] if self.skipped.is_empty() => Some(listing),
-            _ => None,
-        }
-    }
-
-    pub fn title(&self) -> String {
-        self.only().map_or_else(|| "Addresses".into(), |listing| listing.domain.clone())
-    }
-
-    pub fn summary(&self) -> String {
-        let rows = self.domains.iter().map(|listing| listing.rows.len()).sum();
-        let enabled: usize = self.domains.iter().map(Listing::enabled).sum();
-        let addresses = count(rows, "address", "addresses");
-        if self.only().is_some() {
-            return format!("{addresses}, {enabled} enabled");
-        }
-        let mut summary =
-            format!("{addresses} in {}, {enabled} enabled", count(self.domains.len(), "domain", "domains"));
-        if !self.skipped.is_empty() {
-            summary += &format!(", {} not loaded", count(self.skipped.len(), "domain", "domains"));
-        }
-        summary
+    /// The sections on screen: that of the domain `selected` in the sidebar, or all of them.
+    pub fn shown(&self, selected: Option<&str>) -> Shown<'_> {
+        let is_shown = |section: &&Section| selected.is_none_or(|domain| section.name == domain);
+        Shown { sections: self.sections.iter().filter(is_shown).collect() }
     }
 
     /// Every address that can be chosen, with the domain it is listed for.
     pub fn addresses(&self) -> impl Iterator<Item = (&Listing, &Forwarding)> {
-        self.domains.iter().flat_map(|listing| listing.addresses.iter().map(move |forwarding| (listing, forwarding)))
+        let listings = self.sections.iter().filter_map(Section::listing);
+        listings.flat_map(|listing| listing.addresses.iter().map(move |forwarding| (listing, forwarding)))
+    }
+}
+
+impl Section {
+    pub fn listing(&self) -> Option<&Listing> {
+        self.read.as_ref()?.as_ref().ok()
+    }
+
+    fn failure(&self) -> Option<&Failure> {
+        self.read.as_ref()?.as_ref().err()
+    }
+}
+
+/// The sections that the Addresses screen shows.
+pub struct Shown<'a> {
+    pub sections: Vec<&'a Section>,
+}
+
+impl<'a> Shown<'a> {
+    /// Whether there is one domain: then the whole screen is about it, and nothing on it needs to name it again.
+    pub fn is_one(&self) -> bool {
+        self.sections.len() == 1
+    }
+
+    /// Whether a domain is still being read.
+    pub fn is_loading(&self) -> bool {
+        self.sections.iter().any(|section| section.read.is_none())
+    }
+
+    pub fn listings(&self) -> impl Iterator<Item = &'a Listing> + '_ {
+        self.sections.iter().filter_map(|section| section.listing())
+    }
+
+    pub fn title(&self) -> String {
+        match self.sections.as_slice() {
+            [only] => only.name.clone(),
+            _ => "Addresses".into(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let rows = self.listings().map(|listing| listing.rows.len()).sum();
+        let enabled: usize = self.listings().map(Listing::enabled).sum();
+        let addresses = count(rows, "address", "addresses");
+        if self.is_one() {
+            return format!("{addresses}, {enabled} enabled");
+        }
+        let (loaded, failed) = (self.listings().count(), self.sections.iter().filter_map(|s| s.failure()).count());
+        let failed = (failed > 0).then(|| format!("{} not loaded", count(failed, "domain", "domains")));
+        let loaded =
+            (loaded > 0).then(|| format!("{addresses} in {}, {enabled} enabled", count(loaded, "domain", "domains")));
+        loaded.into_iter().chain(failed).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Why there are no addresses, when no domain could be read.
+    pub fn failure(&self) -> Option<String> {
+        let failures: Vec<_> = self.sections.iter().filter_map(|section| Some((section, section.failure()?))).collect();
+        if failures.is_empty() || failures.len() < self.sections.len() {
+            return None;
+        }
+        let reasons = match failures.as_slice() {
+            // Only the default domain: what is wrong with it is what is wrong with the screen.
+            [(_, only)] if only.default => vec![only.reason.clone()],
+            all => all.iter().map(|(section, failure)| format!("{}: {}", section.name, failure.reason)).collect(),
+        };
+        let lines = failures.iter().flat_map(|(_, failure)| failure.lines.clone());
+        Some(reasons.into_iter().chain(lines).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// The state of the whole screen. One domain that is being read or has failed leaves nothing else to show; several
+    /// each say so in their own section.
+    fn state(self) -> State<Shown<'a>> {
+        match self.sections.as_slice() {
+            [] | [Section { read: None, .. }] => State::Loading,
+            [_] => self.failure().map_or(State::Loaded(self), State::Failed),
+            _ => State::Loaded(self),
+        }
+    }
+}
+
+/// What the Addresses screen shows while `selected` is the domain in the sidebar, or None for all of them.
+pub fn shown<'a>(state: &'a State<Listings>, selected: Option<&str>) -> State<Shown<'a>> {
+    match state {
+        State::Loading => State::Loading,
+        State::Failed(error) => State::Failed(error.clone()),
+        State::Loaded(listings) => listings.shown(selected).state(),
     }
 }
 
 /// Why the addresses of a domain could not be read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
-    /// The domain, as the window names it.
-    name: String,
     /// It is the domain that commands use without one.
     default: bool,
     reason: String,
     /// [`Failure::reason`] with the hints that the read reported, such as the token permission to add.
-    hinted: String,
+    pub hinted: String,
     /// Every line that the load reported.
     lines: Vec<String>,
 }
@@ -136,7 +208,6 @@ pub fn read(ctx: &Context<'_>, entry: &Entry) -> Read {
         None => one(ctx, &entry.into()).map_err(|error| describe_for(entry, &error)),
     };
     read.map_err(|reason| Failure {
-        name: name(entry),
         default: entry.default,
         hinted: with_hints(ctx, mark, reason.clone()),
         reason,
@@ -147,29 +218,15 @@ pub fn read(ctx: &Context<'_>, entry: &Entry) -> Read {
 impl Part for Read {
     type Screen = Listings;
 
-    /// A domain that could not be read is named with the reason, and the others still show; there is no screen when
-    /// none could be.
-    fn join(parts: &[&Read]) -> std::result::Result<Listings, String> {
-        let (mut listings, mut failures) = (Listings::default(), Vec::new());
-        for part in parts {
-            match part {
-                Ok(listing) => listings.domains.push(listing.clone()),
-                Err(failure) => {
-                    listings.skipped.push((failure.name.clone(), failure.hinted.clone()));
-                    failures.push(failure);
-                }
-            }
+    /// Each domain has its section, also while it is being read and when it could not be.
+    fn join(parts: &[(&Site, Option<&Read>)]) -> State<Listings> {
+        let section = |(site, read): &(&Site, Option<&Read>)| Section { name: site.name(), read: read.cloned() };
+        let listings = Listings { sections: parts.iter().map(section).collect() };
+        match listings.shown(None).state() {
+            State::Loading => State::Loading,
+            State::Failed(error) => State::Failed(error),
+            State::Loaded(_) => State::Loaded(listings),
         }
-        if !listings.domains.is_empty() || failures.is_empty() {
-            return Ok(listings);
-        }
-        let reasons = match failures.as_slice() {
-            // Only the default domain: what is wrong with it is what is wrong with the screen.
-            [only] if only.default => vec![only.reason.clone()],
-            all => all.iter().map(|failure| format!("{}: {}", failure.name, failure.reason)).collect(),
-        };
-        let lines = failures.iter().flat_map(|failure| failure.lines.clone());
-        Err(reasons.into_iter().chain(lines).collect::<Vec<_>>().join("\n"))
     }
 
     fn reported(&mut self, lines: Vec<String>) {
@@ -177,14 +234,9 @@ impl Part for Read {
             failure.lines = lines;
         }
     }
-}
 
-/// How the window names a configured domain; one without a domain name by its file.
-pub fn name(entry: &Entry) -> String {
-    if entry.domain.is_empty() {
-        entry.path.display().to_string()
-    } else {
-        entry.domain.clone()
+    fn stopped(error: String) -> Option<Read> {
+        Some(Err(Failure { default: false, hinted: error.clone(), reason: error, lines: Vec::new() }))
     }
 }
 
@@ -319,7 +371,28 @@ pub mod tests {
     /// The screen of a single configured domain.
     impl From<Listing> for Listings {
         fn from(listing: Listing) -> Listings {
-            Listings { domains: vec![listing], skipped: Vec::new() }
+            Listings { sections: vec![listing.into()] }
+        }
+    }
+
+    impl From<Listing> for Section {
+        fn from(listing: Listing) -> Section {
+            Section { name: listing.domain.clone(), read: Some(Ok(listing)) }
+        }
+    }
+
+    impl Section {
+        /// The section of a domain that could not be read.
+        pub fn failed(name: &str, reason: &str) -> Section {
+            let (reason, hinted) = (reason.to_string(), reason.to_string());
+            Section { name: name.into(), read: Some(Err(Failure { default: false, reason, hinted, lines: vec![] })) }
+        }
+    }
+
+    impl Listings {
+        /// The addresses of the first domain.
+        pub fn first(&self) -> &Listing {
+            self.sections[0].listing().expect("the first domain was read")
         }
     }
 
@@ -477,28 +550,33 @@ pub mod tests {
         let shown: Vec<_> =
             listings.addresses().map(|(listing, f)| (listing.domain.as_str(), f.address.as_str())).collect();
         assert_eq!(shown, [("example.com", "hello@example.com"), ("example.org", "hello@example.org")]);
-        for listing in &listings.domains {
+        let every = listings.shown(None);
+        for listing in every.listings() {
             assert_eq!(
                 listing.inboxes,
                 [("owner@example.net".to_string(), true), ("Waiting@example.net".into(), false)]
             );
         }
-        let skipped: Vec<_> = listings.skipped.iter().map(|(domain, _)| domain.as_str()).collect();
-        assert_eq!(skipped, ["broken.example"]);
-        assert_eq!(listings.title(), "Addresses");
-        assert_eq!(listings.summary(), "2 addresses in 2 domains, 2 enabled, 1 domain not loaded");
+        let failed = every.sections.iter().filter(|section| section.failure().is_some());
+        assert_eq!(failed.map(|section| section.name.as_str()).collect::<Vec<_>>(), ["broken.example"]);
+        assert_eq!((every.title().as_str(), every.failure()), ("Addresses", None));
+        assert_eq!(every.summary(), "2 addresses in 2 domains, 2 enabled, 1 domain not loaded");
         assert!(requests.lock().unwrap().iter().all(|request| request.starts_with("GET ")));
     }
 
     #[test]
-    fn a_load_that_reads_no_domain_fails_and_names_each_one() {
+    fn when_no_domain_is_read_each_section_says_why_and_the_failure_names_each_one() {
         let _environment = environment();
         drop_exported_settings();
         let (url, _, _) = recording(HashMap::new());
         std::env::set_var("CMAIL_CF_API", url);
         let directory = TempDir::new();
         let path = files(&directory, &[("example.org", settings("example.org", 'c'))]);
-        let error = load(&Context::new(&Silent), &path.into()).unwrap_err();
+        let listings = load(&Context::new(&Silent), &path.into()).unwrap();
+        let every = listings.shown(None);
+        assert!(every.sections.iter().all(|section| section.failure().is_some()));
+        assert_eq!(every.summary(), "2 domains not loaded");
+        let error = every.failure().unwrap();
         let lines: Vec<_> = error.lines().collect();
         assert_eq!(lines.len(), 2, "{error}");
         assert!(lines[0].starts_with("example.com: ") && lines[1].starts_with("example.org: "), "{error}");
@@ -537,7 +615,8 @@ pub mod tests {
         let store = json!({"version": 1, "domains": {"example.com": record}});
         let env = split(&directory, "CLOUDFLARE_API_TOKEN=synthetic-token\n", &store);
         let listings = load(&Context::new(&Silent), &env.clone().into()).unwrap();
-        assert_eq!((listings.title(), listings.summary()), ("example.com".into(), "1 address, 1 enabled".into()));
+        let only = listings.shown(None);
+        assert_eq!((only.title(), only.summary()), ("example.com".into(), "1 address, 1 enabled".into()));
 
         std::fs::write(&env, "").unwrap();
         let error = load(&Context::new(&Silent), &env.into()).unwrap_err();

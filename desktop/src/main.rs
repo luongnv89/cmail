@@ -600,7 +600,8 @@ impl App {
         }
         let kept = self.kept.get(&self.shown);
         match self.screen {
-            Screen::Addresses => self.addresses.busy() || self.panel.busy(),
+            // The domains that the screen does not show can still be loading.
+            Screen::Addresses => self.addresses.is_reading(self.choices.chosen(&self.home)) || self.panel.busy(),
             Screen::Inboxes => self.inboxes.busy(),
             Screen::Domains => self.domains.busy(),
             Screen::Health => kept.is_some_and(|kept| kept.health.busy()),
@@ -618,7 +619,8 @@ impl App {
         }
         let kept = self.kept.get(&self.shown);
         match self.screen {
-            Screen::Addresses => self.addresses.unread(),
+            // One that another program has added can be selected before the addresses are listed again.
+            Screen::Addresses => self.addresses.unread() || self.addresses.misses(self.choices.chosen(&self.home)),
             Screen::Inboxes => self.inboxes.unread(),
             Screen::Domains => self.domains.unread(),
             Screen::Health => kept.is_none_or(|kept| kept.health.unread()),
@@ -676,7 +678,10 @@ impl App {
         match self.screen {
             Screen::Addresses => {
                 if reload {
-                    self.addresses.clear();
+                    match self.choices.chosen(&self.home) {
+                        Some(domain) => self.addresses.forget(&self.home.site_of(domain)),
+                        None => self.addresses.clear(),
+                    }
                 }
                 self.load(ctx);
             }
@@ -743,14 +748,14 @@ impl App {
         if self.screenshot.is_none() {
             return;
         }
-        let summary = match self.addresses.shown() {
-            State::Loading => return,
-            State::Loaded(listings) => Ok(listings.summary()),
-            State::Failed(error) => Err(error.clone()),
-        };
-        if self.unread() || self.busy() {
+        if self.addresses.busy() || self.unread() || self.busy() {
             return;
         }
+        let summary = match list::shown(self.addresses.shown(), None) {
+            State::Loading => return,
+            State::Loaded(every) => every.failure().map_or_else(|| Ok(every.summary()), Err),
+            State::Failed(error) => Err(error),
+        };
         let Some(path) = self.screenshot.take() else { return };
         let (outcome, window) = (self.outcome.clone(), ctx.clone());
         ctx.request_screenshot(move |image| {
@@ -843,7 +848,8 @@ impl eframe::App for App {
                 let kept = self.kept.entry(shown.clone()).or_default();
                 let reload = match screen {
                     Screen::Addresses => {
-                        let (reload, change) = addresses::screen(ui, self.addresses.shown(), refocus, &mut self.panel);
+                        let (state, selected) = (self.addresses.shown(), self.choices.chosen(&self.home));
+                        let (reload, change) = addresses::screen(ui, state, selected, refocus, &mut self.panel);
                         if let Some(change) = change {
                             self.panel.start(&self.workers, ui.ctx(), &self.home, change);
                         }
@@ -1204,26 +1210,38 @@ fn not_loaded(ui: &mut egui::Ui, skipped: &[(String, String)]) {
     }
 }
 
-/// Draw the addresses; true when the user asked to reload. A click on an address opens it in `panel`.
-fn view(ui: &mut egui::Ui, state: &State<Listings>, refocus: &mut bool, panel: &mut addresses::Panel) -> bool {
+/// Draw the addresses of the domain `selected` in the sidebar, or of all of them, each in a section of its own; true
+/// when the user asked to reload. A click on an address opens it in `panel`.
+fn view(
+    ui: &mut egui::Ui,
+    state: &State<Listings>,
+    selected: Option<&str>,
+    refocus: &mut bool,
+    panel: &mut addresses::Panel,
+) -> bool {
     let words = Words { loading: (TITLE, "Loading addresses…"), failed: "Could not load addresses" };
+    let state = list::shown(state, selected);
+    let is_partial = matches!(&state, State::Loaded(shown) if shown.is_loading());
     screen(
         ui,
-        state,
+        &state,
+        is_partial,
         refocus,
         words,
-        |listings| (listings.title(), listings.summary()),
-        |ui, listings| {
+        |shown| (shown.title(), shown.summary()),
+        |ui, shown| {
             page(ui, |ui| {
-                let hint = if listings.addresses().next().is_some() {
-                    "Choose an address to change where it forwards. The catch-all is not changed here."
-                } else {
-                    "No rule names a single address, so there is nothing to change here."
-                };
-                ui.label(egui::RichText::new(hint).color(theme::MUTED));
-                ui.add_space(theme::GAP);
-                table(ui, listings, panel);
-                not_loaded(ui, &listings.skipped);
+                let mut listings = shown.listings().peekable();
+                if listings.peek().is_some() {
+                    let hint = if listings.any(|listing| !listing.addresses.is_empty()) {
+                        "Choose an address to change where it forwards. The catch-all is not changed here."
+                    } else {
+                        "No rule names a single address, so there is nothing to change here."
+                    };
+                    ui.label(egui::RichText::new(hint).color(theme::MUTED));
+                    ui.add_space(theme::GAP);
+                }
+                sections(ui, shown, panel);
                 scroll_with_keys(ui);
             });
         },
@@ -1236,6 +1254,7 @@ fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, refocus: &mut bool) -
     screen(
         ui,
         state,
+        false,
         refocus,
         words,
         |loaded| ("Inboxes".into(), loaded.summary()),
@@ -1262,6 +1281,7 @@ fn health_view(
     let reload = screen(
         ui,
         state,
+        false,
         refocus,
         words,
         |loaded| ("Health".into(), loaded.summary()),
@@ -1293,6 +1313,7 @@ fn settings_view(
     let reload = screen(
         ui,
         state,
+        false,
         refocus,
         words,
         |loaded| ("Settings".into(), loaded.summary()),
@@ -1322,6 +1343,7 @@ fn send_as_view(
     let reload = screen(
         ui,
         state,
+        false,
         refocus,
         words,
         |loaded| ("Send as".into(), send_as::summary(loaded)),
@@ -1350,6 +1372,7 @@ fn domains_view(ui: &mut egui::Ui, state: &State<Overview>, refocus: &mut bool) 
     screen(
         ui,
         state,
+        false,
         refocus,
         words,
         |loaded| ("Domains".into(), loaded.summary()),
@@ -1372,10 +1395,12 @@ struct Words {
 /// reload, then what it shows once loaded. True when the user asked to reload.
 ///
 /// There is no Reload while loading, so egui drops its focus: `refocus` remembers a
-/// reload pressed from the keyboard and gives the focus back when Reload returns.
+/// reload pressed from the keyboard and gives the focus back when Reload returns. A screen that
+/// `is_partial` is still loading some of what it shows, and already draws the rest.
 fn screen<T>(
     ui: &mut egui::Ui,
     state: &State<T>,
+    is_partial: bool,
     refocus: &mut bool,
     words: Words,
     title: impl FnOnce(&T) -> (String, String),
@@ -1384,6 +1409,7 @@ fn screen<T>(
     let (heading, status) = match state {
         State::Loading => (words.loading.0.to_owned(), words.loading.1.to_owned()),
         State::Failed(message) => (words.failed.to_owned(), message.clone()),
+        State::Loaded(loaded) if is_partial => (title(loaded).0, words.loading.1.to_owned()),
         State::Loaded(loaded) => title(loaded),
     };
     // Every state draws these two first, so they keep their ids; a screen reader reads
@@ -1398,7 +1424,7 @@ fn screen<T>(
             let tone = if matches!(state, State::Failed(_)) { theme::DANGER } else { theme::MUTED };
             headline_in(ui, &heading, &status, tone);
         });
-        if !matches!(state, State::Loading) {
+        if !is_partial && !matches!(state, State::Loading) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| reload = Some(ui.button("Reload")));
         }
     });
@@ -1406,7 +1432,12 @@ fn screen<T>(
     if let State::Loaded(loaded) = state {
         body(ui, loaded);
     }
-    let Some(reload) = reload else { return false };
+    let Some(reload) = reload else {
+        if has_gone_on(ui) || ui.memory(|memory| memory.top_modal_layer().is_some()) {
+            *refocus = false;
+        }
+        return false;
+    };
     if std::mem::take(refocus) {
         reload.request_focus();
     }
@@ -1414,6 +1445,13 @@ fn screen<T>(
     let clicked = reload.clicked();
     *refocus = clicked && reload.has_focus();
     clicked
+}
+
+/// Whether the user has gone on to another control, so that one which comes back later must not take the focus from it.
+/// The focus stays for a moment on a control that is no longer drawn, which does not count.
+fn has_gone_on(ui: &egui::Ui) -> bool {
+    let is_drawn = |id| ui.ctx().viewport(|viewport| viewport.this_pass.widgets.get(id).is_some());
+    ui.memory(egui::Memory::focused).is_some_and(is_drawn) || ui.input(|input| input.pointer.any_pressed())
 }
 
 /// The 1 px black line under a screen's heading: the one firm line on a page, as on the website.
@@ -1509,6 +1547,10 @@ fn scroll_to_focused(ui: &egui::Ui) {
     let last = egui::Id::unique("last focused widget");
     let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(last), focused));
     let Some(id) = focused.filter(|_| focused != before) else { return };
+    // What is clicked is in view already, and text that moves under a pressed button is selected.
+    if ui.input(|input| input.pointer.any_down()) {
+        return;
+    }
     let target = ui.ctx().viewport(|viewport| {
         let pass = &viewport.this_pass;
         let ((layer, area), (its_layer, place)) = (pass.widgets.order(ui.unique_id())?, pass.widgets.order(id)?);
@@ -1538,62 +1580,106 @@ struct AddressRow<'a> {
     opens: Option<(&'a list::Listing, &'a list::Forwarding)>,
 }
 
-/// The rows of the Addresses table: each domain's addresses, then its catch-all, configured or not. With
-/// several domains, a row that names no address names its domain instead, as the Inboxes screen does.
-fn address_rows(listings: &Listings) -> Vec<AddressRow<'_>> {
+/// The rows of a domain's table: its addresses, then its catch-all, configured or not. Unless the screen
+/// `is_one` domain's, a row that names no address names the domain instead, as the Inboxes screen does.
+fn address_rows(listing: &Listing, is_one: bool) -> Vec<AddressRow<'_>> {
     let status = |row: &list::Row| if row.enabled { "enabled" } else { "disabled" };
-    let mut rows = Vec::new();
-    for listing in &listings.domains {
-        let of_domain = |text: &str| match listings.only() {
-            Some(_) => text.to_string(),
-            None => format!("{text} of {}", listing.domain),
-        };
-        for row in &listing.rows {
-            let known = listing.addresses.iter().find(|known| known.address.eq_ignore_ascii_case(&row.address));
-            rows.push(AddressRow {
-                name: if known.is_some() { row.address.clone() } else { of_domain(&row.address) },
-                target: &row.target,
-                status: status(row),
-                opens: known.map(|known| (listing, known)),
-            });
+    let of_domain = |text: &str| if is_one { text.to_string() } else { format!("{text} of {}", listing.domain) };
+    let rows = listing.rows.iter().map(|row| {
+        let known = listing.addresses.iter().find(|known| known.address.eq_ignore_ascii_case(&row.address));
+        AddressRow {
+            name: if known.is_some() { row.address.clone() } else { of_domain(&row.address) },
+            target: &row.target,
+            status: status(row),
+            opens: known.map(|known| (listing, known)),
         }
-        let (name, target, status) = match &listing.catch_all {
-            Some(row) => (of_domain(&row.address), row.target.as_str(), status(row)),
-            None => (of_domain("catch-all"), "", "not configured"),
-        };
-        rows.push(AddressRow { name, target, status, opens: None });
-    }
-    rows
+    });
+    let (name, target, status) = match &listing.catch_all {
+        Some(row) => (of_domain(&row.address), row.target.as_str(), status(row)),
+        None => (of_domain("catch-all"), "", "not configured"),
+    };
+    rows.chain([AddressRow { name, target, status, opens: None }]).collect()
 }
 
-/// The Addresses table; a click on the row of an address opens it in `panel`.
-fn table(ui: &mut egui::Ui, listings: &Listings, panel: &mut addresses::Panel) {
-    let rows = address_rows(listings);
-    // Grid cells do not wrap; destinations get the width the other columns leave, so Status stays in view.
-    let wrapped = |ui: &egui::Ui, text: &str, width: f32| {
-        egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
-    };
-    let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
-    // Addresses are set in Plex Mono, so they are measured in it too.
-    let addresses = rows.iter().map(|row| theme::width(ui, theme::mono(&row.name))).fold(0.0, f32::max);
-    let targets = rows.iter().map(|row| width(row.target)).fold(0.0, f32::max);
-    let room = ui.available_width() - width("not configured") - 2.0 * 24.0;
-    let (address_width, target_width) = theme::columns(room, addresses, targets);
-    // What the columns leave goes between them, so the table fills a wide window; not so much that a row is
-    // hard to follow.
-    let gap = 24.0 + ((room - addresses - targets) / 2.0).clamp(0.0, 120.0);
-    egui::Grid::new("addresses").num_columns(3).spacing([gap, 8.0]).show(ui, |ui| {
+/// `text` in lines of at most `width`.
+fn wrapped(ui: &egui::Ui, text: &str, width: f32) -> std::sync::Arc<egui::Galley> {
+    egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
+}
+
+/// How wide the columns of the address tables are: the same in every section, so that they are in line.
+struct Columns {
+    /// Where an address and a target wrap.
+    address: f32,
+    target: f32,
+    /// What each column takes at least, also in a section with only short texts.
+    least: [f32; 3],
+    gap: f32,
+}
+
+impl Columns {
+    fn of<'a>(ui: &egui::Ui, rows: impl Iterator<Item = &'a AddressRow<'a>> + Clone) -> Columns {
+        // Grid cells do not wrap; destinations get the width the other columns leave, so Status stays in view.
+        let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
+        // Addresses are set in Plex Mono, so they are measured in it too.
+        let addresses = rows.clone().map(|row| theme::width(ui, theme::mono(&row.name))).fold(0.0, f32::max);
+        let targets = rows.map(|row| width(row.target)).fold(0.0, f32::max);
+        let room = ui.available_width() - width("not configured") - 2.0 * 24.0;
+        let (address, target) = theme::columns(room, addresses, targets);
+        // What the columns leave goes between them, so the table fills a wide window; not so much that a row is
+        // hard to follow.
+        let gap = 24.0 + ((room - addresses - targets) / 2.0).clamp(0.0, 120.0);
+        Columns { address, target, least: [addresses.min(address), targets.min(target), 0.0], gap }
+    }
+}
+
+/// The addresses of each domain under its name. One domain has only its table: the screen's heading names it.
+fn sections(ui: &mut egui::Ui, shown: &list::Shown, panel: &mut addresses::Panel) {
+    let is_one = shown.is_one();
+    let listings = shown.sections.iter().map(|section| section.listing());
+    let tables: Vec<Vec<AddressRow>> =
+        listings.map(|listing| listing.map_or_else(Vec::new, |listing| address_rows(listing, is_one))).collect();
+    let columns = Columns::of(ui, tables.iter().flatten());
+    let width = ui.available_width();
+    for (section, rows) in shown.sections.iter().zip(tables) {
+        // Its ids do not depend on the sections above it, so the keyboard focus stays when one of them has loaded.
+        ui.push_id(&section.name, |ui| {
+            ui.set_max_width(width); // a table that is wider than a narrow window does not widen the texts below it
+            if !is_one {
+                subheading(ui, &section.name);
+            }
+            match &section.read {
+                None => {
+                    ui.label(egui::RichText::new("Loading…").color(theme::MUTED));
+                }
+                Some(Err(failure)) => {
+                    let why = format!("Could not load: {}", failure.hinted);
+                    ui.label(egui::RichText::new(why).color(theme::DANGER));
+                }
+                Some(Ok(_)) if is_one => table(ui, "Addresses", rows, &columns, panel),
+                Some(Ok(_)) => table(ui, &format!("Addresses of {}", section.name), rows, &columns, panel),
+            }
+            if !is_one {
+                ui.add_space(theme::GAP);
+            }
+        });
+    }
+}
+
+/// The table of a domain's addresses, called `name`; a click on the row of an address opens it in `panel`.
+fn table(ui: &mut egui::Ui, name: &str, rows: Vec<AddressRow>, columns: &Columns, panel: &mut addresses::Panel) {
+    egui::Grid::new("addresses").num_columns(3).spacing([columns.gap, 8.0]).show(ui, |ui| {
         ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
             node.set_role(Role::Table);
-            node.set_label("Addresses");
+            node.set_label(name);
             node.set_row_count(rows.len() + 1); // the title row too
             node.set_column_count(3);
         });
-        let titles = ["Address", "Forwards to", "Status"].map(|title| crate::theme::strong(title).into());
-        table_row(ui, 0, Role::ColumnHeader, titles);
+        let titles = ["Address", "Forwards to", "Status"].map(|title| egui::Label::new(theme::strong(title)));
+        draw_row(ui, 0, Role::ColumnHeader, titles, columns.least);
+        ui.end_row();
         for (index, row) in rows.into_iter().enumerate() {
-            let target = wrapped(ui, row.target, target_width).into();
-            let address = theme::wrapped(ui, theme::mono(&row.name), address_width).into();
+            let target = wrapped(ui, row.target, columns.target).into();
+            let address = theme::wrapped(ui, theme::mono(&row.name), columns.address).into();
             let cells = [address, target, theme::toned(row.status).into()];
             let Some((listing, forwarding)) = row.opens else {
                 table_row(ui, index + 1, Role::Cell, cells);
@@ -1613,7 +1699,7 @@ fn table(ui: &mut egui::Ui, listings: &Listings, panel: &mut addresses::Panel) {
 /// One grid row, also a table row for a screen reader: it can then say which address a
 /// status belongs to. egui::Grid itself adds no row or cell to the accessibility tree.
 fn table_row<const N: usize>(ui: &mut egui::Ui, index: usize, role: Role, cells: [egui::WidgetText; N]) {
-    draw_row(ui, index, role, cells.map(egui::Label::new));
+    draw_row(ui, index, role, cells.map(egui::Label::new), [0.0; N]);
     ui.end_row();
 }
 
@@ -1635,7 +1721,7 @@ fn button_row<const N: usize>(
             label
         }
     });
-    let (bounds, button) = draw_row(ui, index, Role::Cell, cells);
+    let (bounds, button) = draw_row(ui, index, Role::Cell, cells, [0.0; N]);
     ui.ctx().accesskit_node_builder(button.id, |node| {
         node.set_role(Role::Button);
         node.clear_value();
@@ -1660,19 +1746,24 @@ fn button_row<const N: usize>(
     (button, clicked)
 }
 
-/// Draw the cells of a row and the line under them: where they are, and the first one.
+/// Draw the cells of a row, each at least as wide as `widths` says, and the line under them: where they are, and the
+/// first one.
 fn draw_row<const N: usize>(
     ui: &mut egui::Ui,
     index: usize,
     role: Role,
     cells: [egui::Label; N],
+    widths: [f32; N],
 ) -> (egui::Rect, egui::Response) {
     // Takes no space: the row's node only groups the cells drawn into the grid below.
     let row = ui.new_child(egui::UiBuilder::new().accessibility_role(Role::Row)).unique_id();
     let (mut bounds, mut first) = (egui::Rect::NOTHING, None);
-    for (column, label) in cells.into_iter().enumerate() {
+    for (column, (label, width)) in cells.into_iter().zip(widths).enumerate() {
         let cell = egui::UiBuilder::new().accessibility_role(role).accessibility_parent(row);
-        let cell = ui.scope_builder(cell, |ui| ui.add(label));
+        let cell = ui.scope_builder(cell, |ui| {
+            ui.set_min_width(width);
+            ui.add(label)
+        });
         first.get_or_insert(cell.inner);
         let cell = cell.response;
         ui.ctx().accesskit_node_builder(cell.id, |node| {
@@ -1905,7 +1996,7 @@ mod tests {
     /// The window's widgets are found by the names a screen reader gets from AccessKit.
     fn window(state: State) -> Harness<'static> {
         let mut harness = crate::theme::harness().build_ui(move |ui| {
-            view(ui, &state, &mut false, &mut addresses::Panel::default());
+            view(ui, &state, None, &mut false, &mut addresses::Panel::default());
         });
         harness.run();
         harness
@@ -1937,34 +2028,81 @@ mod tests {
         let second = list::tests::SAMPLE.replace("example.com", "example.dev");
         let mut second = list::tests::parse(&second);
         second.catch_all = None;
-        Listings {
-            domains: vec![list::tests::parse(list::tests::SAMPLE), second],
-            skipped: vec![("broken.example".into(), "DOMAIN is other.example".into())],
+        let broken = list::Section::failed("broken.example", "DOMAIN is other.example");
+        Listings { sections: vec![list::tests::parse(list::tests::SAMPLE).into(), broken, second.into()] }
+    }
+
+    #[test]
+    fn each_domain_has_a_section_with_its_heading_and_its_table() {
+        let mut window = window(State::Loaded(sample_domains()));
+        window.set_size(egui::vec2(1040.0, 900.0)).run();
+        for text in ["8 addresses in 2 domains, 6 enabled, 1 domain not loaded", "Reload"] {
+            window.get_by_label(text);
+        }
+        let level = |name: &str| window.get_by_role_and_label(Role::Heading, name).accesskit_node().level();
+        assert_eq!(level("Addresses"), Some(1));
+        let names = ["example.com", "broken.example", "example.dev"];
+        assert_eq!(names.map(level), [Some(2); 3]);
+        assert_eq!(window.query_all_by_role(Role::Heading).count(), 4);
+        // A domain that failed says why under its own name, between the two others.
+        let top = |text: &str| window.get_by_label(text).rect().top();
+        let order = [
+            "hello@example.com",
+            "broken.example",
+            "Could not load: DOMAIN is other.example",
+            "example.dev",
+            "hello@example.dev",
+        ];
+        assert!(order.map(top).is_sorted(), "{:?}", order.map(top));
+        for (domain, catch_all) in [("example.com", ["drop", "disabled"]), ("example.dev", ["", "not configured"])] {
+            let name = format!("Addresses of {domain}");
+            let table = window.get_by_role_and_label(Role::Table, &name);
+            assert_eq!(table.query_all_by_role(Role::Row).count(), 1 + 5, "the titles, four rules and the catch-all");
+            let hello = format!("hello@{domain}");
+            assert_eq!(row_of(&window, &hello), [&hello, "owner@example.net (verified)", "enabled"]);
+            // A row that names no address says which domain it is for.
+            table.get_by_label(&format!("custom matcher (odd rule) of {domain}"));
+            let name = format!("catch-all of {domain}");
+            assert_eq!(row_of(&window, &name), [&name, catch_all[0], catch_all[1]]);
+        }
+        assert_eq!(window.query_all_by_role(Role::Table).count(), 2);
+    }
+
+    #[test]
+    fn an_error_below_a_table_that_is_too_wide_wraps_in_the_window() {
+        let mut listings = sample_domains();
+        let reason = "Cloudflare refused the token of this domain because it does not have the permissions it needs";
+        listings.sections[1] = list::Section::failed("broken.example", reason);
+        listings.sections[2] = list::Section::failed("other.example", reason);
+        let mut window = window(State::Loaded(listings));
+        window.set_size(egui::vec2(300.0, 1200.0)).run();
+        let table = window.get_by_role_and_label(Role::Table, "Addresses of example.com");
+        assert!(table.get_by_label("Status").rect().right() > 300.0, "the table must not fit");
+        for error in window.get_all_by_label_contains("Could not load: ") {
+            assert!(error.rect().right() <= 300.0, "{:?}", error.rect());
         }
     }
 
     #[test]
-    fn the_addresses_of_every_domain_are_in_one_table() {
-        let window = window(State::Loaded(sample_domains()));
-        for text in ["8 addresses in 2 domains, 6 enabled, 1 domain not loaded", "Reload", "Not loaded"] {
-            window.get_by_label(text);
+    fn the_columns_of_every_section_are_in_line_and_stay_in_a_narrow_window() {
+        let mut listings = sample_domains();
+        // One domain has only short texts, and the other an address and destinations that wrap.
+        let mut short = list::tests::parse(&list::tests::SAMPLE.replace("example.com", "a.dev"));
+        short.rows.truncate(1);
+        let long = "a.very.long.address.for.one.purpose.only@example.com";
+        let mut wide = listings.first().clone();
+        wide.rows[0].address = long.into();
+        listings.sections = vec![wide.into(), short.into()];
+        let mut window = window(State::Loaded(listings));
+        for width in [1040.0, 720.0, 500.0] {
+            window.set_size(egui::vec2(width, 900.0)).run();
+            for title in ["Forwards to", "Status"] {
+                let columns: Vec<_> = window.get_all_by_label(title).map(|title| title.rect()).collect();
+                assert_eq!(columns.len(), 2);
+                assert!((columns[0].left() - columns[1].left()).abs() < 1.0, "{title} at {width}: {columns:?}");
+                assert!(columns[0].right() <= width, "{title} at {width}: {columns:?}");
+            }
         }
-        window.get_by_role_and_label(Role::Heading, "Addresses");
-        assert_eq!(window.query_all_by_role(Role::Table).count(), 1);
-        assert_eq!(window.query_all_by_role(Role::Row).count(), 1 + 5 + 5, "the titles and each domain's rows");
-        assert_eq!(
-            row_of(&window, "hello@example.com"),
-            ["hello@example.com", "owner@example.net (verified)", "enabled"]
-        );
-        assert_eq!(
-            row_of(&window, "hello@example.dev"),
-            ["hello@example.dev", "owner@example.net (verified)", "enabled"]
-        );
-        // A row that names no address says which domain it is for.
-        window.get_by_label("custom matcher (odd rule) of example.com");
-        assert_eq!(row_of(&window, "catch-all of example.com"), ["catch-all of example.com", "drop", "disabled"]);
-        assert_eq!(row_of(&window, "catch-all of example.dev"), ["catch-all of example.dev", "", "not configured"]);
-        window.get_by_label("broken.example: DOMAIN is other.example");
     }
 
     fn sample_inboxes() -> Inboxes {
@@ -2094,7 +2232,7 @@ mod tests {
     }
 
     /// The texts of the cells in the row that holds `text`, in column order.
-    fn row_of(window: &Harness<'_>, text: &str) -> Vec<String> {
+    fn row_of<S>(window: &Harness<'_, S>, text: &str) -> Vec<String> {
         let cell = window.get_by_label(text).accesskit_node().parent().unwrap();
         let row = cell.parent().unwrap();
         assert_eq!(row.role(), Role::Row, "{text}");
@@ -2329,7 +2467,8 @@ mod tests {
     fn reload_is_reported_once_per_click() {
         let mut window = crate::theme::harness().build_ui_state(
             |ui, clicks: &mut u32| {
-                *clicks += view(ui, &State::Failed("offline".into()), &mut false, &mut Default::default()) as u32
+                let failed = State::Failed("offline".into());
+                *clicks += view(ui, &failed, None, &mut false, &mut Default::default()) as u32
             },
             0,
         );
@@ -2342,7 +2481,7 @@ mod tests {
     fn app(state: State) -> Harness<'static, (State, bool)> {
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, (state, refocus): &mut (State, bool)| {
-                if view(ui, state, refocus, &mut addresses::Panel::default()) {
+                if view(ui, state, None, refocus, &mut addresses::Panel::default()) {
                     *state = State::Loading;
                 }
             },
@@ -3199,7 +3338,7 @@ mod tests {
         // The catch-all forwards to an inbox Cloudflare does not list yet.
         let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
         assert_eq!(
-            listing.domains[0].catch_all.as_ref().map(|row| row.target.as_str()),
+            listing.first().catch_all.as_ref().map(|row| row.target.as_str()),
             Some("ghost@example.io (unregistered)")
         );
         // Register the inbox from the Addresses panel.
@@ -3219,7 +3358,7 @@ mod tests {
         settle_addresses(&mut app);
         let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
         assert_eq!(
-            listing.domains[0].catch_all.as_ref().map(|row| row.target.as_str()),
+            listing.first().catch_all.as_ref().map(|row| row.target.as_str()),
             Some("ghost@example.io (unverified)")
         );
         // A registration refreshes the Inboxes screen too, when next opened.
@@ -3262,7 +3401,7 @@ mod tests {
         assert!(!app.addresses.busy(), "a refused change loads the addresses again");
         assert!(matches!(app.inboxes.state, Some(State::Loaded(_))), "a refused change invalidates the inboxes");
         let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
-        assert_eq!(listing.domains[0].rows[0].target, "owner@example.net (verified)", "the table changed");
+        assert_eq!(listing.first().rows[0].target, "owner@example.net (verified)", "the table changed");
     }
 
     #[test]
@@ -3293,7 +3432,7 @@ mod tests {
         assert!(app.addresses.busy() && app.inboxes.unread(), "both screens must be read again");
         settle_addresses(&mut app);
         let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
-        assert_eq!(listing.domains[0].rows[0].target, "new@example.net (verified)");
+        assert_eq!(listing.first().rows[0].target, "new@example.net (verified)");
     }
 
     #[test]
@@ -3416,7 +3555,7 @@ mod tests {
             other => panic!("the run did not finish with the addresses summary: {other:?}"),
         };
         let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
-        assert_eq!(printed, listing.summary());
+        assert_eq!(printed, listing.shown(None).summary());
         assert!(matches!(app.kept().send_as.state, Some(State::Loaded(_))), "the Send as screen did not load");
         let data = std::fs::read(&png).expect("the screenshot was not saved");
         assert!(data.starts_with(b"\x89PNG") && data.len() > 100, "the saved screenshot is not a PNG");
@@ -3486,6 +3625,15 @@ mod tests {
         requests: runner::tests::Log<String>,
         _directory: TempDir,
         _environment: Environment,
+    }
+
+    /// The domains whose zones `requests` read, in the order of [`DOMAINS`].
+    fn zones_read(requests: &[String]) -> Vec<&'static str> {
+        let was_read = |zone: char| {
+            let path = format!("GET /zones/{}", id(zone));
+            requests.iter().any(|request| request.starts_with(&path))
+        };
+        DOMAINS.into_iter().filter(|(_, zone, _)| was_read(*zone)).map(|(domain, ..)| domain).collect()
     }
 
     impl Several {
@@ -3624,12 +3772,7 @@ mod tests {
 
         /// The domains whose zones were read since the last time, in the order of [`DOMAINS`].
         fn read(&self) -> Vec<&'static str> {
-            let requests = std::mem::take(&mut *self.requests.lock().unwrap());
-            let was_read = |zone: char| {
-                let path = format!("GET /zones/{}", id(zone));
-                requests.iter().any(|request| request.starts_with(&path))
-            };
-            DOMAINS.into_iter().filter(|(_, zone, _)| was_read(*zone)).map(|(domain, ..)| domain).collect()
+            zones_read(&std::mem::take(&mut *self.requests.lock().unwrap()))
         }
 
         fn save(&mut self, key: &'static str, value: &str, answer: Answer) -> Vec<String> {
@@ -4166,7 +4309,7 @@ mod tests {
         several.settle(Answer::No);
         assert_eq!(several.read(), ["example.com"], "the inboxes and the domains");
         let Some(State::Loaded(listings)) = &several.app.addresses.state else { panic!("no addresses") };
-        assert_eq!(listings.summary(), "3 addresses in 3 domains, 3 enabled");
+        assert_eq!(listings.shown(None).summary(), "3 addresses in 3 domains, 3 enabled");
         let Some(State::Loaded(inboxes)) = &several.app.inboxes.state else { panic!("no inboxes") };
         assert_eq!(inboxes.summary(), "4 inboxes in 2 accounts");
         let Some(State::Loaded(overview)) = &several.app.domains.state else { panic!("no domains") };
@@ -4389,7 +4532,9 @@ mod tests {
         assert!(asked[0].starts_with("Add the settings in these files to "), "{asked:?}");
         assert_eq!((several.unread(), several.read()), (vec![], vec![]), "the other domains are as they were");
         let Some(State::Loaded(listings)) = &several.app.addresses.state else { panic!("no addresses") };
-        assert_eq!((listings.domains.len(), listings.skipped[0].0.as_str()), (3, "example.net"), "it has no zone here");
+        let every = listings.shown(None);
+        assert_eq!(every.summary(), "3 addresses in 3 domains, 3 enabled, 1 domain not loaded", "it has no zone here");
+        assert!(every.sections.iter().any(|section| section.name == "example.net" && section.listing().is_none()));
     }
 
     #[test]
@@ -4506,6 +4651,353 @@ mod tests {
             window.get_by_label(addresses::CHANGE).accesskit_node().is_disabled(),
             "one press would undo the change"
         );
+    }
+
+    /// Which of [`DOMAINS`] have their address on screen.
+    fn on_screen(window: &Harness<'_, App>) -> Vec<&'static str> {
+        let is_shown = |domain: &str| window.query_all_by_label(&format!("hello@{domain}")).count() > 0;
+        DOMAINS.into_iter().map(|(domain, ..)| domain).filter(|domain| is_shown(domain)).collect()
+    }
+
+    fn select(window: &mut Harness<'_, App>, domain: Option<&str>) {
+        window.state_mut().select(domain.map(str::to_string));
+        window.run_steps(3);
+    }
+
+    #[test]
+    fn all_domains_shows_every_section_and_a_selected_one_only_its_own() {
+        let several = Several::new();
+        let requests = Arc::clone(&several.requests);
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        shown_screen(&mut window);
+        let every = DOMAINS.map(|(domain, ..)| domain);
+        window.get_by_label("3 addresses in 3 domains, 3 enabled");
+        for domain in every {
+            let heading = window.get_by_role_and_label(Role::Heading, domain);
+            assert_eq!(heading.accesskit_node().level(), Some(2));
+        }
+        assert_eq!(on_screen(&window), every);
+        requests.lock().unwrap().clear();
+        for domain in every {
+            select(&mut window, Some(domain));
+            // It looks as the only domain does.
+            assert_eq!(on_screen(&window), [domain]);
+            assert_eq!(window.get_by_role_and_label(Role::Heading, domain).accesskit_node().level(), Some(1));
+            for text in ["1 address, 1 enabled", "catch-all", "Reload"] {
+                window.get_by_label(text);
+            }
+            window.get_by_role_and_label(Role::Table, "Addresses");
+        }
+        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new(), "each one had been read");
+        window.get_by_label("Reload").click();
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window), ["example.dev"]);
+        assert_eq!(zones_read(&requests.lock().unwrap()), ["example.dev"], "Reload is for what is on screen");
+        select(&mut window, None);
+        assert_eq!(on_screen(&window), every);
+    }
+
+    #[test]
+    fn a_domain_that_fails_says_why_in_its_section_and_the_others_still_work() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let tokens = std::fs::read_to_string(&several.env).unwrap();
+        std::fs::write(&several.env, tokens.replace("CLOUDFLARE_API_TOKEN__DEV=dev-token\n", "")).unwrap();
+        several.app.addresses.clear();
+        several.app.load(&several.ctx);
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        shown_screen(&mut window);
+        window.get_by_label("2 addresses in 2 domains, 2 enabled, 1 domain not loaded");
+        assert_eq!(on_screen(&window), ["example.com", "example.org"]);
+        let reason = window.get_by_label_contains("CLOUDFLARE_API_TOKEN__DEV").rect();
+        let heading = window.get_by_role_and_label(Role::Heading, "example.dev").rect();
+        assert!(reason.top() >= heading.bottom() && reason.top() < heading.bottom() + 20.0, "{heading:?} {reason:?}");
+        // Another domain is changed as ever.
+        change(&mut window, "hello@example.org", "new@example.net");
+        window.get_by_label_contains("hello@example.org now forwards to new@example.net");
+        window.get_by_label("Close").click();
+        window.run_steps(3);
+        window.get_by_label_contains("CLOUDFLARE_API_TOKEN__DEV");
+        // By itself, the failed domain is the whole screen.
+        select(&mut window, Some("example.dev"));
+        window.get_by_role_and_label(Role::Heading, "Could not load addresses");
+        window.get_by_label_contains("CLOUDFLARE_API_TOKEN__DEV");
+        window.get_by_label("Reload");
+        assert_eq!(on_screen(&window), Vec::<&str>::new());
+    }
+
+    /// Forward `address` to the listed `inbox` in the window, and answer yes.
+    fn change(window: &mut Harness<'_, App>, address: &str, inbox: &str) {
+        for button in [address, inbox, addresses::CHANGE] {
+            window.get_by_label(button).click();
+            window.run_steps(3);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while window.state().panel.busy() || window.state().addresses.busy() {
+            assert_eq!(on_screen(window).first(), Some(&"example.com"), "the other sections stay");
+            if !window.state().dialog.is_empty() {
+                window.run_steps(3);
+                window.get_by_label(&format!("Change where {address} forwards?"));
+                window.get_by_label("Yes").click();
+            }
+            assert!(Instant::now() < deadline, "the change neither asked nor ended");
+            window.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.run_steps(3);
+    }
+
+    #[test]
+    fn a_change_is_made_on_the_domain_of_its_address_and_reads_only_that_one_again() {
+        let several = Several::new();
+        let requests = Arc::clone(&several.requests);
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        shown_screen(&mut window);
+        requests.lock().unwrap().clear();
+        // Every domain has a hello@.
+        window.get_by_label("hello@example.org").click();
+        window.run_steps(3);
+        window.get_by_role_and_label(Role::Heading, "Forward hello@example.org to");
+        window.get_by_label("Close").click();
+        window.run_steps(3);
+        change(&mut window, "hello@example.org", "new@example.net");
+        let requests = requests.lock().unwrap();
+        let writes: Vec<_> = requests.iter().filter(|request| !request.starts_with("GET ")).collect();
+        assert_eq!(writes, [&format!("PUT /zones/{}/email/routing/rules/r1", id('c'))]);
+        assert_eq!(zones_read(&requests), ["example.org"]);
+        let target = |domain: &str| row_of(&window, &format!("hello@{domain}"))[1].clone();
+        let (old, new) = ("owner@example.net (verified)", "new@example.net (verified)");
+        assert_eq!(DOMAINS.map(|(domain, ..)| target(domain)), [old, new, old]);
+    }
+
+    /// Read the addresses of `domain` again; the load ends once the sender says so.
+    fn read_slowly(app: &mut App, ctx: &egui::Context, domain: &str) -> std::sync::mpsc::Sender<()> {
+        let site = app.home.site_of(domain);
+        app.addresses.forget(&site);
+        app.load(ctx);
+        let (_, load) = app.addresses.running.pop().expect("the domain is read again");
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let slow = Operation::start(&app.workers, ctx, move |_| {
+            wait.recv().unwrap();
+            match runner::tests::next(&load) {
+                Message::Done(read, _) => read,
+                Message::Ask(_) => panic!("a load asked something"),
+            }
+        });
+        app.addresses.running.push((site, slow));
+        release
+    }
+
+    #[test]
+    fn the_sections_that_have_loaded_can_be_used_while_another_one_loads() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let release = read_slowly(&mut several.app, &several.ctx, "example.org");
+        // Reload was pressed from the keyboard.
+        several.app.refocus = true;
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        assert_eq!(on_screen(&window), ["example.com", "example.dev"]);
+        for text in ["Loading addresses…", "Loading…"] {
+            window.get_by_label(text);
+        }
+        window.get_by_role_and_label(Role::Heading, "example.org");
+        assert_eq!(window.query_all_by_label("Reload").count(), 0, "not before every section has loaded");
+        // The one selected has loaded, so its screen is complete.
+        select(&mut window, Some("example.com"));
+        window.get_by_label("1 address, 1 enabled");
+        window.get_by_label("Reload");
+        assert!(!window.state().busy());
+        select(&mut window, Some("example.org"));
+        assert_eq!((on_screen(&window), window.query_all_by_label("Reload").count()), (vec![], 0));
+        select(&mut window, None);
+        window.state_mut().refocus = true;
+        // The user goes on in a section below the one that is loading, and stays there when it ends.
+        window.get_by_label("hello@example.dev").focus();
+        window.run_steps(3);
+        release.send(()).unwrap();
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window).len(), 3);
+        window.get_by_label("Reload");
+        assert!(window.get_by_label("hello@example.dev").is_focused(), "the focus moved when the load ended");
+    }
+
+    #[test]
+    fn the_row_of_a_closed_dialog_takes_no_focus_from_another_one_when_it_comes_back() {
+        for goes_on in [true, false] {
+            let mut several = Several::new();
+            several.settle(Answer::No);
+            let ctx = several.ctx.clone();
+            let (mut window, _directory, _environment) = several.window(1040.0);
+            window.get_by_label("hello@example.com").focus();
+            window.run_steps(3);
+            window.key_press(egui::Key::Enter);
+            window.run_steps(3);
+            window.get_by_label("Forward hello@example.com to");
+            // As after a registration, the domain is read again while its dialog is open.
+            let release = read_slowly(window.state_mut(), &ctx, "example.com");
+            window.run_steps(3);
+            window.key_press(egui::Key::Escape);
+            window.run_steps(3);
+            assert_eq!(on_screen(&window), ["example.org", "example.dev"]);
+            if goes_on {
+                window.get_by_label("hello@example.dev").focus();
+                window.run_steps(3);
+            }
+            release.send(()).unwrap();
+            shown_screen(&mut window);
+            let focused = if goes_on { "hello@example.dev" } else { "hello@example.com" };
+            assert!(window.get_by_label(focused).is_focused(), "{focused} must have the focus");
+        }
+    }
+
+    #[test]
+    fn a_load_that_stops_fails_in_its_section_only() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let org = several.site("example.org");
+        several.app.addresses.forget(&org);
+        several.app.load(&several.ctx);
+        let load = &mut several.app.addresses.running[0].1;
+        *load = Operation::start(&several.app.workers, &several.ctx, |_| cmail::error::die("the load stopped"));
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window), ["example.com", "example.dev"]);
+        window.get_by_label("Could not load: the load stopped");
+        window.get_by_label("2 addresses in 2 domains, 2 enabled, 1 domain not loaded");
+        // Reload reads it again.
+        select(&mut window, Some("example.org"));
+        window.get_by_label("example.org: the load stopped");
+        window.get_by_label("Reload").click();
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window), ["example.org"]);
+    }
+
+    /// The selector offers only names that are domains, and the only one is then selected by itself.
+    #[test]
+    fn a_record_without_a_valid_name_has_a_section_beside_the_only_domain() {
+        let mut several = Several::new();
+        let store = several.env.with_file_name("domains.json");
+        let mut saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        let domains = saved["domains"].as_object_mut().unwrap();
+        domains.remove("example.dev");
+        let record = domains.remove("example.org").unwrap();
+        domains.insert("example,org".into(), record);
+        std::fs::write(&store, saved.to_string()).unwrap();
+        several.app.addresses.clear();
+        several.app.load(&several.ctx);
+        assert_eq!(several.app.home.selected(), Some("example.com"));
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window), ["example.com"]);
+        window.get_by_role_and_label(Role::Heading, "example,org");
+        window.get_by_label("1 address in 1 domain, 1 enabled, 1 domain not loaded");
+    }
+
+    /// Run frames of a --screenshot run until it ends, or for `frames`; what it prints, once it has.
+    fn screenshot_run(several: &mut Several, frames: usize) -> Option<Result<String, String>> {
+        for _ in 0..frames {
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = several.ctx.run_ui(egui::RawInput::default(), |ui| {
+                eframe::App::logic(&mut several.app, ui, &mut frame);
+                eframe::App::ui(&mut several.app, ui, &mut frame);
+            });
+            output.textures_delta.clear();
+            if let Some(callback) = requested_screenshot(&output) {
+                callback.complete(Arc::new(egui::ColorImage::new([8, 8], vec![egui::Color32::WHITE; 64])));
+                return several.app.outcome.lock().unwrap().take();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[test]
+    fn a_screenshot_run_waits_for_every_domain_and_fails_when_none_loaded() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        several.app.screenshot = Some(several._directory.0.join("window.png"));
+        several.app.select(Some("example.com".into()));
+        let release = read_slowly(&mut several.app, &several.ctx.clone(), "example.org");
+        assert_eq!(screenshot_run(&mut several, 20), None, "example.org is still being read");
+        release.send(()).unwrap();
+        let printed = screenshot_run(&mut several, 2000).expect("the run never ended");
+        assert_eq!(printed, Ok("3 addresses in 3 domains, 3 enabled".into()));
+
+        std::fs::write(&several.env, "").unwrap();
+        several.app.addresses.clear();
+        several.app.load(&several.ctx);
+        several.app.select(None);
+        several.app.screenshot = Some(several._directory.0.join("window.png"));
+        let error = screenshot_run(&mut several, 2000).expect("the run never ended").unwrap_err();
+        assert!(DOMAINS.iter().all(|(domain, ..)| error.contains(&format!("{domain}: "))), "{error}");
+    }
+
+    #[test]
+    fn a_domain_that_another_program_added_is_read_when_it_is_selected() {
+        let mut several = Several::new();
+        several.read_everything();
+        let store = several.env.with_file_name("domains.json");
+        let mut saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        saved["domains"]["example.net"] = json!({"destination": "owner@example.net", "zone_id": id('f')});
+        std::fs::write(&store, saved.to_string()).unwrap();
+        several.app.refresh(); // as another screen does when it loads
+        let requests = Arc::clone(&several.requests);
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        select(&mut window, Some("example.net"));
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window), Vec::<&str>::new());
+        window.get_by_role_and_label(Role::Heading, "Could not load addresses"); // it has no zone here
+        window.get_by_label_contains("example.net: ");
+        assert_eq!(zones_read(&requests.lock().unwrap()), Vec::<&str>::new(), "the others are as they were");
+        select(&mut window, None);
+        window.get_by_label("3 addresses in 3 domains, 3 enabled, 1 domain not loaded");
+    }
+
+    /// The page once scrolled under the pressed button, and the text that passed below it was selected.
+    #[test]
+    fn a_click_in_a_field_cut_off_by_the_window_selects_nothing() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\n");
+        let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        app.screen = Screen::Settings;
+        let mut window = app_window(app, egui::vec2(1040.0, 1400.0));
+        shown_screen(&mut window);
+        let field = |window: &Harness<'_, App>| window.get_by_role(Role::MultilineTextInput).rect();
+        let text = "/tmp/one.env\n/tmp/two.env\n/tmp/three.env";
+        window.get_by_role(Role::MultilineTextInput).focus();
+        window.run_steps(3);
+        window.get_by_role(Role::MultilineTextInput).type_text(text);
+        window.run_steps(3);
+        window.key_press(egui::Key::Escape);
+        window.run_steps(3);
+        assert!(!window.get_by_role(Role::MultilineTextInput).is_focused());
+        // Only its first line is above the edge of the page, 24 points above that of the window.
+        let height = field(&window).top() + 22.0 + 24.0;
+        window.set_size(egui::vec2(1056.0, height + 8.0));
+        window.run_steps(3);
+        let before = field(&window);
+        assert!(before.top() < height - 24.0 && before.bottom() > height - 24.0, "{before:?} in {height}");
+        let pos = before.left_top() + egui::vec2(60.0, 10.0);
+        let press = |pressed| {
+            let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+            egui::Event::PointerButton { pos, button, pressed, modifiers }
+        };
+        window.event(egui::Event::PointerMoved(pos));
+        window.run_steps(2);
+        window.event(press(true));
+        window.run_steps(5);
+        assert!(window.get_by_role(Role::MultilineTextInput).is_focused());
+        assert_eq!(field(&window), before, "the page moved while the button was down");
+        window.event(press(false));
+        window.run_steps(5);
+        window.event(egui::Event::Text("x".into()));
+        window.run_steps(3);
+        let value = window.get_by_role(Role::MultilineTextInput).accesskit_node().value().unwrap_or_default();
+        assert_eq!(value.replace('x', ""), text, "the key replaced something");
+        assert_eq!(value.len(), text.len() + 1);
     }
 
     #[test]
