@@ -50,7 +50,8 @@
 - In the app's dialogs, Page Up, Page Down, Home and End scroll a long text above a
   question that is answered with buttons (#278).
 - In the app, a control that Tab reaches outside the visible part of a screen scrolls
-  into view (#278).
+  into view (#278). One that is clicked does not, so a click in a field cut off by the
+  window edge no longer selects its text (#279).
 
 ## v0.9.0-beta.1 — 2026-12-24
 

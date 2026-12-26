@@ -1543,6 +1543,10 @@ fn scroll_to_focused(ui: &egui::Ui) {
     let last = egui::Id::unique("last focused widget");
     let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(last), focused));
     let Some(id) = focused.filter(|_| focused != before) else { return };
+    // What is clicked is in view already, and text that moves under a pressed button is selected.
+    if ui.input(|input| input.pointer.any_down()) {
+        return;
+    }
     let target = ui.ctx().viewport(|viewport| {
         let pass = &viewport.this_pass;
         let ((layer, area), (its_layer, place)) = (pass.widgets.order(ui.unique_id())?, pass.widgets.order(id)?);
@@ -4803,6 +4807,53 @@ mod tests {
         assert_eq!(zones_read(&requests.lock().unwrap()), Vec::<&str>::new(), "the others are as they were");
         select(&mut window, None);
         window.get_by_label("3 addresses in 3 domains, 3 enabled, 1 domain not loaded");
+    }
+
+    /// The page once scrolled under the pressed button, and the text that passed below it was selected.
+    #[test]
+    fn a_click_in_a_field_cut_off_by_the_window_selects_nothing() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\n");
+        let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        app.screen = Screen::Settings;
+        let mut window = app_window(app, egui::vec2(1040.0, 1400.0));
+        shown_screen(&mut window);
+        let field = |window: &Harness<'_, App>| window.get_by_role(Role::MultilineTextInput).rect();
+        let text = "/tmp/one.env\n/tmp/two.env\n/tmp/three.env";
+        window.get_by_role(Role::MultilineTextInput).focus();
+        window.run_steps(3);
+        window.get_by_role(Role::MultilineTextInput).type_text(text);
+        window.run_steps(3);
+        window.key_press(egui::Key::Escape);
+        window.run_steps(3);
+        assert!(!window.get_by_role(Role::MultilineTextInput).is_focused());
+        // Only its first line is above the edge of the page, 24 points above that of the window.
+        let height = field(&window).top() + 22.0 + 24.0;
+        window.set_size(egui::vec2(1056.0, height + 8.0));
+        window.run_steps(3);
+        let before = field(&window);
+        assert!(before.top() < height - 24.0 && before.bottom() > height - 24.0, "{before:?} in {height}");
+        let pos = before.left_top() + egui::vec2(60.0, 10.0);
+        let press = |pressed| {
+            let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+            egui::Event::PointerButton { pos, button, pressed, modifiers }
+        };
+        window.event(egui::Event::PointerMoved(pos));
+        window.run_steps(2);
+        window.event(press(true));
+        window.run_steps(5);
+        assert!(window.get_by_role(Role::MultilineTextInput).is_focused());
+        assert_eq!(field(&window), before, "the page moved while the button was down");
+        window.event(press(false));
+        window.run_steps(5);
+        window.event(egui::Event::Text("x".into()));
+        window.run_steps(3);
+        let value = window.get_by_role(Role::MultilineTextInput).accesskit_node().value().unwrap_or_default();
+        assert_eq!(value.replace('x', ""), text, "the key replaced something");
+        assert_eq!(value.len(), text.len() + 1);
     }
 
     #[test]
