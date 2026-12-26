@@ -1,8 +1,9 @@
 //! `cmail app`: open the desktop app.
 //!
 //! cmail only starts cmail-app; the app links the same core and reads its configuration file
-//! itself. cmail passes on the file only when the user named it with --config: CMAIL_CONFIG and
-//! ENV_FILE are exported settings, and the app never uses those.
+//! itself. cmail passes on the file only when the user named it with --config, and the domain only when
+//! it was given with --domain: CMAIL_CONFIG, ENV_FILE and DOMAIN are exported settings, and the app never
+//! uses those.
 //!
 //! `--install-launcher` (macOS) also writes a launcher app in ~/Applications that opens cmail.
 
@@ -55,7 +56,7 @@ const INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 
 /// Replace this process with cmail-app; returns only when it cannot start.
-pub fn launch(config: Option<&str>) -> Result<()> {
+pub fn launch(config: Option<&str>, domain: Option<&str>) -> Result<()> {
     let Some(program) = app_program() else {
         return die(Problem::new(format!("{PROGRAM} was not found next to cmail or on PATH"))
             .next(" — ", format!("install {PROGRAM} next to cmail; the other commands work without it")));
@@ -67,6 +68,9 @@ pub fn launch(config: Option<&str>) -> Result<()> {
     let mut command = std::process::Command::new(&program);
     if let Some(config) = config {
         command.arg("--config").arg(config);
+    }
+    if let Some(domain) = domain {
+        command.arg("--domain").arg(domain);
     }
     let error = command.exec();
     die(format!("could not start {}: {error}", program.display()))
