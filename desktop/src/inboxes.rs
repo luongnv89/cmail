@@ -185,13 +185,13 @@ pub fn read(ctx: &Context<'_>, entry: &Entry, accounts: &Accounts) -> Read {
     Ok(Found { account, zone, listed })
 }
 
-/// The domains to read again for a reload of `site` alone: every one known to be in its account, as the token of any of
-/// them can be the one that lists the inboxes.
+/// The domains to read again for a reload of `site`: every one that is in its account, or can be as its account is not
+/// known. The token of any of them can be the one that lists the inboxes.
 pub fn sharing(parts: &HashMap<Site, Read>, site: &Site) -> Vec<Site> {
     let account = |read: &Read| read.as_ref().ok().map(|found| found.account.clone());
     let own = parts.get(site).and_then(account);
-    let others = parts.iter().filter(|(other, read)| *other != site && own.is_some() && account(read) == own);
-    others.map(|(other, _)| other).chain([site]).cloned().collect()
+    let can_share = |read: &Read| account(read).is_none_or(|account| Some(account) == own);
+    parts.iter().filter(|(_, read)| can_share(read)).map(|(site, _)| site.clone()).collect()
 }
 
 impl Part for Read {
@@ -536,6 +536,30 @@ mod tests {
         }
         let State::Loaded(inboxes) = Read::join(&[(&site, Some(&refused))]) else { panic!() };
         assert_eq!(inboxes.skipped, [(site.name(), "refused".to_string())]);
+    }
+
+    #[test]
+    fn a_reload_of_one_domain_reads_every_one_that_can_be_in_its_account() {
+        let home = Home::from(std::path::PathBuf::from("/does/not/exist/cmail.env"));
+        let found = |domain: &str, account: &str| -> Read {
+            let zone = zone(domain, account, vec![], Value::Null);
+            Ok(Found { account: account.into(), zone: Ok(zone), listed: Err("refused".into()) })
+        };
+        let parts = HashMap::from([
+            (home.site_of("example.com"), found("example.com", ONE)),
+            (home.site_of("example.org"), found("example.org", ONE)),
+            (home.site_of("example.dev"), found("example.dev", TWO)),
+            (home.site_of("example.net"), Err("no answer".into())),
+        ]);
+        let again = |domain: &str| {
+            let sites = sharing(&parts, &home.site_of(domain));
+            let mut names: Vec<String> = sites.iter().map(|site| site.domain().to_string()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(again("example.org"), ["example.com", "example.net", "example.org"]);
+        assert_eq!(again("example.dev"), ["example.dev", "example.net"]);
+        assert_eq!(again("example.net"), ["example.net"]);
     }
 
     /// The inboxes of example.com and example.org, which have a token each and share an account: `lists` answers when

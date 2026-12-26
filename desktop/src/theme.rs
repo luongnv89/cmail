@@ -216,9 +216,7 @@ pub fn tone_of(status: &str) -> Tone {
     match head {
         "fail" | "failed" | "blocked" | "invalid" | "could not read" => Tone::Bad,
         "warn" | "pending" | "initializing" | "incomplete" | "unverified" | "unregistered" | "manual" => Tone::Warn,
-        "disabled" | "not configured" | "not read" | "not set" | "unused" | "skipped" | "nothing" | "no address" => {
-            Tone::Quiet
-        }
+        "disabled" | "not configured" | "not read" | "not set" | "unused" | "skipped" | "nothing" => Tone::Quiet,
         _ => Tone::Plain,
     }
 }

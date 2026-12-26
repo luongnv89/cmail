@@ -13,17 +13,20 @@ settings and token of the address's own domain, as `cmail forward --destination`
 Saving inboxes to switch between is for a terminal only. **Inboxes** shows the
 destination inboxes of every domain `cmail domains list` shows, grouped by the
 Cloudflare account that owns the domain (one verification covers every domain in
-that account), with each inbox's state and the addresses that forward to it.
+that account), with each inbox's state and the addresses that forward to it. With a
+domain selected in the sidebar, it shows only the account of that domain: every inbox
+there, with the addresses of that domain only. When the token of a domain cannot list
+the inboxes of its account, the token of another configured domain there is used.
 **Domains** lists every file `cmail domains list` shows with its setup state, its
 zone status and its Email Routing, in the words of `cmail status`, and what needs
 attention. A domain that cannot be read says why in its own row, and the others
 still show.
-The **domain selector** in the sidebar, above the screens, is for Addresses and the
-screens about one domain: Health, Settings, Sending and Send as. It offers All domains and each configured
+The **domain selector** in the sidebar, above the screens, is for Addresses, Inboxes and
+the screens about one domain: Health, Settings, Sending and Send as. It offers All domains and each configured
 one, and reads them from the configuration files, not from Cloudflare. With one domain it
 is only its name. With All domains selected, Settings, Sending and Send as ask for a
-domain and load nothing, and Health checks the default one. Addresses shows the selected
-domain or all of them. Inboxes and Domains list every domain, whichever is selected.
+domain and load nothing, and Health checks the default one. Addresses and Inboxes show
+the selected domain or all of them. Domains lists every domain, whichever is selected.
 **Health** runs the checks of `cmail doctor` on the selected domain and shows each result
 with its next step; with **Offline** on, it asks nothing of Cloudflare or GoDaddy, as
 `cmail doctor --offline` does. **Settings** shows every setting and changes one with
