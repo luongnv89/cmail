@@ -1553,8 +1553,9 @@ fn scroll_to_focused(ui: &egui::Ui) {
             pass.widgets.get(id).filter(|_| its_layer == layer && place > area).map(|widget| widget.rect)
         })
     });
-    // Where it is in the content, which scrolling does not change, and whether it is in view.
-    let now = rect.map(|rect| (rect.top() - ui.min_rect().top(), ui.clip_rect().contains_rect(rect)));
+    // Where it is in the content, which scrolling does not change, and whether it is in view, or most of it.
+    let is_in_view = |rect: egui::Rect| ui.clip_rect().expand(rect.height() / 2.0).contains_rect(rect);
+    let now = rect.map(|rect| (rect.top() - ui.min_rect().top(), is_in_view(rect)));
     let last = egui::Id::unique("last focused widget");
     let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(last), (focused, now)));
     let (Some(rect), Some((place, _))) = (rect, now) else { return };
@@ -1562,9 +1563,16 @@ fn scroll_to_focused(ui: &egui::Ui) {
     let is_taken = ui.ctx().viewport(|viewport| viewport.this_pass.scroll_target.iter().any(Option::is_some));
     // What is clicked is in view already, and text that moves under a pressed button is selected.
     let is_pressed = ui.input(|input| input.pointer.any_down());
-    if (focused != before.0 || was_pushed) && !is_taken && !is_pressed {
+    if (focused == before.0 && !was_pushed) || is_taken || is_pressed {
+        return;
+    }
+    if was_pushed {
+        ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+    } else {
         ui.scroll_to_rect(rect, None);
     }
+    // It counts as in view from now on: what is new above it can take another frame to get its height.
+    ui.data_mut(|data| data.insert_temp(last, (focused, Some((place, true)))));
 }
 
 fn scroll_on<const N: usize>(ui: &egui::Ui, keys: [(egui::Key, egui::Vec2); N]) {
@@ -4826,30 +4834,39 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_the_focus_stays_in_view_when_a_section_above_it_loads() {
-        let mut several = Several::new();
-        several.settle(Answer::No);
-        let release = read_slowly(&mut several.app, &several.ctx, "example.com");
-        let (mut window, _directory, _environment) = several.window(1040.0);
-        window.get_by_label("hello@example.org").focus();
-        window.run_steps(3);
-        // The row is the last one in view.
-        let row = |window: &Harness<'_, App>| window.get_by_label("hello@example.org").rect();
-        let page = row(&window).bottom() + 10.0;
-        window.set_size(egui::vec2(1056.0, page + 24.0 + 8.0));
-        window.run_steps(3);
-        let before = row(&window);
-        release.send(()).unwrap();
-        shown_screen(&mut window);
-        window.run_steps(30); // the scroll is animated
-        assert!(window.get_by_label("hello@example.org").is_focused());
-        assert!(row(&window).bottom() <= page + 4.0, "{before:?} went to {:?}, below {page}", row(&window));
-        let above = window.get_by_label("hello@example.com").rect();
-        assert!(above.bottom() < row(&window).top(), "example.com is above it");
-        // The user can scroll away from it.
-        window.key_press(egui::Key::Home);
-        window.run_steps(30);
-        assert!(row(&window).bottom() > page, "{:?}", row(&window));
+    fn a_row_with_the_focus_stays_in_view_while_the_sections_above_it_load() {
+        for gap in [0, 1, 3, 30] {
+            let mut several = Several::new();
+            several.settle(Answer::No);
+            let ctx = several.ctx.clone();
+            let loads = ["example.com", "example.org"].map(|domain| read_slowly(&mut several.app, &ctx, domain));
+            let (mut window, _directory, _environment) = several.window(1040.0);
+            window.get_by_label("hello@example.dev").focus();
+            window.run_steps(3);
+            // The row is the last one in view.
+            let row = |window: &Harness<'_, App>| window.get_by_label("hello@example.dev").rect();
+            let page = row(&window).bottom() + 10.0;
+            window.set_size(egui::vec2(1056.0, page + 24.0 + 8.0));
+            window.run_steps(3);
+            for (load, domain) in loads.iter().zip(["example.com", "example.org"]) {
+                load.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while window.state().addresses.is_reading(Some(domain)) {
+                    assert!(Instant::now() < deadline, "{domain} never loaded");
+                    window.step();
+                }
+                window.run_steps(gap);
+            }
+            window.run_steps(5);
+            assert!(window.get_by_label("hello@example.dev").is_focused());
+            assert!(row(&window).bottom() <= page, "{gap}: {:?} is below {page}", row(&window));
+            let above = window.get_by_label("hello@example.org").rect();
+            assert!(above.bottom() < row(&window).top(), "example.org is above it");
+            // The user can scroll away from it.
+            window.key_press(egui::Key::Home);
+            window.run_steps(30);
+            assert!(row(&window).bottom() > page, "{:?}", row(&window));
+        }
     }
 
     #[test]
