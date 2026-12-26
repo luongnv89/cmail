@@ -265,30 +265,34 @@ fn contents(ui: &mut egui::Ui, offer: &mut Offer, changing: bool) -> bool {
         ui.label(WAIT);
     }
     let mut start = false;
-    ui.horizontal(|ui| {
-        let mut first = None;
-        if is_offered {
-            let show = ui.add_enabled(!changing && !offer.busy(), egui::Button::new(SHOW));
-            if show.clicked() {
-                start = true;
-                offer.keyboard = show.has_focus();
+    // The buttons keep their ids, and so the focus, when a line above them comes or goes.
+    let place = egui::UiBuilder::new().scope_id(ui.make_persistent_id("migration actions"));
+    ui.scope_builder(place, |ui| {
+        ui.horizontal(|ui| {
+            let mut first = None;
+            if is_offered {
+                let show = ui.add_enabled(!changing && !offer.busy(), egui::Button::new(SHOW));
+                if show.clicked() {
+                    start = true;
+                    offer.keyboard = show.has_focus();
+                }
+                first = Some(show);
             }
-            first = Some(show);
-        }
-        let close = ui.add_enabled(!offer.busy(), egui::Button::new(if is_offered { LATER } else { CLOSE }));
-        if close.clicked() {
-            offer.later |= is_offered;
-            offer.outcome.clear();
-            // It moves on at the next frame, when this Enter cannot press the widget that takes it.
-            if close.has_focus() {
-                close.surrender_focus();
-                offer.refocus = true;
-                ui.ctx().request_repaint();
+            let close = ui.add_enabled(!offer.busy(), egui::Button::new(if is_offered { LATER } else { CLOSE }));
+            if close.clicked() {
+                offer.later |= is_offered;
+                offer.outcome.clear();
+                // It moves on at the next frame, when this Enter cannot press the widget that takes it.
+                if close.has_focus() {
+                    close.surrender_focus();
+                    offer.refocus = true;
+                    ui.ctx().request_repaint();
+                }
             }
-        }
-        if std::mem::take(&mut offer.give_back) {
-            first.filter(egui::Response::enabled).unwrap_or(close).request_focus();
-        }
+            if std::mem::take(&mut offer.give_back) {
+                first.filter(egui::Response::enabled).unwrap_or(close).request_focus();
+            }
+        });
     });
     start
 }
@@ -806,6 +810,47 @@ pub mod tests {
         opened.window.run_steps(3);
         assert!(!opened.has(CLOSE));
         assert!(opened.window.get_by_label("Reload").is_focused(), "the first widget below");
+    }
+
+    /// The line about a change in progress comes and goes above the buttons, which keep their ids.
+    #[test]
+    fn not_now_keeps_the_focus_while_another_change_comes_and_goes() {
+        let mut opened = Opened::selecting(&files(), Some("example.org"), egui::vec2(1040.0, 900.0));
+        shown_screen(&mut opened.window);
+        opened.window.get_by_role_and_label(Role::Button, LATER).focus();
+        opened.window.run_steps(3);
+        assert!(opened.window.get_by_label(LATER).is_focused() && !opened.has(WAIT));
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let change = Operation::start(&Workers::default(), &egui::Context::default(), move |_| {
+            let _ = ended.recv();
+            cmail::error::die("stopped")
+        });
+        opened.window.state_mut().kept().sending.enable_with(change);
+        opened.window.run_steps(3);
+        assert!(opened.has(WAIT));
+        assert!(opened.window.get_by_label(LATER).is_focused(), "a change started");
+        drop(end);
+        opened.wait("the change never ended", |app| !app.changing());
+        assert!(!opened.has(WAIT));
+        assert!(opened.window.get_by_label(LATER).is_focused(), "the change ended");
+    }
+
+    #[test]
+    fn afterwards_the_banner_says_what_was_moved_and_that_there_is_no_default_domain() {
+        let mut opened = Opened::new(&files()[..1]);
+        opened.ask(SHOW);
+        opened.answer("Yes");
+        opened.shows(&["Moved 1 domain to ", "The default domain is example.com."]);
+        drop(opened);
+
+        let mut opened = Opened::new(&without_default());
+        opened.ask(SHOW);
+        opened.ask("no default domain");
+        opened.answer("Yes");
+        let none = "There is no default domain; to choose one, run cmail domains default DOMAIN in a terminal.";
+        opened.shows(&["Moved 2 domains to ", none]);
+        let store = cmail::store::Store::read(&opened.directory().join("domains.json")).unwrap();
+        assert_eq!(store.default_domain().unwrap(), None);
     }
 
     /// The smallest window: the plan scrolls with the keys, the question and its buttons stay in the window, and so
