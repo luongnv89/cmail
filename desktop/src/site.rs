@@ -95,6 +95,13 @@ impl Home {
         })
     }
 
+    /// Whether the Settings screen edits the settings of `site`: those of the domain it shows, or the app's own file
+    /// while that is for no domain yet.
+    pub fn is_on_settings(&self, site: &Site) -> bool {
+        let is_empty_file = |shown: &Site| shown.domain.is_empty() && !shown.is_split() && shown.place == site.place;
+        self.site().is_ok_and(|shown| shown == *site || is_empty_file(&shown))
+    }
+
     /// The domain that the app's file is for, by itself. None when it is for none, or for those in `domains.json`.
     pub fn own_domain(&self) -> Option<String> {
         match Place::at(&self.file).ok()? {

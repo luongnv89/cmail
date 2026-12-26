@@ -549,7 +549,7 @@ fn form(ui: &mut egui::Ui, wizard: &mut Wizard, home: &Home, target: Option<&Tar
                 saved("ADDRESSES")
             ));
             // The Settings screen edits only one domain.
-            ui.label(if home.site().is_ok_and(|shown| shown == *site) {
+            ui.label(if home.is_on_settings(site) {
                 "To change them first, set DEST_EMAIL or ADDRESSES on the Settings screen.".to_string()
             } else {
                 format!(
@@ -739,7 +739,7 @@ fn app_next(recovery: &Recovery) -> String {
 /// advice names the command that changes the setting there.
 fn next_for(home: &Home, domain: &str, recovery: &Recovery) -> String {
     let (advice, site) = (app_next(recovery), home.site_of(domain));
-    if home.site().is_ok_and(|shown| shown == site) {
+    if home.is_on_settings(&site) {
         return advice;
     }
     // The setting that the advice is about: a token can be shared, and is then not changed for one domain.
@@ -1156,6 +1156,21 @@ pub mod tests {
                 let of_default = next_for(&home, "example.com", &recovery(step));
                 assert_eq!(of_default, app_next(&recovery(step)), "{step}: the default domain is on that screen");
             }
+        }
+    }
+
+    /// Nothing is saved yet, so the file is for no domain; the form and the Settings screen are still the way on.
+    #[test]
+    fn a_first_setup_that_stops_at_the_configuration_names_the_settings_screen() {
+        for chosen in [false, true] {
+            let directory = TempDir::new();
+            let (mut window, _) = open_default(&directory, chosen);
+            fill(&mut window, "mail.example.net");
+            window.state_mut().wizard.inbox = "me@mail.example.net".into();
+            press(&mut window, START);
+            press(&mut window, "Yes");
+            window.get_by_label("Setup stopped at: Configuration");
+            assert!(shown(&window, "or any setting on the Settings screen."), "{}", tree_text(&window).join("\n"));
         }
     }
 

@@ -97,7 +97,7 @@ impl Panel {
             // The last outcome goes, so a screen reader does not read it out again with the new question.
             self.outcome = None;
             let site = home.site_of(&change.domain);
-            let on_settings = home.site().is_ok_and(|shown| shown == site);
+            let on_settings = home.is_on_settings(&site);
             self.changing = Some((site, on_settings));
             let home = home.clone();
             self.running = Some(Operation::start(workers, window, move |ctx| {
