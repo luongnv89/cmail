@@ -429,15 +429,16 @@ impl App {
     }
 
     /// Forget the addresses of the other domains in `account` that `inbox` is not known to be verified for: a change to it
-    /// can have registered it there, and they show its state too.
-    fn forget_inbox(&mut self, account: &str, inbox: &str) {
-        let shares = |listing: &Listing| listing.account == account && !listing.has_verified(inbox);
+    /// can have registered it there, and they show its state too. Without an `account`, it can be that of any domain.
+    fn forget_inbox(&mut self, account: Option<&str>, inbox: &str) {
+        let is_same = |of: &str| account.is_none_or(|account| of == account);
+        let shares = |listing: &Listing| is_same(&listing.account) && !listing.has_verified(inbox);
         let parts = self.addresses.parts().iter();
         let sharing = parts.filter(|(_, part)| part.as_ref().is_ok_and(shares)).map(|(site, _)| site);
         // One that is being read can have read the inboxes before the change.
         let in_account = |site: &&Site| {
             let saved = site.config().map(|config| config.get("CF_ACCOUNT_ID").to_string()).unwrap_or_default();
-            saved.is_empty() || saved == account
+            saved.is_empty() || is_same(&saved)
         };
         let reading = self.addresses.running.iter().map(|(site, _)| site).filter(in_account);
         for site in sharing.chain(reading).cloned().collect::<Vec<_>>() {
@@ -455,7 +456,10 @@ impl App {
         if !domain.is_empty() {
             let site = self.home.site_of(domain);
             if let Ok(config) = site.config() {
-                self.forget_inbox(config.get("CF_ACCOUNT_ID"), config.get("DEST_EMAIL"));
+                // Setup does not save the account, and a new domain has not been read yet.
+                let read = self.addresses.parts().get(&site).and_then(|part| part.as_ref().ok());
+                let account = read.map(|listing| listing.account.clone());
+                self.forget_inbox(account.as_deref(), config.get("DEST_EMAIL"));
             }
             affected.insert(site);
         }
@@ -477,9 +481,8 @@ impl App {
         let ended = self.panel.finished(&mut self.dialog);
         let Some(addresses::Ended { site, inbox, listing, changed: true }) = ended else { return };
         let before = self.addresses.parts().get(&site).and_then(|part| part.as_ref().ok());
-        if let Some(account) = listing.as_ref().or(before).map(|listing| listing.account.clone()) {
-            self.forget_inbox(&account, &inbox);
-        }
+        let account = listing.as_ref().or(before).map(|listing| listing.account.clone());
+        self.forget_inbox(account.as_deref(), &inbox);
         let affected: HashSet<Site> = self.stamps.renew(&self.home).into_iter().chain([site.clone()]).collect();
         affected.iter().for_each(|site| self.forget(site));
         if let Some(listing) = listing {
@@ -3304,12 +3307,11 @@ mod tests {
             lists.extend(routes.into_iter().map(|(request, result)| (request, vec![Reply::Result(result)])));
             let (url, requests, _) = serving(lists);
             std::env::set_var("CMAIL_CF_API", url);
-            let record = |zone, account| {
-                json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": id(zone),
-                    "account_id": id(account)})
-            };
+            // As setup saves them: without the account.
+            let record =
+                |zone| json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": id(zone)});
             let mut domains: serde_json::Map<String, serde_json::Value> =
-                DOMAINS.into_iter().map(|(domain, zone, account)| (domain.into(), record(zone, account))).collect();
+                DOMAINS.into_iter().map(|(domain, zone, _)| (domain.into(), record(zone))).collect();
             domains["example.dev"]["token"] = "dev".into();
             let store = json!({"version": 1, "default": "example.com", "domains": domains});
             let directory = TempDir::new();
@@ -3864,6 +3866,14 @@ mod tests {
         several.app.recheck.stop();
         several.settle(Answer::No);
         assert_eq!(several.read(), ["example.com", "example.org"]);
+        // The account of a domain that was not there before is not known: it can be that of any domain.
+        several.read_everything();
+        let site = several.site("example.org");
+        several.app.addresses.forget(&site);
+        several.app.after_setup(&several.ctx);
+        several.app.recheck.stop();
+        several.settle(Answer::No);
+        assert_eq!(several.read(), ["example.com", "example.org", "example.dev"]);
     }
 
     #[test]
