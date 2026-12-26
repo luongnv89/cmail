@@ -1220,8 +1220,8 @@ fn health_view(
             page(ui, |ui| {
                 if let Some(default) = default {
                     ui.label(format!(
-                        "These checks are for {default}, the default domain. To check another one, choose it under \
-                         Domain, above the screens on the left."
+                        "These checks are for {default}, the default domain. To check another one, choose it in the \
+                         Domain list above the screens on the left."
                     ));
                 }
                 turned = health::view(ui, loaded, offline);

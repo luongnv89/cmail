@@ -142,7 +142,9 @@ pub fn ask(
     crate::rule(ui);
     crate::page(ui, |ui| {
         above(ui);
-        ui.label("This screen is about one domain. Choose it here, or under Domain, above the screens on the left:");
+        ui.label(
+            "This screen is about one domain. Choose it here, or in the Domain list above the screens on the left:",
+        );
         ui.add_space(theme::GAP);
         for name in &domains.names {
             let button = ui.add(egui::Button::new(name.as_str()).wrap());

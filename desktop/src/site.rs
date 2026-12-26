@@ -377,7 +377,7 @@ pub mod tests {
                 (home.site_of("example.org"), home.site_of("example.org"))
             );
             assert_eq!(home.own_site_if_any(), own, "what commands use without a domain");
-            // The Settings screen shows the one selected, so no text sends the user there for another one.
+            // The Settings screen shows the one selected, so Setup and the address dialog send the user there only for it.
             assert!(home.is_on_settings(&home.site_of("example.org")) && !home.is_on_settings(&own));
             assert_eq!(home.after_change(&home.site_of("example.org")).domain(), "example.org");
             home.select(None);
