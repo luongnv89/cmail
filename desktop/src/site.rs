@@ -95,6 +95,18 @@ impl Home {
         })
     }
 
+    /// `site` after a change to its settings: DOMAIN in the app's own file can name another domain now, and an import can
+    /// have added the first one.
+    pub fn after_change(&self, site: &Site) -> Site {
+        let own = self.site_if_any();
+        let was_in_own_file = !site.is_split() && own.file() == site.file();
+        if site.domain.is_empty() || was_in_own_file {
+            own
+        } else {
+            site.clone()
+        }
+    }
+
     /// Whether the Settings screen edits the settings of `site`: those of the domain it shows, or the app's own file
     /// while that is for no domain yet.
     pub fn is_on_settings(&self, site: &Site) -> bool {

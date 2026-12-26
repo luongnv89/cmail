@@ -5,17 +5,19 @@
 //! The domains are those in `domains.json`, or in the configuration file, and in the files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
 
+use crate::kept::Part;
 use crate::list;
-use crate::runner::{describe_for, with_hints};
-use crate::site::Home;
+use crate::runner::{describe_for, locked, with_hints};
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
 use cmail::context::Context;
-use cmail::domains::{Entry, State as FileState};
+use cmail::domains::Entry;
 use cmail::error::{die, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inbox {
@@ -66,6 +68,7 @@ impl Inboxes {
 }
 
 /// What one domain adds: its account and its routing rules.
+#[derive(Clone)]
 struct Zone {
     domain: String,
     account: String,
@@ -74,36 +77,81 @@ struct Zone {
     catch_all: Value,
 }
 
-/// Every configured domain's inboxes, by account. A domain that cannot be loaded is named with the
-/// reason and the hints its read reported, such as the token permission to add, and the others
-/// still show.
-pub fn load(ctx: &Context<'_>, home: &Home) -> Result<Inboxes> {
-    let entries = home.entries()?;
-    if entries.is_empty() {
-        // No file at all: say what the addresses screen says.
-        list::required(&home.site()?.config()?)?;
-    }
-    let (mut zones, mut skipped, mut destinations) = (Vec::new(), Vec::new(), HashMap::new());
-    for entry in entries {
-        if entry.state == FileState::Unused {
-            continue;
-        }
-        let name = list::name(&entry);
-        if let Some(reason) = list::invalid(&entry) {
-            skipped.push((name, reason));
-            continue;
-        }
-        let mark = ctx.warnings_mark();
-        match zone(ctx, &entry, &mut destinations) {
-            Ok(zone) => zones.push(zone),
-            Err(error) => skipped.push((name, with_hints(ctx, mark, describe_for(&entry, &error)))),
-        }
-    }
-    Ok(group(zones, &destinations, skipped))
+/// The inboxes that an account has, and when they were read: a domain read later than another one of the same account
+/// knows better.
+#[derive(Clone)]
+struct Listed {
+    at: Instant,
+    destinations: Arc<Vec<Value>>,
 }
 
-/// One domain's account and rules. Its account's inboxes go into `destinations`, read once per account.
-fn zone(ctx: &Context<'_>, entry: &Entry, destinations: &mut HashMap<String, Vec<Value>>) -> Result<Zone> {
+/// The inboxes of one account, once a domain has read them.
+type OnceRead = Arc<Mutex<Option<Listed>>>;
+
+/// The inboxes of each account, read once for all the domains that are loaded together.
+#[derive(Clone, Default)]
+pub struct Accounts(Arc<Mutex<HashMap<String, OnceRead>>>);
+
+impl Accounts {
+    /// Those of `account`, read with the token of the domain that asks first. When that fails, the next domain tries.
+    fn inboxes(&self, ctx: &Context<'_>, cf: &Cf, account: &str) -> Result<Listed> {
+        let once: OnceRead = Arc::clone(locked(&self.0).entry(account.to_string()).or_default());
+        let mut listed = locked(&once); // the others of this account wait here, and read nothing
+        if let Some(listed) = &*listed {
+            return Ok(listed.clone());
+        }
+        let at = Instant::now();
+        let read = Listed { at, destinations: Arc::new(cf.addresses(ctx, account, None)?) };
+        Ok(listed.insert(read).clone())
+    }
+}
+
+/// One domain's rules and the inboxes of its account.
+pub struct Found {
+    zone: Zone,
+    listed: Listed,
+}
+
+/// What reading one domain gave; one that could not be read by its name, with the reason and the hints the read
+/// reported, such as the token permission to add.
+pub type Read = std::result::Result<Found, (String, String)>;
+
+/// The domain of `entry`, from Cloudflare. `accounts` is shared by the domains that are loaded with it.
+pub fn read(ctx: &Context<'_>, entry: &Entry, accounts: &Accounts) -> Read {
+    let mark = ctx.warnings_mark();
+    let read = match list::invalid(entry) {
+        Some(reason) => Err(reason),
+        None => zone(ctx, entry, accounts).map_err(|error| with_hints(ctx, mark, describe_for(entry, &error))),
+    };
+    read.map_err(|reason| (list::name(entry), reason))
+}
+
+impl Part for Read {
+    type Screen = Inboxes;
+
+    /// A domain that could not be read is named, and the others still show.
+    fn join(parts: &[&Read]) -> std::result::Result<Inboxes, String> {
+        let (mut zones, mut skipped) = (Vec::new(), Vec::new());
+        let mut listed: HashMap<String, Listed> = HashMap::new();
+        for part in parts {
+            match part {
+                Ok(found) => {
+                    let newest = listed.entry(found.zone.account.clone()).or_insert_with(|| found.listed.clone());
+                    if found.listed.at > newest.at {
+                        *newest = found.listed.clone();
+                    }
+                    zones.push(found.zone.clone());
+                }
+                Err(failure) => skipped.push(failure.clone()),
+            }
+        }
+        let destinations = listed.into_iter().map(|(account, listed)| (account, listed.destinations.to_vec()));
+        Ok(group(zones, &destinations.collect(), skipped))
+    }
+}
+
+/// One domain's account, its rules and the inboxes of the account.
+fn zone(ctx: &Context<'_>, entry: &Entry, accounts: &Accounts) -> Result<Found> {
     let config = entry.config()?;
     list::required(&config)?;
     let domain = config.get("DOMAIN").to_string();
@@ -118,13 +166,11 @@ fn zone(ctx: &Context<'_>, entry: &Entry, destinations: &mut HashMap<String, Vec
             .step(Step::Settings)
             .and(" and the Cloudflare dashboard"));
     };
-    if !destinations.contains_key(account) {
-        destinations.insert(account.to_string(), cf.addresses(ctx, account, None)?);
-    }
+    let listed = accounts.inboxes(ctx, &cf, account)?;
     let rules = cf.rules(ctx, &id)?;
     let catch_all = cf.get(ctx, &format!("/zones/{id}/email/routing/rules/catch_all"))?["result"].clone();
     let account_name = zone["account"]["name"].as_str().unwrap_or_default().to_string();
-    Ok(Zone { domain, account: account.to_string(), account_name, rules, catch_all })
+    Ok(Found { zone: Zone { domain, account: account.to_string(), account_name, rules, catch_all }, listed })
 }
 
 /// Group the inboxes by account: every inbox the account has, then every one a rule forwards to.
@@ -249,10 +295,17 @@ fn table(ui: &mut egui::Ui, account: &Account) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::describe;
+    use crate::kept::tests::read_all;
     use crate::runner::tests::{cloudflare, serving, Reply};
+    use crate::site::Home;
     use crate::tests::{environment, Silent, TempDir};
     use serde_json::json;
+
+    /// The Inboxes screen of `home`.
+    fn load(ctx: &Context<'_>, home: &Home) -> std::result::Result<Inboxes, String> {
+        let accounts = Accounts::default();
+        read_all(list::entries(home), |entry| read(ctx, entry, &accounts))
+    }
 
     const ONE: &str = "11111111111111111111111111111111";
     const TWO: &str = "22222222222222222222222222222222";
@@ -348,6 +401,21 @@ mod tests {
             ]
         );
         assert_eq!(inboxes.summary(), "5 inboxes in 2 accounts");
+    }
+
+    /// After a change only its own domain is read again, and the account's inboxes with it.
+    #[test]
+    fn an_account_shows_the_inboxes_that_were_read_last() {
+        let start = Instant::now();
+        let found = |domain: &str, after: u64, inboxes: Vec<Value>| -> Read {
+            let listed = Listed { at: start + std::time::Duration::from_secs(after), destinations: Arc::new(inboxes) };
+            Ok(Found { zone: zone(domain, ONE, vec![], Value::Null), listed })
+        };
+        let old = found("example.com", 0, vec![verified("owner@example.net")]);
+        let new = found("example.org", 1, vec![verified("owner@example.net"), verified("new@example.net")]);
+        for parts in [[&old, &new], [&new, &old]] {
+            assert_eq!(Read::join(&parts).unwrap().summary(), "2 inboxes in 1 account");
+        }
     }
 
     #[test]
@@ -542,7 +610,7 @@ mod tests {
         let directory = TempDir::new();
         let error = load(&Context::new(&Silent), &directory.0.join("missing.env").into()).unwrap_err();
         assert_eq!(
-            describe(&error),
+            error,
             "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
         );
     }

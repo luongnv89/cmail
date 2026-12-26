@@ -139,6 +139,9 @@ enum Outcome {
 /// The form, the run in progress and what the last one did. It lives in the app, so switching screens
 /// keeps it.
 pub struct Wizard {
+    /// Counts the times the form was emptied for another domain. Each time its fields get new ids, so undo does not
+    /// bring back what was typed before.
+    form: u64,
     domain: String,
     inbox: String,
     addresses: String,
@@ -190,6 +193,7 @@ enum Running {
 impl Default for Wizard {
     fn default() -> Wizard {
         Wizard {
+            form: 0,
             domain: String::new(),
             inbox: String::new(),
             addresses: "hello".into(),
@@ -277,6 +281,15 @@ impl Wizard {
         ran
     }
 
+    /// The domain that setup is running for, or ran for last; empty while a GoDaddy domain is being chosen.
+    pub fn domain(&self) -> &str {
+        match (&self.outcome, self.running_kind) {
+            (Some(Outcome::Finished(summary)), _) => &summary.domain,
+            (_, Some(Running::Choose)) => "",
+            _ => &self.started,
+        }
+    }
+
     /// The domain of the setup that finished, once one has; None when the last run stopped, failed
     /// or chose nothing. A domain set up in the app no longer needs the banner's notice telling the
     /// user to continue its setup, and its activation is not announced again.
@@ -306,9 +319,14 @@ impl Wizard {
     }
 
     /// Put `domain` in the form, so setup goes on with its file; with `focus`, the button that runs
-    /// setup takes the keyboard focus. Nothing changes while setup runs.
+    /// setup takes the keyboard focus. What was typed for another domain goes. Nothing changes while setup runs.
     pub fn prefill(&mut self, domain: &str, focus: bool) {
         if !self.busy() {
+            if !self.domain.trim().eq_ignore_ascii_case(domain) {
+                let Wizard { inbox, addresses, token, .. } = Wizard::default();
+                (self.inbox, self.addresses, self.token, self.reuse) = (inbox, addresses, token, None);
+                self.form += 1;
+            }
             (self.domain, self.filled, self.problem) = (domain.to_string(), true, None);
             if focus {
                 self.refocus = Some(Pressed::Run);
@@ -509,7 +527,7 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, home: &Home) -> Option<Actio
     crate::rule(ui);
     let mut asked = None;
     egui::ScrollArea::vertical().id_salt("setup").show(ui, |ui| {
-        asked = form(ui, wizard, home, target.as_ref());
+        asked = ui.push_id(wizard.form, |ui| form(ui, wizard, home, target.as_ref())).inner;
         progress(ui, wizard);
         outcome(ui, wizard, home);
         crate::scroll_with_keys(ui);
@@ -960,6 +978,30 @@ pub mod tests {
 
     pub fn shown(window: &Harness<'_, Window>, text: &str) -> bool {
         tree_text(window).iter().any(|shown| shown.contains(text))
+    }
+
+    /// Continue setup in the banner puts another domain in the form.
+    #[test]
+    fn what_was_typed_for_one_domain_is_gone_once_the_form_is_for_another() {
+        let directory = TempDir::new();
+        let mut window = open(&directory.0.join("config.env"), "active");
+        fill(&mut window, "example.com");
+        window.run_steps(8); // past egui's one second without a change, so undo goes back to it
+        window.state_mut().wizard.prefill("example.com", false);
+        window.run();
+        assert_eq!(window.state().wizard.token, "synthetic-token", "the same domain keeps it");
+        window.state_mut().wizard.prefill("example.org", false);
+        window.run();
+        let left = |window: &Harness<'_, Window>| {
+            let Wizard { domain, inbox, addresses, token, .. } = &window.state().wizard;
+            [domain, inbox, addresses, token].map(String::clone)
+        };
+        assert_eq!(left(&window), ["example.org", "", "hello", ""]);
+        window.get_by_role_and_label(Role::PasswordInput, "Cloudflare API token").focus();
+        window.run();
+        window.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        window.run();
+        assert_eq!(left(&window)[3], "", "undo does not bring the token back");
     }
 
     #[test]

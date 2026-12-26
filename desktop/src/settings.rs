@@ -6,7 +6,7 @@
 //! back. Each change asks first; No changes nothing. With `domains.json` a token can be shared, so the question about
 //! it says which domains use it.
 //!
-//! Each setting's field has an id of its own, and a token field's state, undo history included, is
+//! Each setting's field has an id of its own for each domain, and a token field's state, undo history included, is
 //! dropped once it closes, so undo in another field never brings a typed token back.
 
 use crate::runner::describe;
@@ -167,11 +167,11 @@ fn set_token(ctx: &Context<'_>, site: &Site, change: &str, key: &str, value: &st
 }
 
 /// Import configuration files as `cmail domains import` does with the app's file as the default one, once the
-/// user approves it; then the settings as they are now, with the outcome.
-pub fn import(ctx: &Context<'_>, home: &Home, sources: Vec<PathBuf>) -> Result<Settings> {
+/// user approves it; then the settings of `site`, the domain on screen, as they are now, with the outcome.
+pub fn import(ctx: &Context<'_>, home: &Home, site: &Site, sources: Vec<PathBuf>) -> Result<Settings> {
     let imported = copy(ctx, &home.site_if_any(), &sources);
     let outcome = Some(imported.map_err(|error| describe(&error)));
-    load(home.site_if_any()).map(|settings| Settings { outcome, import: true, ..settings })
+    load(home.after_change(site)).map(|settings| Settings { outcome, import: true, ..settings })
 }
 
 fn copy(ctx: &Context<'_>, site: &Site, sources: &[PathBuf]) -> Result<Vec<String>> {
@@ -259,9 +259,10 @@ impl Form {
     }
 }
 
-/// The id of the field for `key`: each setting has its own, so no field loads another's state.
-fn field_id(key: &str) -> egui::Id {
-    egui::Id::unique(("setting", key))
+/// The id of the field for `key` of the domain of `site`: each setting of each domain has its own, so no field loads
+/// another's state, and undo never brings back what was typed for another domain.
+fn field_id(site: &Site, key: &str) -> egui::Id {
+    egui::Id::unique(("setting", site, key))
 }
 
 /// Draw the settings, the field for a change and the import; the change the user asked for, if any.
@@ -270,7 +271,7 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
     // A token's field keeps nothing once it closes, undo history included.
     for row in settings.rows.iter().filter(|row| row.secret) {
         if form.editing.as_ref().is_none_or(|(key, _)| *key != row.key) {
-            ui.ctx().data_mut(|data| data.remove::<egui::text_edit::TextEditState>(field_id(row.key)));
+            ui.ctx().data_mut(|data| data.remove::<egui::text_edit::TextEditState>(field_id(&settings.site, row.key)));
         }
     }
     if settings.rows.is_empty() {
@@ -421,7 +422,8 @@ fn change(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<Act
         (false, _) => "An empty field clears the setting.",
     };
     let label = ui.label(format!("New value of {key}. {hint}"));
-    let field = ui.add(egui::TextEdit::singleline(typed).id(field_id(key)).password(secret)).labelled_by(label.id);
+    let field = egui::TextEdit::singleline(typed).id(field_id(&settings.site, key)).password(secret);
+    let field = ui.add(field).labelled_by(label.id);
     if std::mem::take(&mut form.focus) {
         // egui does not scroll to a field that gets the keyboard; it may open below the window.
         field.request_focus();
@@ -519,7 +521,7 @@ mod tests {
     fn run_on(site: Site, action: Action, answer: Option<Answer>) -> (Option<(Vec<String>, Kind)>, Settings) {
         let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| match action {
             Action::Save { key, value } => save(ctx, site, key, value),
-            Action::Import(sources) => import(ctx, &site.file().to_path_buf().into(), sources),
+            Action::Import(sources) => import(ctx, &site.file().to_path_buf().into(), &site, sources),
         });
         let asked = answer.map(|answer| {
             let asked = question(&operation);

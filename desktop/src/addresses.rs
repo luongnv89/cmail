@@ -43,14 +43,16 @@ enum Outcome {
     Failed(Vec<String>),
 }
 
-/// How the panel's change has ended, once it has.
-pub enum Ended {
-    /// Nothing has ended yet; a question the change asks goes to the dialog.
-    Running,
-    /// A change ended. `listings` is the addresses read again after it, when that load
-    /// succeeded; `changed` is true when the change may have written to Cloudflare or the
-    /// configuration file, so the screens that read them show the new state when next opened.
-    Change { listings: Option<Listings>, changed: bool },
+/// A change that ended, for the domain of `site`.
+pub struct Ended {
+    pub site: Site,
+    /// The inbox it was to.
+    pub inbox: String,
+    /// The domain's addresses read again after it, when that load succeeded.
+    pub listing: Option<Listing>,
+    /// It may have written to Cloudflare or the configuration file, so the screens that read them show the new state
+    /// when next opened.
+    pub changed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,11 +78,12 @@ pub struct Panel {
     /// The inbox typed for [`Pick::Another`].
     inbox: String,
     outcome: Option<Outcome>,
-    /// The change in progress. Its value is how the change ended, with the addresses loaded again
+    /// The change in progress. Its value is how the change ended, with the domain's addresses loaded again
     /// after it, and whether a write was sent whose outcome is unknown.
-    running: Option<Operation<(Result<Result<Listings>>, bool)>>,
-    /// The domain of the last change, and whether the Settings screen edits it, to word why it was refused.
-    changing: Option<(Site, bool)>,
+    running: Option<Operation<(Result<Result<Listing>>, bool)>>,
+    /// What the last change was, for which domain, and whether the Settings screen edits that, to word why it was
+    /// refused.
+    changing: Option<(Change, Site, bool)>,
     /// Whether the button had the keyboard focus when it was pressed. Only a press from the
     /// keyboard gets the focus back when the change ends, as Reload does; a mouse click leaves no
     /// focus ring the user did not cause.
@@ -98,7 +101,7 @@ impl Panel {
             self.outcome = None;
             let site = home.site_of(&change.domain);
             let on_settings = home.is_on_settings(&site);
-            self.changing = Some((site, on_settings));
+            self.changing = Some((change.clone(), site, on_settings));
             let home = home.clone();
             self.running = Some(Operation::start(workers, window, move |ctx| {
                 let ended = run(ctx, &home, change);
@@ -108,14 +111,15 @@ impl Panel {
     }
 
     /// How the change in progress has ended, once it has. A question it asks joins the dialogs waiting.
-    pub fn finished(&mut self, dialog: &mut crate::Dialogs) -> Ended {
-        let Some((answer, mut lines)) = crate::ended(&mut self.running, dialog) else {
-            return Ended::Running;
-        };
+    pub fn finished(&mut self, dialog: &mut crate::Dialogs) -> Option<Ended> {
+        let (change, site, on_settings) = self.changing.as_ref()?;
+        let (answer, mut lines) =
+            crate::about(dialog, &change.domain, |dialog| crate::ended(&mut self.running, dialog))?;
+        let (site, inbox, on_settings) = (site.clone(), change.inbox.clone(), *on_settings);
         self.ended = true;
         let (answer, unknown) = answer.unwrap_or_else(|error| (Err(error), false));
-        let (outcome, listings, changed) = match answer {
-            Ok(Ok(listings)) => (Outcome::Done(lines), Some(listings), true),
+        let (outcome, listing, changed) = match answer {
+            Ok(Ok(listing)) => (Outcome::Done(lines), Some(listing), true),
             Ok(Err(error)) => {
                 lines.push(format!("Could not load the addresses again: {}", describe(&error)));
                 (Outcome::Done(lines), None, true)
@@ -128,21 +132,23 @@ impl Panel {
                     _ if unknown => ("Outcome unknown", Outcome::Failed, true),
                     _ => ("Not changed", Outcome::Failed, false),
                 };
-                let why = match &self.changing {
-                    Some((site, false)) => describe_with(&error, &DomainWords(site)),
-                    _ => describe(&error),
-                };
+                let why = if on_settings { describe(&error) } else { describe_with(&error, &DomainWords(&site)) };
                 let lines = std::iter::once(format!("{cue}: {why}")).chain(lines).collect();
                 (outcome(lines), None, changed)
             }
         };
+        // The dialog shows the new inbox at once, also while the table loads other domains again.
+        if let (Some(listing), Some((_, forwarding))) = (&listing, &mut self.chosen) {
+            let read = listing.addresses.iter().find(|read| read.address.eq_ignore_ascii_case(&forwarding.address));
+            *forwarding = read.cloned().unwrap_or_else(|| forwarding.clone());
+        }
         // What was typed stays until it has been used, so a refused change can be corrected.
         if matches!(outcome, Outcome::Done(_)) {
             self.inbox.clear();
             self.pick = None;
         }
         self.outcome = Some(outcome);
-        Ended::Change { listings, changed }
+        Some(Ended { site, inbox, listing, changed })
     }
 
     /// A change is in progress.
@@ -269,14 +275,17 @@ impl Panel {
                 picked = Pick::Another;
             }
             if picked == Pick::Another {
-                let field = egui::TextEdit::singleline(&mut self.inbox).hint_text("you@example.net");
+                // An id of its own for each address, so undo does not bring back what was typed for another one.
+                let field = egui::TextEdit::singleline(&mut self.inbox).id_salt((domain, &forwarding.address));
+                let field = field.hint_text("you@example.net");
                 let field = ui.add(field.desired_width(f32::INFINITY)).labelled_by(another.id);
                 if just {
                     field.request_focus();
                 }
             }
         });
-        self.pick = Some(picked.clone());
+        // The inbox it forwards to now is not kept as picked: a change gives it another one.
+        self.pick = Some(picked.clone()).filter(|picked| *picked != Pick::Listed(current.to_string()));
         let inbox = match picked {
             Pick::Listed(email) => email,
             Pick::Another => self.inbox.trim().to_string(),
@@ -350,14 +359,14 @@ pub fn screen(
 }
 
 /// Make `change` as `cmail forward` makes it, with the settings of its domain, then load the addresses of
-/// every domain of `home` again. An error when nothing was changed, or when the user must act first.
-pub(crate) fn run(ctx: &Context<'_>, home: &Home, change: Change) -> Result<Result<Listings>> {
+/// that domain again. An error when nothing was changed, or when the user must act first.
+pub(crate) fn run(ctx: &Context<'_>, home: &Home, change: Change) -> Result<Result<Listing>> {
     let Change { domain, address, inbox } = change;
     let site = home.site_of(&domain);
     let cmail = site.program().to_string();
     let request = Request { address, domain: None, action: Action::Destination(inbox), cmail };
     Forward::load(site.source(), request)?.run_in(ctx)?;
-    Ok(list::load(ctx, home))
+    Ok(list::one(ctx, &site))
 }
 
 #[cfg(test)]
@@ -440,7 +449,7 @@ mod tests {
             "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\n\
              CLOUDFLARE_API_TOKEN=synthetic-token\nCF_ZONE_ID={ZONE}\nCF_ACCOUNT_ID={ACCOUNT}\n"
         ));
-        let listing = list::load(&Context::new(&Silent), &path.clone().into()).unwrap();
+        let listing = list::tests::load(&Context::new(&Silent), &path.clone().into()).unwrap();
         requests.lock().unwrap().clear();
         let window = Window {
             state: State::Loaded(listing),
@@ -454,8 +463,8 @@ mod tests {
         };
         let mut harness = crate::theme::harness().build_ui_state(
             |ui, window: &mut Window| {
-                if let Ended::Change { listings: Some(listings), .. } = window.panel.finished(&mut window.dialog) {
-                    window.state = State::Loaded(listings);
+                if let Some(Ended { listing: Some(listing), .. }) = window.panel.finished(&mut window.dialog) {
+                    window.state = State::Loaded(listing.into());
                 }
                 let (_, change) = screen(ui, &window.state, &mut false, &mut window.panel);
                 if let Some(change) = change {
@@ -700,7 +709,8 @@ mod tests {
             let mut window = open("new@example.net");
             choose(&mut window, "hello@example.com", "ghost@example.io");
             press(&mut window, CHANGE);
-            window.get_by_label("Register ghost@example.io and send Cloudflare's verification email to it?");
+            window
+                .get_by_label("example.com: Register ghost@example.io and send Cloudflare's verification email to it?");
             press(&mut window, answer);
             if answer == "No" {
                 assert_eq!(writes(&window), Vec::<String>::new());

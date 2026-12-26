@@ -29,6 +29,13 @@
   and on a fresh start it creates `.env` and `domains.json`, as `cmail setup` does. A
   problem of a domain that Settings does not edit names the domain beside the file
   (#275).
+- The app keeps what each screen has read, and what is typed on it, apart for each
+  domain. An answer that comes late is kept for the domain it was asked for, and a
+  question names its domain. After a change, only the domains it affects are read
+  again: its own, the ones that use a token that was replaced, and on Addresses the
+  ones that share the account of an inbox that was not verified there. Domains are
+  read at the same time, at most four at once. Continue setup in the banner no longer
+  keeps the inbox, addresses and token typed for another domain (#276).
 
 ## v0.9.0-beta.1 — 2026-12-24
 

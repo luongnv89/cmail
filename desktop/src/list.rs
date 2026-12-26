@@ -4,8 +4,9 @@
 //! Only what is saved counts: exported settings are dropped when the app starts, and [`Entry::config`] ignores the
 //! environment too.
 
+use crate::kept::Part;
 use crate::runner::{describe_for, sentence_for, with_hints};
-use crate::site::Home;
+use crate::site::{Home, Site};
 use cmail::cloudflare::{destination_state, Cf};
 use cmail::config::Config;
 use cmail::context::Context;
@@ -35,6 +36,8 @@ pub struct Forwarding {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listing {
     pub domain: String,
+    /// The ID of its Cloudflare account. Every domain there shares the inboxes.
+    pub account: String,
     pub rows: Vec<Row>,
     /// None when the domain has no catch-all rule.
     pub catch_all: Option<Row>,
@@ -47,6 +50,11 @@ pub struct Listing {
 impl Listing {
     pub fn enabled(&self) -> usize {
         self.rows.iter().filter(|row| row.enabled).count()
+    }
+
+    /// Whether `inbox` was verified in the domain's account when this was read.
+    pub fn has_verified(&self, inbox: &str) -> bool {
+        self.inboxes.iter().any(|(email, verified)| *verified && email.eq_ignore_ascii_case(inbox))
     }
 }
 
@@ -92,35 +100,83 @@ impl Listings {
     }
 }
 
-/// Every address of every domain configured at `home`, from Cloudflare. A domain that cannot be loaded is named with the reason, and the others still show;
-/// it is an error when none can be.
-pub fn load(ctx: &Context<'_>, home: &Home) -> Result<Listings> {
+/// Why the addresses of a domain could not be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    /// The domain, as the window names it.
+    name: String,
+    /// It is the domain that commands use without one.
+    default: bool,
+    reason: String,
+    /// [`Failure::reason`] with the hints that the read reported, such as the token permission to add.
+    hinted: String,
+    /// Every line that the load reported.
+    lines: Vec<String>,
+}
+
+/// What reading one domain gave.
+pub type Read = std::result::Result<Listing, Failure>;
+
+/// Every domain with addresses to read, as `cmail domains list` lists them. An error says what is missing when there is
+/// none.
+pub fn entries(home: &Home) -> Result<Vec<Entry>> {
     let mut entries = home.entries()?;
     entries.retain(|entry| entry.state != FileState::Unused);
-    if entries.iter().all(|entry| entry.default) {
-        // At most the default domain: what is wrong with it is what is wrong with the screen.
-        let config = entries.first().map_or_else(|| home.site()?.config(), Entry::config)?;
-        return Ok(Listings { domains: vec![one(ctx, &config)?], skipped: Vec::new() });
+    if entries.is_empty() {
+        required(&home.site()?.config()?)?;
     }
-    let (mut listings, mut reasons) = (Listings::default(), Vec::new());
-    for entry in &entries {
-        let mark = ctx.warnings_mark();
-        let loaded = match invalid(entry) {
-            Some(reason) => Err(reason),
-            None => entry.config().and_then(|config| one(ctx, &config)).map_err(|error| describe_for(entry, &error)),
-        };
-        match loaded {
-            Ok(listing) => listings.domains.push(listing),
-            Err(reason) => {
-                reasons.push(format!("{}: {reason}", name(entry)));
-                listings.skipped.push((name(entry), with_hints(ctx, mark, reason)));
+    Ok(entries)
+}
+
+/// Every address of the domain of `entry`, from Cloudflare.
+pub fn read(ctx: &Context<'_>, entry: &Entry) -> Read {
+    let mark = ctx.warnings_mark();
+    let read = match invalid(entry) {
+        Some(reason) => Err(reason),
+        None => one(ctx, &entry.into()).map_err(|error| describe_for(entry, &error)),
+    };
+    read.map_err(|reason| Failure {
+        name: name(entry),
+        default: entry.default,
+        hinted: with_hints(ctx, mark, reason.clone()),
+        reason,
+        lines: Vec::new(),
+    })
+}
+
+impl Part for Read {
+    type Screen = Listings;
+
+    /// A domain that could not be read is named with the reason, and the others still show; there is no screen when
+    /// none could be.
+    fn join(parts: &[&Read]) -> std::result::Result<Listings, String> {
+        let (mut listings, mut failures) = (Listings::default(), Vec::new());
+        for part in parts {
+            match part {
+                Ok(listing) => listings.domains.push(listing.clone()),
+                Err(failure) => {
+                    listings.skipped.push((failure.name.clone(), failure.hinted.clone()));
+                    failures.push(failure);
+                }
             }
         }
+        if !listings.domains.is_empty() || failures.is_empty() {
+            return Ok(listings);
+        }
+        let reasons = match failures.as_slice() {
+            // Only the default domain: what is wrong with it is what is wrong with the screen.
+            [only] if only.default => vec![only.reason.clone()],
+            all => all.iter().map(|failure| format!("{}: {}", failure.name, failure.reason)).collect(),
+        };
+        let lines = failures.iter().flat_map(|failure| failure.lines.clone());
+        Err(reasons.into_iter().chain(lines).collect::<Vec<_>>().join("\n"))
     }
-    if listings.domains.is_empty() {
-        return die(reasons.join("\n")); // the window adds the hints of a failed load itself
+
+    fn reported(&mut self, lines: Vec<String>) {
+        if let Err(failure) = self {
+            failure.lines = lines;
+        }
     }
-    Ok(listings)
 }
 
 /// How the window names a configured domain; one without a domain name by its file.
@@ -138,14 +194,15 @@ pub fn invalid(entry: &Entry) -> Option<String> {
     (entry.state == FileState::Invalid).then(|| reason().unwrap_or_else(|| "the file is not valid".into()))
 }
 
-/// Every address of the domain `config` is for.
-fn one(ctx: &Context<'_>, config: &Config) -> Result<Listing> {
-    required(config)?;
-    let cf = Cf::new(config)?;
-    let zone = cf.zone_id_for_domain(ctx, config)?;
-    let (data, destinations) = cf.list_with_destinations(ctx, &zone, config.get("DOMAIN"))?;
+/// Every address of the domain of `site`.
+pub fn one(ctx: &Context<'_>, site: &Site) -> Result<Listing> {
+    let config = site.config()?;
+    required(&config)?;
+    let cf = Cf::new(&config)?;
+    let zone = cf.zone_id_for_domain(ctx, &config)?;
+    let (data, account, destinations) = cf.list_with_destinations(ctx, &zone, config.get("DOMAIN"))?;
     let mut listing = listing(&data).or_else(|_| die("Cloudflare returned a list this app does not understand"))?;
-    listing.inboxes = registered(&destinations);
+    (listing.account, listing.inboxes) = (account, registered(&destinations));
     Ok(listing)
 }
 
@@ -189,7 +246,7 @@ fn listing(data: &Value) -> std::result::Result<Listing, ()> {
             });
         }
     }
-    Ok(Listing { domain, rows, catch_all, addresses, inboxes: Vec::new() })
+    Ok(Listing { domain, account: String::new(), rows, catch_all, addresses, inboxes: Vec::new() })
 }
 
 /// Every inbox the rule's forward actions send to, with its state.
@@ -240,7 +297,7 @@ fn target(action: &Value) -> String {
 pub mod tests {
     use super::*;
     use crate::drop_exported_settings;
-    use crate::runner::describe;
+    use crate::kept::tests::read_all;
     use crate::runner::tests::{recording, ACCOUNT};
     use crate::site::tests::split;
     use crate::tests::{environment, Silent, TempDir};
@@ -264,6 +321,11 @@ pub mod tests {
         fn from(listing: Listing) -> Listings {
             Listings { domains: vec![listing], skipped: Vec::new() }
         }
+    }
+
+    /// The Addresses screen of `home`.
+    pub fn load(ctx: &Context<'_>, home: &Home) -> std::result::Result<Listings, String> {
+        read_all(entries(home), |entry| read(ctx, entry))
     }
 
     pub fn parse(json: &str) -> Listing {
@@ -436,7 +498,7 @@ pub mod tests {
         std::env::set_var("CMAIL_CF_API", url);
         let directory = TempDir::new();
         let path = files(&directory, &[("example.org", settings("example.org", 'c'))]);
-        let error = describe(&load(&Context::new(&Silent), &path.into()).unwrap_err());
+        let error = load(&Context::new(&Silent), &path.into()).unwrap_err();
         let lines: Vec<_> = error.lines().collect();
         assert_eq!(lines.len(), 2, "{error}");
         assert!(lines[0].starts_with("example.com: ") && lines[1].starts_with("example.org: "), "{error}");
@@ -451,13 +513,13 @@ pub mod tests {
         for text in ["", "DOMAIN=example.com\n", "CLOUDFLARE_API_TOKEN=synthetic-token\n"] {
             let path = directory.config(text);
             let prompts = crate::tests::Silent;
-            let error = load(&Context::new(&prompts), &path.into()).unwrap_err();
+            let error = load(&Context::new(&prompts), &path.clone().into()).unwrap_err();
             assert_eq!(
-                crate::runner::describe(&error),
+                error,
                 "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first",
                 "{text:?}"
             );
-            assert_eq!(error.code(), 3);
+            assert_eq!(required(&Config::saved(path).unwrap()).unwrap_err().code(), 3);
         }
         crate::drop_exported_settings();
     }
@@ -478,7 +540,7 @@ pub mod tests {
         assert_eq!((listings.title(), listings.summary()), ("example.com".into(), "1 address, 1 enabled".into()));
 
         std::fs::write(&env, "").unwrap();
-        let error = describe(&load(&Context::new(&Silent), &env.into()).unwrap_err());
+        let error = load(&Context::new(&Silent), &env.into()).unwrap_err();
         assert_eq!(
             error,
             "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
