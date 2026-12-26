@@ -31,7 +31,7 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,26 @@ pub struct Question {
 }
 
 impl Question {
+    /// Say that the question is about `domain`, unless its text does: the window can show another domain by the time it
+    /// is asked.
+    pub fn about(&mut self, domain: &str) {
+        let text = match &mut self.kind {
+            Kind::Confirm(question)
+            | Kind::TypePhrase { question, .. }
+            | Kind::Choose { question, .. }
+            | Kind::Ask { question, .. } => question,
+            Kind::Pause => {
+                if !self.shown.iter().any(|line| names(line, domain)) {
+                    self.shown.push(format!("This is about {domain}."));
+                }
+                return;
+            }
+        };
+        if !names(text, domain) {
+            *text = format!("{domain}: {text}");
+        }
+    }
+
     pub fn answer(self, answer: Answer) {
         // Recorded before the worker can go on, so a window closed right after an approval still
         // waits for the write it approved.
@@ -96,6 +116,16 @@ impl Question {
         }
         let _ = self.reply.send(answer);
     }
+}
+
+/// Whether `text` names `domain` itself, not only a longer name that contains it or a file named after it.
+fn names(text: &str, domain: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '-';
+    text.match_indices(domain).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + domain.len()..]);
+        let goes_on = after.strip_prefix('.').unwrap_or(after).starts_with(part);
+        !before.ends_with(|c| part(c) || c == '.' || c == '/') && !goes_on
+    })
 }
 
 pub enum Message<T> {
@@ -121,8 +151,43 @@ struct Shared {
     pending: Mutex<Vec<String>>,
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many loads run at a time; the others wait for one to end.
+pub const LOADS: usize = 4;
+
+/// The loads running now.
+#[derive(Default)]
+struct Slots {
+    used: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// One of the [`LOADS`], free again once this is dropped.
+struct Slot(Arc<Slots>);
+
+impl Slot {
+    /// Wait for a free one. An error when the load is no longer wanted by then.
+    fn take(slots: &Arc<Slots>, ctx: &Context<'_>) -> Result<Slot> {
+        let mut used = locked(&slots.used);
+        loop {
+            ctx.check()?;
+            if *used < LOADS {
+                *used += 1;
+                return Ok(Slot(Arc::clone(slots)));
+            }
+            used = slots.freed.wait(used).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *locked(&self.0.used) -= 1;
+        self.0.freed.notify_all(); // one that is no longer wanted takes none, so every one looks
+    }
 }
 
 type Worker = (JoinHandle<()>, Arc<Shared>);
@@ -133,6 +198,7 @@ pub struct Workers {
     running: Arc<Mutex<Vec<Worker>>>,
     /// Where operations look for a tool such as gddy after PATH: [`Context::tool_dirs`].
     tool_dirs: Vec<PathBuf>,
+    slots: Arc<Slots>,
 }
 
 impl Workers {
@@ -190,6 +256,20 @@ impl<T: Send + 'static> Operation<T> {
         });
         workers.add(worker, Arc::clone(&shared));
         Operation { messages, shared }
+    }
+
+    /// [`Operation::start`] for a load, which only reads: at most [`LOADS`] of them run at a time. What the user asked for,
+    /// such as a change, does not wait for them. One that is dropped before its turn reads nothing.
+    pub fn load(
+        workers: &Workers,
+        window: &egui::Context,
+        run: impl FnOnce(&Context<'_>) -> Result<T> + Send + 'static,
+    ) -> Operation<T> {
+        let slots = Arc::clone(&workers.slots);
+        Operation::start(workers, window, move |ctx| {
+            let _slot = Slot::take(&slots, ctx)?;
+            run(ctx)
+        })
     }
 }
 
@@ -1085,5 +1165,64 @@ pub mod tests {
             assert_eq!(words.step(&Step::Setup), AppWords.step(&Step::Setup));
             assert_eq!(words.input(Input::Domain), AppWords.input(Input::Domain));
         }
+    }
+
+    #[test]
+    fn at_most_four_loads_run_at_a_time_and_a_change_does_not_wait_for_them() {
+        let (workers, window) = (Workers::default(), egui::Context::default());
+        let (started, starts) = channel();
+        let mut release = Vec::new();
+        let mut loads: Vec<Operation<usize>> = Vec::new();
+        for n in 0..LOADS + 3 {
+            let (go, wait) = channel::<()>();
+            let started = started.clone();
+            release.push(go);
+            loads.push(Operation::load(&workers, &window, move |_| {
+                started.send(n).unwrap();
+                let _ = wait.recv();
+                Ok(n)
+            }));
+        }
+        let next = || starts.recv_timeout(Duration::from_secs(10)).expect("no load started");
+        let mut running: Vec<usize> = (0..LOADS).map(|_| next()).collect();
+        // A change starts, and ends, while every slot is taken.
+        let change = Operation::start(&workers, &window, |_| Ok(()));
+        assert!(done(&change).0.is_ok());
+        assert!(starts.recv_timeout(Duration::from_millis(100)).is_err(), "a fifth load started");
+        // One that is dropped before its turn never runs, and the others go on.
+        let waiting: Vec<usize> = (0..loads.len()).filter(|n| !running.contains(n)).collect();
+        let dropped = waiting[0];
+        loads[dropped].stop_waiting();
+        while let Some(n) = running.pop() {
+            release[n].send(()).unwrap();
+            assert_eq!(done(&loads[n]).0.unwrap(), n);
+            if let Ok(n) = starts.recv_timeout(Duration::from_millis(200)) {
+                running.push(n);
+            }
+        }
+        assert!(matches!(done(&loads[dropped]).0, Err(Error::Cancelled(_))));
+        assert_eq!(*locked(&workers.slots.used), 0);
+    }
+
+    #[test]
+    fn a_question_names_its_domain_once() {
+        let about = |text: &str, domain: &str| {
+            let mut question = standalone(&[], Kind::Confirm(text.into()));
+            question.about(domain);
+            let Kind::Confirm(text) = question.kind.clone() else { unreachable!() };
+            text
+        };
+        for named in ["Onboard example.com to it?", "Change where hello@example.com forwards?", "Is it example.com."] {
+            assert_eq!(about(named, "example.com"), named);
+        }
+        for other in
+            ["Go on?", "Use my-example.com?", "Use example.com.au?", "Use mail.example.com?", "In /a/example.com.env?"]
+        {
+            assert_eq!(about(other, "example.com"), format!("example.com: {other}"));
+        }
+        let mut pause = standalone(&["Add the record."], Kind::Pause);
+        pause.about("example.com");
+        pause.about("example.com");
+        assert_eq!(pause.shown, ["Add the record.", "This is about example.com."]);
     }
 }

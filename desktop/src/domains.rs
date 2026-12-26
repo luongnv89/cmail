@@ -6,6 +6,7 @@
 //! `cmail status`. A domain whose Cloudflare data cannot be read shows why in its own row, and the
 //! others still show. The screen only reads.
 
+use crate::kept::Part;
 use crate::runner::{describe_for, sentence_for, with_hints};
 use crate::site::Home;
 use crate::theme::{toned, Tone};
@@ -114,16 +115,6 @@ pub struct Overview {
 }
 
 impl Overview {
-    /// Show `fresh` rows in place of the rows of the same domains, without loading the others again. A file that
-    /// is not used keeps its row: it can have the name of the domain that is used instead.
-    pub fn merge(&mut self, fresh: &[Row]) {
-        for row in self.rows.iter_mut().filter(|row| row.setup != Setup::Unused) {
-            if let Some(new) = fresh.iter().find(|new| new.name() == row.name()) {
-                row.clone_from(new);
-            }
-        }
-    }
-
     pub fn summary(&self) -> String {
         let needing = self.rows.iter().filter(|row| !row.attention().is_empty()).count();
         let domains = if self.rows.len() == 1 { "domain" } else { "domains" };
@@ -132,18 +123,35 @@ impl Overview {
     }
 }
 
-/// Every configured domain with its setup state, zone and routing. A domain that cannot be read
-/// says why in its own row, and the others are still read.
-pub fn load(ctx: &Context<'_>, home: &Home) -> Result<Overview> {
+/// Every configured domain, with the files that are not used. An error says what is missing when there is none.
+pub fn entries(home: &Home) -> Result<Vec<Entry>> {
     let entries = home.entries()?;
     if entries.is_empty() {
         // No file at all: say what the addresses screen says.
         crate::list::required(&home.site()?.config()?)?;
     }
-    Ok(Overview { rows: entries.iter().map(|entry| row(ctx, entry)).collect() })
+    Ok(entries)
 }
 
-/// Each domain `wanted` picks by name among those that [`load`] would read Cloudflare for, read as it reads
+impl Part for Row {
+    type Screen = Overview;
+
+    fn join(parts: &[&Row]) -> std::result::Result<Overview, String> {
+        Ok(Overview { rows: parts.iter().map(|row| (*row).clone()).collect() })
+    }
+}
+
+/// Put `fresh` rows in place of the rows of the same domains. A file that is not used keeps its row: it can have the
+/// name of the domain that is used instead.
+pub fn merge<'a>(rows: impl Iterator<Item = &'a mut Row>, fresh: &[Row]) {
+    for row in rows.filter(|row| row.setup != Setup::Unused) {
+        if let Some(new) = fresh.iter().find(|new| new.name() == row.name()) {
+            row.clone_from(new);
+        }
+    }
+}
+
+/// Each domain `wanted` picks by name among those that the screen reads Cloudflare for, read as [`row`] reads
 /// them. The others are not read.
 pub fn reread(ctx: &Context<'_>, home: &Home, wanted: impl Fn(&str) -> bool) -> Result<Vec<Row>> {
     let entries = home.entries()?;
@@ -151,7 +159,8 @@ pub fn reread(ctx: &Context<'_>, home: &Home, wanted: impl Fn(&str) -> bool) -> 
     Ok(entries.iter().filter(readable).filter(|entry| wanted(&entry.domain)).map(|entry| row(ctx, entry)).collect())
 }
 
-fn row(ctx: &Context<'_>, entry: &Entry) -> Row {
+/// The setup state, zone and routing of one domain. One that cannot be read says why in its own row.
+pub fn row(ctx: &Context<'_>, entry: &Entry) -> Row {
     let (zone, routing) = read(ctx, entry);
     Row {
         domain: if entry.domain.is_empty() { "(no domain)".into() } else { entry.domain.clone() },
@@ -271,11 +280,16 @@ pub fn view(ui: &mut egui::Ui, overview: &Overview) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::describe;
+    use crate::kept::tests::read_all;
     use crate::runner::tests::{cloudflare, serving, Reply};
     use crate::tests::{environment, Silent, TempDir};
     use serde_json::json;
     use std::collections::HashMap;
+
+    /// The Domains screen of `home`.
+    fn load(ctx: &Context<'_>, home: &Home) -> std::result::Result<Overview, String> {
+        read_all(entries(home), |entry| super::row(ctx, entry))
+    }
 
     fn row(setup: Setup, problem: &str, zone: Lookup<String>, routing: Lookup<Routing>) -> Row {
         Row { domain: "example.com".into(), default: false, setup, problem: problem.into(), zone, routing }
@@ -519,7 +533,7 @@ mod tests {
 
         // A fresh row takes the place of the one for the domain, never of the file that is not used.
         let fresh = Row { zone: Lookup::Found("active".into()), ..overview.rows[1].clone() };
-        overview.merge(&[fresh]);
+        merge(overview.rows.iter_mut(), &[fresh]);
         assert_eq!((overview.rows[1].zone_text(), overview.rows[3].setup), ("active".into(), Setup::Unused));
     }
 
@@ -604,7 +618,7 @@ mod tests {
         let directory = TempDir::new();
         let error = load(&Context::new(&Silent), &directory.0.join("missing.env").into()).unwrap_err();
         assert_eq!(
-            describe(&error),
+            error,
             "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
         );
     }

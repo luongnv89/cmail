@@ -817,22 +817,23 @@ impl Cf {
 
     /// Every address on a domain and where it forwards, for `cmail list`.
     pub fn list_data(&self, ctx: &Context<'_>, zone_id: &str, domain: &str) -> Result<Value> {
-        self.list_with_destinations(ctx, zone_id, domain).map(|(data, _)| data)
+        self.list_with_destinations(ctx, zone_id, domain).map(|(data, _, _)| data)
     }
 
-    /// [`Cf::list_data`], and the destination addresses of the domain's account, which it reads too.
+    /// [`Cf::list_data`], then the ID of the domain's account and its destination addresses, which it reads too.
     pub fn list_with_destinations(
         &self,
         ctx: &Context<'_>,
         zone_id: &str,
         domain: &str,
-    ) -> Result<(Value, Vec<Value>)> {
+    ) -> Result<(Value, String, Vec<Value>)> {
         let zone = self.get(ctx, &format!("/zones/{zone_id}"))?;
         let z = &zone["result"];
         if z["name"].as_str() != Some(domain) || nonempty_str(&z["account"]["id"]).is_none() {
             return die(mismatch("zone does not match DOMAIN or returned malformed data", zone_id));
         }
-        let destinations = self.addresses(ctx, z["account"]["id"].as_str().unwrap(), None)?;
+        let account = z["account"]["id"].as_str().unwrap();
+        let destinations = self.addresses(ctx, account, None)?;
         let rules = self.rules(ctx, zone_id)?;
         let catch_all = self.get(ctx, &format!("/zones/{zone_id}/email/routing/rules/catch_all"))?;
         let catch_all = catch_all.get("result").cloned().unwrap_or(Value::Null);
@@ -898,7 +899,7 @@ impl Cf {
             json!({"rule_id": rule_id(&catch_all), "enabled": catch_all["enabled"] == true, "actions": actions(&catch_all)})
         };
         let data = json!({"domain": z["name"], "zone_id": zone_id, "zone_status": z["status"], "addresses": addresses, "catch_all": catch_all});
-        Ok((data, destinations))
+        Ok((data, account.to_string(), destinations))
     }
 }
 

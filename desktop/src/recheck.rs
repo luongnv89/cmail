@@ -14,7 +14,7 @@
 //! Every request is a read. What was seen is kept in memory only: a domain that became active while
 //! the app was closed shows as active, without a banner.
 
-use crate::domains::{self, Lookup, Overview, Routing, Row};
+use crate::domains::{self, Lookup, Routing, Row};
 use crate::runner::{Message, Operation, Workers};
 use crate::site::Home;
 use crate::{setup::Wizard, Screen};
@@ -87,40 +87,39 @@ impl Recheck {
         self.set_up.insert(domain.to_string());
     }
 
-    /// Take the read that ended, and show its rows in `overview` when the Domains screen has loaded;
-    /// start the next read once it is due. The window is woken for it, so it runs while nothing else
-    /// happens on screen.
-    pub fn update(&mut self, workers: &Workers, window: &egui::Context, home: &Home, overview: Option<&mut Overview>) {
+    /// Take the read that ended: its rows, for the Domains screen. Start the next read once it is due. The window
+    /// is woken for it, so it runs while nothing else happens on screen.
+    pub fn update(&mut self, workers: &Workers, window: &egui::Context, home: &Home) -> Vec<Row> {
+        let mut read = Vec::new();
         if let Some(running) = &self.running {
             match running.poll() {
-                None => return, // its end wakes the window
+                None => return read, // its end wakes the window
                 // A read asks nothing; dropping a question answers no.
                 Some(Message::Ask(question)) => {
                     drop(question);
-                    return;
+                    return read;
                 }
-                Some(Message::Done(read, _)) => {
+                Some(Message::Done(rows, _)) => {
                     self.running = None;
                     // A listing that failed, such as a missing file, is tried again at the next read.
-                    if let Ok(read) = read {
-                        self.settle(&read);
-                        overview.into_iter().for_each(|overview| overview.merge(&read));
-                    }
+                    read = rows.unwrap_or_default();
+                    self.settle(&read);
                 }
             }
         }
-        let Some(next) = self.next else { return };
+        let Some(next) = self.next else { return read };
         let now = Instant::now();
         if now < next {
             window.request_repaint_after(next - now);
-            return;
+            return read;
         }
         self.next = Some(now + INTERVAL);
         let settled: HashSet<String> = self.settled().cloned().collect();
         let home = home.clone();
-        self.running = Some(Operation::start(workers, window, move |ctx| {
+        self.running = Some(Operation::load(workers, window, move |ctx| {
             domains::reread(ctx, &home, |domain| !settled.contains(domain))
         }));
+        read
     }
 
     /// The domains whose zone is not read again: active, or needing attention.
@@ -242,6 +241,7 @@ fn notices(ui: &mut egui::Ui, recheck: &mut Recheck, screen: &mut Screen, wizard
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::Overview;
     use crate::runner::tests::cloudflare;
     use crate::site::tests::{private, split};
     use crate::tests::{environment, TempDir};
@@ -378,13 +378,14 @@ mod tests {
         let home = Home::from(config.to_path_buf());
         // Not due(), which would forget the settled zones.
         recheck.next = Some(Instant::now());
-        recheck.update(&workers, &window, &home, None);
+        recheck.update(&workers, &window, &home);
         assert!(recheck.running.is_some(), "a read that is due starts");
         let deadline = Instant::now() + Duration::from_secs(10);
         while recheck.running.is_some() {
             assert!(Instant::now() < deadline, "the read never ended");
             std::thread::sleep(Duration::from_millis(5));
-            recheck.update(&workers, &window, &home, overview.as_deref_mut());
+            let read = recheck.update(&workers, &window, &home);
+            overview.iter_mut().for_each(|overview| domains::merge(overview.rows.iter_mut(), &read));
         }
     }
 
@@ -467,7 +468,7 @@ mod tests {
             app.recheck_domains(&ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(app.domains.is_none(), "the Domains screen was never shown");
+        assert!(app.domains.unread(), "the Domains screen was never shown");
         eframe::App::on_exit(&mut app, None);
     }
 
@@ -533,7 +534,7 @@ mod tests {
         let (workers, window) = (Workers::default(), egui::Context::default());
         let mut recheck = Recheck::new();
         recheck.stop();
-        recheck.update(&workers, &window, &PathBuf::from("/does/not/exist/cmail.env").into(), None);
+        recheck.update(&workers, &window, &PathBuf::from("/does/not/exist/cmail.env").into());
         assert!(!recheck.running.is_some());
     }
 

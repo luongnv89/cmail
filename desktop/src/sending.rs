@@ -227,8 +227,8 @@ pub struct Page {
     enabling: Option<Operation<Result<Plan>>>,
     /// What the last Enable sending did.
     enabled: Option<Vec<String>>,
-    /// Enable sending ended without a plan, but what the plan says can have changed since, such as a _dmarc record
-    /// that was added: it is read again.
+    /// What the plan says can have changed: Enable sending ended without a plan, but a _dmarc record was added, or the
+    /// settings changed meanwhile. It is read again.
     reread: bool,
     message: Message,
     /// Sending a test message.
@@ -251,16 +251,36 @@ pub struct Page {
 }
 
 impl Page {
+    #[cfg(test)]
+    pub fn subject(&self) -> &str {
+        &self.message.subject
+    }
+
+    /// Enable sending with `run`.
+    #[cfg(test)]
+    pub fn enable_with(&mut self, run: Operation<Result<Plan>>) {
+        self.enabling = Some(run);
+    }
+
+    /// What the last Enable sending did.
+    #[cfg(test)]
+    pub fn outcome(&self) -> Option<&Vec<String>> {
+        self.enabled.as_ref()
+    }
+
     /// The plan has not been read yet: the screen is shown for the first time.
     pub fn unread(&self) -> bool {
         self.plan.is_none()
     }
 
-    /// Read the plan again when the screen is next shown, as after a setting was saved, unless
-    /// something is running. What was typed stays; the last outcomes go, as what they say was missing may be set now.
+    /// Read the plan again when the screen is next shown, as after a setting was saved, or once what is being written
+    /// has ended. What was typed stays; the last outcomes go, as what they say was missing may be set now.
     pub fn forget_plan(&mut self) {
-        if !self.busy() {
-            (self.plan, self.enabled) = (None, None);
+        if self.writing() {
+            self.reread = true;
+        } else {
+            // A plan that is being read is for the old settings.
+            (self.plan, self.loading, self.enabled) = (None, None, None);
             self.forget_sent();
         }
     }
@@ -279,7 +299,7 @@ impl Page {
         self.planned = self.choice;
         let dmarc = CHOICES[self.choice].dmarc;
         self.site = site.as_ref().ok().cloned();
-        self.loading = Some(Operation::start(workers, window, move |ctx| plan(ctx, &site?, dmarc)));
+        self.loading = Some(Operation::load(workers, window, move |ctx| plan(ctx, &site?, dmarc)));
     }
 
     /// Something is running: the buttons are off until it ends.
@@ -315,8 +335,9 @@ impl Page {
         self.sending.iter().for_each(Operation::stop_waiting);
     }
 
-    /// Take what has ended. A question an operation asks joins the dialogs waiting.
-    pub fn finished(&mut self, dialog: &mut crate::Dialogs) {
+    /// Take what has ended; true when Enable sending has, which can have saved a token. A question an operation asks
+    /// joins the dialogs waiting.
+    pub fn finished(&mut self, dialog: &mut crate::Dialogs) -> bool {
         if let Some(answer) = crate::finished(&mut self.loading, dialog) {
             let again = std::mem::take(&mut self.reread) && matches!(self.plan, Some(State::Loaded(_)));
             match answer {
@@ -327,7 +348,9 @@ impl Page {
                 answer => self.plan = Some(answer.map_or_else(State::Failed, State::Loaded)),
             }
         }
-        if let Some((answer, mut lines)) = crate::ended(&mut self.enabling, dialog) {
+        let enabling = crate::ended(&mut self.enabling, dialog);
+        let has_enabled = enabling.is_some();
+        if let Some((answer, mut lines)) = enabling {
             self.ended = true;
             match answer {
                 Ok(Ok(plan)) => self.plan = Some(State::Loaded(plan)),
@@ -371,6 +394,7 @@ impl Page {
             }
             self.sent = Some(lines);
         }
+        has_enabled
     }
 
     /// Start what the user asked for, unless something is running.
@@ -995,7 +1019,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_saved_setting_has_the_plan_read_again_unless_something_runs() {
+    fn a_saved_setting_has_the_plan_read_again_or_once_what_is_written_has_ended() {
         let mut page = Page { plan: Some(State::Loaded(read_plan(false, Dmarc::Auto))), ..Page::default() };
         page.message.subject = "typed".into();
         page.sent = Some(vec!["Not sent: CF_SENDING_TOKEN is not set".into()]);
@@ -1007,7 +1031,11 @@ pub mod tests {
         let mut page = Page { plan: Some(State::Loaded(read_plan(false, Dmarc::Auto))), ..Page::default() };
         page.loading = Some(Operation::start(&Workers::default(), &egui::Context::default(), |_| Err(Error::Exit(1))));
         page.forget_plan();
-        assert!(!page.unread(), "the plan stays while something runs");
+        assert!(page.unread() && !page.busy(), "a plan that is being read is for the old settings");
+        page.plan = Some(State::Loaded(read_plan(false, Dmarc::Auto)));
+        page.enabling = Some(Operation::start(&Workers::default(), &egui::Context::default(), |_| Err(Error::Exit(1))));
+        page.forget_plan();
+        assert!(!page.unread() && page.busy() && page.reread, "the plan stays until that has ended");
     }
 
     #[test]

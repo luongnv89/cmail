@@ -435,12 +435,17 @@ fn a_change_on_another_domain_uses_the_file_and_the_zone_of_that_domain() {
     let (_app_directory, default, app_own) = files();
     let path = default.clone();
     let (_, result) = operate(move |ctx| addresses::run(ctx, &path.into(), change));
-    let listings = match result {
-        Ok(Ok(listings)) => listings,
+    let listing = match result {
+        Ok(Ok(listing)) => listing,
         Ok(Err(error)) | Err(error) => panic!("{}", describe(&error)),
     };
-    let domains: Vec<&str> = listings.domains.iter().map(|listing| listing.domain.as_str()).collect();
-    assert_eq!(domains, ["example.com", "example.org"], "every domain is read again");
+    assert_eq!(listing.domain, "example.org", "the domain that was changed is read again");
+    let read = |zone: &str| {
+        let requests = app_requests.lock().unwrap();
+        let rules = format!("/zones/{zone}/email/routing/rules");
+        requests.iter().filter(|(request, _)| request.contains(&rules)).count()
+    };
+    assert!(read(&other) > 0 && read(ZONE) == 0, "and no other one");
     assert_eq!(std::fs::read_to_string(&default).unwrap(), start(), "the default file");
 
     let (url, _, cli_requests) = recording(cloudflare());

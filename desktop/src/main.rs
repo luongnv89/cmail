@@ -14,6 +14,7 @@ mod domains;
 mod godaddy;
 mod health;
 mod inboxes;
+mod kept;
 mod list;
 #[cfg(test)]
 mod parity;
@@ -28,16 +29,17 @@ mod startup;
 mod theme;
 
 use cmail::config;
-use domains::Overview;
+use domains::{Overview, Row};
 use eframe::egui;
 use egui::accesskit::{Live, Role};
 use health::Health;
 use inboxes::Inboxes;
-use list::Listings;
+use kept::{Every, Kept, Stamps};
+use list::{Listing, Listings};
 use runner::{Answer, Kind, Message, Operation, Question, Workers};
 use settings::Settings;
 use site::{Home, Site};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -180,42 +182,26 @@ type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
 pub type Dialogs = VecDeque<(Question, String)>;
 
 struct App {
-    /// What the app was opened on, with every configured domain. [`App::site`] is the one that the screens for one
-    /// domain show.
+    /// What the app was opened on, with every configured domain.
     home: Home,
+    /// The domain that the screens about one domain show. Its name is empty while there is none to choose.
+    shown: Site,
+    /// What those screens hold for each domain they have shown. A change or a load ends here for the domain it was
+    /// started for, also when another one is shown by then.
+    kept: HashMap<Site, Kept>,
+    /// The settings each domain had when a change last ended.
+    stamps: Stamps,
     header: Header,
     screen: Screen,
-    state: State<Listings>,
-    /// The load in progress, if any.
-    loading: Option<Operation<Listings>>,
-    /// None until the Inboxes screen is first shown.
-    inboxes: Option<State<Inboxes>>,
-    loading_inboxes: Option<Operation<Inboxes>>,
+    addresses: Every<list::Read>,
+    inboxes: Every<inboxes::Read>,
+    domains: Every<Row>,
     /// Changing where an address forwards, in a dialog on the Addresses screen.
     panel: addresses::Panel,
-    /// None until the Domains screen is first shown.
-    domains: Option<State<Overview>>,
-    loading_domains: Option<Operation<Overview>>,
-    /// None until the Health screen is first shown.
-    health: Option<State<Health>>,
-    loading_health: Option<Operation<Health>>,
-    /// The Health screen leaves out the checks that ask Cloudflare and GoDaddy.
+    /// The Health screen leaves out the checks that ask Cloudflare and GoDaddy, for every domain.
     offline: health::Offline,
-    /// None until the Settings screen is first shown.
-    settings: Option<State<Settings>>,
-    /// Loading the settings, or a change to them, which loads them again when it ends.
-    loading_settings: Option<Operation<Settings>>,
-    /// What has been typed on the Settings screen.
-    form: settings::Form,
     /// The Setup screen's form and the setup in progress.
     setup: setup::Wizard,
-    /// The Sending screen: its plan, what has been typed into it, and what it is doing.
-    sending: sending::Page,
-    /// None until the Send as screen is first shown.
-    send_as: Option<State<cmail::send_as::Guide>>,
-    loading_send_as: Option<Operation<cmail::send_as::Guide>>,
-    /// The steps ticked on the Send as screen.
-    ticks: send_as::Ticks,
     /// Pending domains read again in the background, and the banner of those that became active.
     recheck: recheck::Recheck,
     /// The questions waiting for an answer; the front one is on screen.
@@ -231,28 +217,20 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context, home: Home, workers: Workers, screenshot: Option<PathBuf>, outcome: Outcome) -> App {
         theme::install(ctx);
+        let shown = home.site_if_any();
         let mut app = App {
-            header: Header::read(&home),
+            header: Header::read(&home, &shown),
+            stamps: Stamps::new(&home),
             home,
+            shown,
+            kept: HashMap::new(),
             screen: Screen::Addresses,
-            state: State::Loading,
-            loading: None,
-            inboxes: None,
-            loading_inboxes: None,
+            addresses: Every::default(),
+            inboxes: Every::default(),
+            domains: Every::default(),
             panel: addresses::Panel::default(),
-            domains: None,
-            loading_domains: None,
-            health: None,
-            loading_health: None,
             offline: health::Offline::default(),
-            settings: None,
-            loading_settings: None,
-            form: settings::Form::default(),
             setup: setup::Wizard::default(),
-            sending: sending::Page::default(),
-            send_as: None,
-            loading_send_as: None,
-            ticks: send_as::Ticks::default(),
             recheck: recheck::Recheck::new(),
             dialog: Dialogs::new(),
             workers,
@@ -264,94 +242,222 @@ impl App {
         app
     }
 
-    /// The domain that the screens for one domain show: the default one. An error when there is none to choose.
-    fn site(&self) -> cmail::error::Result<Site> {
-        self.home.site()
+    /// Show `site` on the screens about one domain. What they hold for the one shown before stays.
+    fn show(&mut self, site: Site) {
+        if site != self.shown {
+            self.refocus = false; // it was about the other domain's Reload
+        }
+        self.header = Header::read(&self.home, &site);
+        self.shown = site;
     }
 
-    /// Load in the background, so the window stays responsive while Cloudflare answers.
+    /// Look again which domain the screens about one domain show: the default one, which can have changed. An error when
+    /// there is none to choose.
+    fn look(&mut self) -> cmail::error::Result<Site> {
+        let found = self.home.site();
+        self.show(found.as_ref().map_or_else(|_| self.home.site_if_any(), Site::clone));
+        found
+    }
+
+    /// Read the sidebar again. The screens about one domain go on with the one shown, unless a change gave it another
+    /// name or added the first one: only a load of theirs looks for another default.
+    fn refresh(&mut self) {
+        self.show(self.home.after_change(&self.shown));
+    }
+
+    /// What the screens about one domain hold for the one shown.
+    fn kept(&mut self) -> &mut Kept {
+        self.kept.entry(self.shown.clone()).or_default()
+    }
+
+    /// Load the domains that have not been read, in the background, so the window stays responsive while Cloudflare
+    /// answers.
     fn load(&mut self, ctx: &egui::Context) {
-        let home = self.home.clone();
-        self.header = Header::read(&home);
-        self.state = State::Loading;
-        self.loading = Some(Operation::start(&self.workers, ctx, move |run| list::load(run, &home)));
+        self.refresh();
+        let workers = &self.workers;
+        self.addresses.load(list::entries(&self.home), |entry| {
+            Operation::load(workers, ctx, move |run| Ok(list::read(run, &entry)))
+        });
     }
 
     fn load_inboxes(&mut self, ctx: &egui::Context) {
-        let home = self.home.clone();
-        self.header = Header::read(&home);
-        self.inboxes = Some(State::Loading);
-        self.loading_inboxes = Some(Operation::start(&self.workers, ctx, move |run| inboxes::load(run, &home)));
+        self.refresh();
+        let (workers, accounts) = (&self.workers, inboxes::Accounts::default());
+        self.inboxes.load(list::entries(&self.home), |entry| {
+            let accounts = accounts.clone();
+            Operation::load(workers, ctx, move |run| Ok(inboxes::read(run, &entry, &accounts)))
+        });
     }
 
     fn load_domains(&mut self, ctx: &egui::Context) {
-        let home = self.home.clone();
-        self.header = Header::read(&home);
-        self.domains = Some(State::Loading);
-        self.loading_domains = Some(Operation::start(&self.workers, ctx, move |run| domains::load(run, &home)));
+        self.refresh();
+        let workers = &self.workers;
+        self.domains.load(domains::entries(&self.home), |entry| {
+            Operation::load(workers, ctx, move |run| Ok(domains::row(run, &entry)))
+        });
     }
 
     fn load_health(&mut self, ctx: &egui::Context) {
-        let (site, offline) = (self.site(), self.offline.on);
-        self.header = Header::read(&self.home);
-        self.health = Some(State::Loading);
-        self.loading_health = Some(Operation::start(&self.workers, ctx, move |run| health::load(run, &site?, offline)));
+        let (site, offline) = (self.look(), self.offline.on);
+        // The switch is for every domain: checks of another one that were started the other way run again.
+        for kept in self.kept.values_mut().filter(|kept| kept.offline != offline) {
+            kept.health.forget();
+        }
+        let load = Operation::load(&self.workers, ctx, move |run| health::load(run, &site?, offline));
+        let kept = self.kept();
+        kept.offline = offline;
+        kept.health.start(load);
     }
 
     fn load_settings(&mut self, ctx: &egui::Context) {
-        let site = self.home.site_if_any();
-        self.header = Header::read(&self.home);
-        self.settings = Some(State::Loading);
-        self.loading_settings = Some(Operation::start(&self.workers, ctx, move |_| settings::load(site)));
+        let _ = self.look();
+        let site = self.shown.clone();
+        let load = Operation::load(&self.workers, ctx, move |_| settings::load(site));
+        self.kept().settings.start(load);
+    }
+
+    fn load_sending(&mut self, ctx: &egui::Context) {
+        let site = self.look();
+        let sending = &mut self.kept.entry(self.shown.clone()).or_default().sending;
+        sending.load(&self.workers, ctx, site, false);
     }
 
     fn load_send_as(&mut self, ctx: &egui::Context) {
-        let site = self.site();
-        self.header = Header::read(&self.home);
-        self.send_as = Some(State::Loading);
-        self.loading_send_as = Some(Operation::start(&self.workers, ctx, move |_| send_as::load(&site?)));
+        let site = self.look();
+        let load = Operation::load(&self.workers, ctx, move |_| send_as::load(&site?));
+        self.kept().send_as.start(load);
     }
 
-    /// Start the change the Settings screen asked for. It asks first, and the screen keeps showing
-    /// the settings until it ends. A setting is saved for the domain whose settings are on screen.
+    /// Start the change the Settings screen asked for, unless the screen is being read or changed. It asks first, and the
+    /// screen keeps showing the settings until it ends. A setting is saved for the domain whose settings are on screen.
     fn change_settings(&mut self, ctx: &egui::Context, action: settings::Action) {
-        let Some(State::Loaded(settings)) = &self.settings else { return };
+        let kept = self.kept.entry(self.shown.clone()).or_default();
+        let Some(State::Loaded(settings)) = &kept.settings.state else { return };
+        if kept.changing.is_some() {
+            return;
+        }
         let (site, home) = (settings.site.clone(), self.home.clone());
-        self.loading_settings = Some(match action {
+        kept.importing = matches!(action, settings::Action::Import(_));
+        kept.changing = Some(match action {
             settings::Action::Save { key, value } => {
                 Operation::start(&self.workers, ctx, move |run| settings::save(run, site, key, value))
             }
             settings::Action::Import(sources) => {
-                Operation::start(&self.workers, ctx, move |run| settings::import(run, &home, sources))
+                Operation::start(&self.workers, ctx, move |run| settings::import(run, &home, &site, sources))
             }
         });
     }
 
-    /// Setup changed a file and Cloudflare: the addresses load again now, the other screens when
-    /// next shown. A load in progress is left to end. A domain whose setup finished no longer needs
-    /// the banner's notice telling the user to continue its setup, and its activation is not
-    /// announced again.
-    fn after_setup(&mut self, ctx: &egui::Context) {
-        if self.loading.is_none() && !self.panel.busy() {
+    /// Take what has ended on the screens about one domain, for each domain. A question that an operation asks says which
+    /// domain it is about.
+    fn finish_kept(&mut self, ctx: &egui::Context) {
+        let (mut enabled, mut changed) = (Vec::new(), Vec::new());
+        for (site, kept) in &mut self.kept {
+            let dialog = &mut self.dialog;
+            kept.health.finished(dialog);
+            kept.settings.finished(dialog);
+            kept.send_as.finished(dialog);
+            if about(dialog, site.domain(), |dialog| kept.sending.finished(dialog)) {
+                enabled.push(site.clone());
+            }
+            let domain = if kept.importing { "" } else { site.domain() };
+            if let Some(answer) = about(dialog, domain, |dialog| finished(&mut kept.changing, dialog)) {
+                changed.push((site.clone(), answer));
+            }
+        }
+        for site in enabled {
+            self.after_enable(ctx, &site);
+        }
+        for (site, answer) in changed {
+            self.after_settings(ctx, site, answer);
+        }
+    }
+
+    /// Enable sending ended for `site`. It can have saved a token.
+    fn after_enable(&mut self, ctx: &egui::Context, site: &Site) {
+        let mut affected = self.stamps.renew(&self.home);
+        if affected.remove(site) {
+            self.forget_lists(site);
+            self.kept.entry(site.clone()).or_default().forget_but_sending();
+        } else if affected.is_empty() {
+            return;
+        }
+        affected.iter().for_each(|site| self.forget(site));
+        self.load(ctx);
+    }
+
+    /// A change on the Settings screen of `site` ended with `answer`.
+    fn after_settings(&mut self, ctx: &egui::Context, site: Site, answer: Result<Settings, String>) {
+        let kept = self.kept.entry(site.clone()).or_default();
+        let settings = match answer {
+            Ok(settings) => settings,
+            Err(error) => {
+                kept.settings.state = Some(State::Failed(error));
+                return;
+            }
+        };
+        kept.form.finished(&settings);
+        // A new DOMAIN in the app's own file, or the first domain there is: the screen goes on with that one.
+        let now = if settings.changed() { self.home.after_change(&site) } else { site.clone() };
+        let form = std::mem::take(&mut kept.form);
+        if settings.changed() {
+            // The domains that an import is about are those whose settings are not the same now.
+            let named = (!settings.import).then(|| site.clone());
+            let affected: HashSet<Site> = self.stamps.renew(&self.home).into_iter().chain(named).collect();
+            affected.iter().for_each(|site| self.forget(site));
+        }
+        let kept = self.kept.entry(now.clone()).or_default();
+        kept.form = form;
+        let settings = Settings { site: now, ..settings };
+        let changed = settings.changed();
+        kept.settings = kept::Load { state: Some(State::Loaded(settings)), running: None };
+        if changed {
             self.load(ctx);
         }
-        self.header = Header::read(&self.home);
-        if self.loading_settings.is_none() {
-            self.settings = None;
+    }
+
+    /// A change has affected `site`: each screen reads it again when next shown.
+    fn forget(&mut self, site: &Site) {
+        self.forget_lists(site);
+        if let Some(kept) = self.kept.get_mut(site) {
+            kept.forget();
         }
-        if self.loading_inboxes.is_none() {
-            self.inboxes = None;
+    }
+
+    /// [`App::forget`] on the screens about every domain.
+    fn forget_lists(&mut self, site: &Site) {
+        self.addresses.forget(site);
+        self.inboxes.forget(site);
+        self.domains.forget(site);
+    }
+
+    /// Forget the addresses of the other domains in `account` that `inbox` is not known to be verified for: a change to it
+    /// can have registered it there, and they show its state too.
+    fn forget_inbox(&mut self, account: &str, inbox: &str) {
+        let shares = |listing: &Listing| listing.account == account && !listing.has_verified(inbox);
+        let parts = self.addresses.parts().iter();
+        let sharing = parts.filter(|(_, part)| part.as_ref().is_ok_and(shares)).map(|(site, _)| site.clone());
+        for site in sharing.collect::<Vec<_>>() {
+            self.addresses.forget(&site);
         }
-        if self.loading_domains.is_none() {
-            self.domains = None;
+    }
+
+    /// Setup ran for a domain, and changed its settings and Cloudflare: its addresses load again now, and the other screens
+    /// read it again when next shown, with every other domain whose settings changed. A domain whose setup finished no
+    /// longer needs the banner's notice telling the user to continue its setup, and its activation is not announced
+    /// again.
+    fn after_setup(&mut self, ctx: &egui::Context) {
+        let mut affected = self.stamps.renew(&self.home);
+        let domain = self.setup.domain();
+        if !domain.is_empty() {
+            let site = self.home.site_of(domain);
+            if let Ok(config) = site.config() {
+                self.forget_inbox(config.get("CF_ACCOUNT_ID"), config.get("DEST_EMAIL"));
+            }
+            affected.insert(site);
         }
-        if self.loading_health.is_none() {
-            self.health = None;
-        }
-        if self.loading_send_as.is_none() {
-            self.send_as = None; // its steps name the settings
-        }
-        self.sending.forget_plan();
+        affected.iter().for_each(|site| self.forget(site));
+        self.load(ctx);
         // A domain set up here was announced by the setup itself: the banner drops its notice and
         // does not announce its activation again.
         if let Some(domain) = self.setup.finished_domain() {
@@ -360,53 +466,142 @@ impl App {
         self.recheck.due();
     }
 
-    /// The Addresses panel's change, once one has ended.
+    /// Take the Addresses panel's change, once one has ended. The addresses read again after it replace those of its
+    /// domain; when it wrote something but none came back — a registration waits for its
+    /// verification email, or the reload after a made change failed — they load again
+    /// now. The other screens read the domain again when next shown.
     fn panel_change(&mut self, ctx: &egui::Context) {
         let ended = self.panel.finished(&mut self.dialog);
-        if let addresses::Ended::Change { listings, changed } = ended {
-            self.after_change(ctx, listings, changed);
+        let Some(addresses::Ended { site, inbox, listing, changed: true }) = ended else { return };
+        let before = self.addresses.parts().get(&site).and_then(|part| part.as_ref().ok());
+        if let Some(account) = listing.as_ref().or(before).map(|listing| listing.account.clone()) {
+            self.forget_inbox(&account, &inbox);
         }
+        let affected: HashSet<Site> = self.stamps.renew(&self.home).into_iter().chain([site.clone()]).collect();
+        affected.iter().for_each(|site| self.forget(site));
+        if let Some(listing) = listing {
+            self.addresses.put(site, Ok(listing));
+        }
+        self.load(ctx);
     }
 
-    /// A change from the Addresses panel ended: the addresses read again after it replace the
-    /// table; when it wrote something but no addresses came back — a registration waits for its
-    /// verification email, or the reload after a made change failed — the addresses load again
-    /// now. The inboxes are read again when their screen is next shown. A load in progress is
-    /// left to end.
-    fn after_change(&mut self, ctx: &egui::Context, listings: Option<Listings>, changed: bool) {
-        if let Some(listings) = listings {
-            self.state = State::Loaded(listings);
-        } else if changed && self.loading.is_none() {
-            self.load(ctx);
-        }
-        if changed && self.loading_inboxes.is_none() {
-            self.inboxes = None;
-        }
-    }
-
-    /// Read pending domains again when due, whichever screen is shown; a Domains screen that has loaded
+    /// Read pending domains again when due, whichever screen is shown; the Domains screen
     /// shows what was read.
     fn recheck_domains(&mut self, ctx: &egui::Context) {
-        let overview = match &mut self.domains {
-            Some(State::Loaded(overview)) => Some(overview),
-            _ => None,
-        };
-        self.recheck.update(&self.workers, ctx, &self.home, overview);
+        let fresh = self.recheck.update(&self.workers, ctx, &self.home);
+        if !fresh.is_empty() {
+            self.domains.merge(&fresh);
+        }
     }
 
     /// Whether the screen on show is loading.
     fn busy(&self) -> bool {
+        let kept = self.kept.get(&self.shown);
         match self.screen {
-            Screen::Addresses => self.loading.is_some() || self.panel.busy(),
-            Screen::Inboxes => self.loading_inboxes.is_some(),
-            Screen::Domains => self.loading_domains.is_some(),
-            Screen::Health => self.loading_health.is_some(),
-            Screen::Settings => self.loading_settings.is_some(),
+            Screen::Addresses => self.addresses.busy() || self.panel.busy(),
+            Screen::Inboxes => self.inboxes.busy(),
+            Screen::Domains => self.domains.busy(),
+            Screen::Health => kept.is_some_and(|kept| kept.health.busy()),
+            Screen::Settings => kept.is_some_and(|kept| kept.settings.busy() || kept.changing.is_some()),
             Screen::Setup => self.setup.busy(),
-            Screen::Sending => self.sending.busy(),
-            Screen::SendAs => self.loading_send_as.is_some(),
+            Screen::Sending => kept.is_some_and(|kept| kept.sending.busy()),
+            Screen::SendAs => kept.is_some_and(|kept| kept.send_as.busy()),
         }
     }
+
+    /// Whether the screen on show has yet to be read, or to be read again after a change.
+    fn unread(&self) -> bool {
+        let kept = self.kept.get(&self.shown);
+        match self.screen {
+            Screen::Addresses => self.addresses.unread(),
+            Screen::Inboxes => self.inboxes.unread(),
+            Screen::Domains => self.domains.unread(),
+            Screen::Health => kept.is_none_or(|kept| kept.health.unread()),
+            Screen::Settings => kept.is_none_or(|kept| kept.settings.unread()),
+            Screen::Setup => false, // nothing to read
+            Screen::Sending => kept.is_none_or(|kept| kept.sending.unread()),
+            Screen::SendAs => kept.is_none_or(|kept| kept.send_as.unread()),
+        }
+    }
+
+    /// What the screen on show is waiting for.
+    fn waiting(&self) -> Option<String> {
+        let kept = self.kept.get(&self.shown);
+        match self.screen {
+            Screen::Addresses => self.addresses.waiting(), // a change says it in its dialog
+            Screen::Inboxes => self.inboxes.waiting(),
+            Screen::Domains => self.domains.waiting(),
+            Screen::Health => kept?.health.waiting(),
+            Screen::Settings => {
+                let kept = kept?;
+                kept.settings.waiting().or_else(|| kept.changing.as_ref()?.waiting())
+            }
+            Screen::Setup => None, // shown beside its own Cancel setup
+            Screen::Sending => kept?.sending.waiting(),
+            Screen::SendAs => kept?.send_as.waiting(),
+        }
+    }
+
+    fn stop_waiting(&self) {
+        match self.screen {
+            Screen::Addresses => self.addresses.stop_waiting(),
+            Screen::Inboxes => self.inboxes.stop_waiting(),
+            Screen::Domains => self.domains.stop_waiting(),
+            Screen::Setup => self.setup.stop_waiting(),
+            Screen::Health | Screen::Settings | Screen::Sending | Screen::SendAs => {
+                let Some(kept) = self.kept.get(&self.shown) else { return };
+                match self.screen {
+                    Screen::Health => kept.health.stop_waiting(),
+                    Screen::Sending => kept.sending.stop_waiting(),
+                    Screen::SendAs => kept.send_as.stop_waiting(),
+                    _ => {
+                        kept.settings.stop_waiting();
+                        kept.changing.iter().for_each(Operation::stop_waiting);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Load the screen on show: what has not been read, or with `reload` all it shows.
+    fn load_shown(&mut self, ctx: &egui::Context, reload: bool) {
+        match self.screen {
+            Screen::Addresses => {
+                if reload {
+                    self.addresses.clear();
+                }
+                self.load(ctx);
+            }
+            Screen::Inboxes => {
+                if reload {
+                    self.inboxes.clear();
+                }
+                self.load_inboxes(ctx);
+            }
+            Screen::Domains => {
+                if reload {
+                    self.domains.clear();
+                }
+                self.load_domains(ctx);
+            }
+            Screen::Health => self.load_health(ctx),
+            Screen::Settings => self.load_settings(ctx),
+            Screen::Setup => {}
+            Screen::Sending => self.load_sending(ctx),
+            Screen::SendAs => self.load_send_as(ctx),
+        }
+    }
+}
+
+/// Take what an operation asks with `take`, and have each question it adds to `dialog` say that it is about `domain`; an
+/// empty one is not known.
+fn about<R>(dialog: &mut Dialogs, domain: &str, take: impl FnOnce(&mut Dialogs) -> R) -> R {
+    let before = dialog.len();
+    let taken = take(dialog);
+    if !domain.is_empty() {
+        dialog.iter_mut().skip(before).for_each(|(question, _)| question.about(domain));
+    }
+    taken
 }
 
 /// How `operation` ended, once it has: its value, or the error and the lines it reported. A question
@@ -440,21 +635,12 @@ impl App {
         if self.screenshot.is_none() {
             return;
         }
-        let summary = match &self.state {
+        let summary = match self.addresses.shown() {
             State::Loading => return,
             State::Loaded(listings) => Ok(listings.summary()),
             State::Failed(error) => Err(error.clone()),
         };
-        let shown = match self.screen {
-            Screen::Addresses | Screen::Setup => true,
-            Screen::Inboxes => self.inboxes.is_some(),
-            Screen::Domains => self.domains.is_some(),
-            Screen::Health => self.health.is_some(),
-            Screen::Settings => self.settings.is_some(),
-            Screen::Sending => !self.sending.unread(),
-            Screen::SendAs => self.send_as.is_some(),
-        };
-        if !shown || self.busy() {
+        if self.unread() || self.busy() {
             return;
         }
         let Some(path) = self.screenshot.take() else { return };
@@ -470,63 +656,21 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(answer) = finished(&mut self.loading_inboxes, &mut self.dialog) {
-            self.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
-        }
+        self.addresses.finished();
+        self.inboxes.finished();
+        self.domains.finished();
         self.panel_change(ctx);
-        if let Some(answer) = finished(&mut self.loading_domains, &mut self.dialog) {
-            self.domains = Some(answer.map_or_else(State::Failed, State::Loaded));
-        }
-        if let Some(answer) = finished(&mut self.loading_health, &mut self.dialog) {
-            self.health = Some(answer.map_or_else(State::Failed, State::Loaded));
-        }
-        if self.setup.finished(&mut self.dialog) {
+        let domain = self.setup.domain().to_string();
+        if about(&mut self.dialog, &domain, |dialog| self.setup.finished(dialog)) {
             self.after_setup(ctx);
         }
-        self.sending.finished(&mut self.dialog);
+        self.finish_kept(ctx);
         self.recheck_domains(ctx);
-        if let Some(answer) = finished(&mut self.loading_settings, &mut self.dialog) {
-            self.header = Header::read(&self.home);
-            if let Ok(settings) = &answer {
-                self.form.finished(settings);
-            }
-            if answer.as_ref().is_ok_and(Settings::changed) && self.loading_health.is_none() {
-                self.health = None; // checked again when next shown
-            }
-            if answer.as_ref().is_ok_and(Settings::changed) && self.loading_send_as.is_none() {
-                self.send_as = None; // its steps name the settings
-            }
-            if answer.as_ref().is_ok_and(Settings::changed) {
-                // Read again when next shown; what is being read now is for the old settings.
-                self.sending.forget_plan();
-                (self.inboxes, self.loading_inboxes) = (None, None);
-                (self.domains, self.loading_domains) = (None, None);
-                if !self.panel.busy() {
-                    self.load(ctx); // a change in progress loads them itself
-                }
-            }
-            self.settings = Some(answer.map_or_else(State::Failed, State::Loaded));
-        }
-        if let Some(answer) = finished(&mut self.loading_send_as, &mut self.dialog) {
-            self.send_as = Some(answer.map_or_else(State::Failed, State::Loaded));
-        }
-        if let Some(answer) = finished(&mut self.loading, &mut self.dialog) {
-            self.state = answer.map_or_else(State::Failed, State::Loaded);
-        }
         self.take_screenshot(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let waiting = match self.screen {
-            Screen::Addresses => self.loading.as_ref().and_then(Operation::waiting), // a change says it in its dialog
-            Screen::Inboxes => self.loading_inboxes.as_ref().and_then(Operation::waiting),
-            Screen::Domains => self.loading_domains.as_ref().and_then(Operation::waiting),
-            Screen::Health => self.loading_health.as_ref().and_then(Operation::waiting),
-            Screen::Settings => self.loading_settings.as_ref().and_then(Operation::waiting),
-            Screen::Setup => None, // shown beside its own Cancel setup
-            Screen::Sending => self.sending.waiting(),
-            Screen::SendAs => self.loading_send_as.as_ref().and_then(Operation::waiting),
-        };
+        let waiting = self.waiting();
         let mut screen = self.screen;
         let mut change = None;
         let navigation = egui::Frame::NONE.fill(theme::SURFACE).inner_margin(egui::Margin {
@@ -559,36 +703,39 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 recheck::banner(ui, &mut self.recheck, &mut screen, &mut self.setup);
                 let refocus = &mut self.refocus;
+                let shown = &self.shown;
+                let kept = self.kept.entry(shown.clone()).or_default();
                 let reload = match screen {
                     Screen::Addresses => {
-                        let (reload, change) = addresses::screen(ui, &self.state, refocus, &mut self.panel);
+                        let (reload, change) = addresses::screen(ui, self.addresses.shown(), refocus, &mut self.panel);
                         if let Some(change) = change {
                             self.panel.start(&self.workers, ui.ctx(), &self.home, change);
                         }
                         reload
                     }
-                    Screen::Inboxes => inboxes_view(ui, self.inboxes.as_ref().unwrap_or(&State::Loading), refocus),
-                    Screen::Domains => domains_view(ui, self.domains.as_ref().unwrap_or(&State::Loading), refocus),
-                    Screen::Health => {
-                        let state = self.health.as_ref().unwrap_or(&State::Loading);
-                        health_view(ui, state, refocus, &mut self.offline)
-                    }
-                    Screen::Settings => {
-                        let state = self.settings.as_ref().unwrap_or(&State::Loading);
-                        let (reload, asked) = settings_view(ui, state, refocus, &mut self.form);
-                        change = asked;
-                        reload
-                    }
+                    Screen::Inboxes => inboxes_view(ui, self.inboxes.shown(), refocus),
+                    Screen::Domains => domains_view(ui, self.domains.shown(), refocus),
                     Screen::Setup => {
                         if let Some(action) = setup::view(ui, &mut self.setup, &self.home) {
                             self.setup.start(&self.workers, ui.ctx(), action);
                         }
                         false // nothing to reload
                     }
-                    Screen::Sending => self.sending.view(ui, refocus, &self.workers),
+                    // Each domain has its own ids, so undo in a field does not bring back what was typed for another one.
+                    Screen::Health => {
+                        ui.push_id(shown, |ui| health_view(ui, kept.health.shown(), refocus, &mut self.offline)).inner
+                    }
+                    Screen::Settings => {
+                        let view =
+                            |ui: &mut egui::Ui| settings_view(ui, kept.settings.shown(), refocus, &mut kept.form);
+                        let (reload, asked) = ui.push_id(shown, view).inner;
+                        change = asked;
+                        reload
+                    }
+                    Screen::Sending => ui.push_id(shown, |ui| kept.sending.view(ui, refocus, &self.workers)).inner,
                     Screen::SendAs => {
-                        let state = self.send_as.as_ref().unwrap_or(&State::Loading);
-                        send_as_view(ui, state, refocus, &mut self.ticks)
+                        let view = |ui: &mut egui::Ui| send_as_view(ui, kept.send_as.shown(), refocus, &mut kept.ticks);
+                        ui.push_id(shown, view).inner
                     }
                 };
                 let stop = waiting.is_some_and(|text| {
@@ -599,44 +746,14 @@ impl eframe::App for App {
             })
             .inner;
         if stop {
-            match self.screen {
-                Screen::Addresses => self.loading.iter().for_each(Operation::stop_waiting),
-                Screen::Inboxes => self.loading_inboxes.iter().for_each(Operation::stop_waiting),
-                Screen::Domains => self.loading_domains.iter().for_each(Operation::stop_waiting),
-                Screen::Health => self.loading_health.iter().for_each(Operation::stop_waiting),
-                Screen::Settings => self.loading_settings.iter().for_each(Operation::stop_waiting),
-                Screen::Setup => self.setup.stop_waiting(),
-                Screen::Sending => self.sending.stop_waiting(),
-                Screen::SendAs => self.loading_send_as.iter().for_each(Operation::stop_waiting),
-            }
+            self.stop_waiting();
         }
         self.screen = screen;
-        if screen == Screen::Inboxes && self.inboxes.is_none() {
-            self.load_inboxes(ui.ctx());
-        } else if screen == Screen::Domains && self.domains.is_none() {
-            self.load_domains(ui.ctx());
-        } else if screen == Screen::Health && self.health.is_none() {
-            self.load_health(ui.ctx());
-        } else if screen == Screen::Settings && self.settings.is_none() {
-            self.load_settings(ui.ctx());
-        } else if screen == Screen::Sending && self.sending.unread() {
-            self.sending.load(&self.workers, ui.ctx(), self.site(), false);
-        } else if screen == Screen::SendAs && self.send_as.is_none() {
-            self.load_send_as(ui.ctx());
-        } else if reload && !self.busy() {
-            match screen {
-                Screen::Addresses => self.load(ui.ctx()),
-                Screen::Inboxes => self.load_inboxes(ui.ctx()),
-                Screen::Domains => self.load_domains(ui.ctx()),
-                Screen::Health => self.load_health(ui.ctx()),
-                Screen::Settings => self.load_settings(ui.ctx()),
-                Screen::Setup => {}
-                Screen::Sending => self.sending.load(&self.workers, ui.ctx(), self.site(), false),
-                Screen::SendAs => self.load_send_as(ui.ctx()),
-            }
+        let reload = reload && !self.busy();
+        if reload || self.unread() {
+            self.load_shown(ui.ctx(), reload);
         }
-        // One change at a time: a settings change waits for the load in progress to end.
-        if let Some(action) = change.filter(|_| self.loading_settings.is_none()) {
+        if let Some(action) = change {
             self.change_settings(ui.ctx(), action);
         }
         let answer = match self.dialog.front_mut() {
@@ -653,15 +770,12 @@ impl eframe::App for App {
     /// Answer every open question no and stop the waits, before `main` waits for approved writes.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.dialog.clear();
-        self.loading = None;
-        self.loading_inboxes = None;
+        self.addresses = Every::default();
+        self.inboxes = Every::default();
+        self.domains = Every::default();
         self.panel = addresses::Panel::default();
-        self.loading_domains = None;
-        self.loading_health = None;
-        self.loading_settings = None;
         self.setup = setup::Wizard::default();
-        self.sending = sending::Page::default();
-        self.loading_send_as = None;
+        self.kept.clear();
         self.recheck.stop();
     }
 }
@@ -674,9 +788,9 @@ struct Header {
 }
 
 impl Header {
-    /// A file that cannot be read sets no token; the load then says why.
-    fn read(home: &Home) -> Header {
-        let saved = home.site_if_any().config().ok();
+    /// The app's file and the tokens of `site`. A file that cannot be read sets no token; the load then says why.
+    fn read(home: &Home, site: &Site) -> Header {
+        let saved = site.config().ok();
         let tokens = config::KEYS
             .into_iter()
             .filter(|key| config::is_secret(key))
@@ -2064,31 +2178,33 @@ mod tests {
             "DOMAIN=example.com\nDEST_EMAIL=owner@example.net\nCLOUDFLARE_API_TOKEN=synthetic-token\n",
         )
         .unwrap();
-        app.inboxes = Some(State::Failed("old".into()));
-        app.domains = Some(State::Failed("old".into()));
-        app.settings = Some(State::Failed("old".into()));
-        app.health = Some(State::Failed("old".into()));
-        // A load still in progress is left to end.
-        app.loading_health = Some(Operation::start(&app.workers, &ctx, |_| cmail::error::die("still loading")));
-        app.state = State::Failed("old".into());
+        app.inboxes.state = Some(State::Failed("old".into()));
+        app.domains.state = Some(State::Failed("old".into()));
+        app.kept().settings.state = Some(State::Failed("old".into()));
+        // What is still being read is from before setup too.
+        let checks = Operation::start(&app.workers, &ctx, |_| cmail::error::die("still loading"));
+        app.kept().health.start(checks);
+        app.addresses.state = Some(State::Failed("old".into()));
         // The Sending plan read before setup, such as an error that points to setup.
-        app.sending.load(&app.workers, &ctx, app.site(), false);
+        app.load_sending(&ctx);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.sending.busy() {
-            app.sending.finished(&mut app.dialog);
+        while app.kept().sending.busy() {
+            app.finish_kept(&ctx);
             assert!(std::time::Instant::now() < deadline, "the plan was never read");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(!app.sending.unread());
+        assert!(!app.kept().sending.unread());
+        app.kept().health.state = Some(State::Loading);
         app.after_setup(&ctx);
-        assert!(app.loading.is_some() && matches!(app.state, State::Failed(_)), "the load in progress goes on");
+        assert!(
+            app.addresses.busy() && matches!(app.addresses.state, Some(State::Loading)),
+            "the addresses load again"
+        );
         assert!(app.header.tokens.contains(&token), "the header is read again");
-        assert!(app.inboxes.is_none() && app.domains.is_none() && app.settings.is_none(), "loaded when next shown");
-        assert!(matches!(app.health, Some(State::Failed(_))), "the checks in progress keep their screen");
-        assert!(app.sending.unread(), "the Sending plan is read again when next shown");
-        app.loading = None;
-        app.after_setup(&ctx);
-        assert!(app.loading.is_some() && matches!(app.state, State::Loading), "the addresses load again");
+        assert!(app.inboxes.unread() && app.domains.unread(), "loaded when next shown");
+        assert!(app.kept().settings.unread(), "and so are the settings");
+        assert!(app.kept().health.unread() && !app.kept().health.busy(), "the checks start again");
+        assert!(app.kept().sending.unread(), "the Sending plan is read again when next shown");
     }
 
     #[test]
@@ -2100,19 +2216,20 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, config.into(), Workers::default(), None, Outcome::default());
         for (outcome, stale) in [(Err("cancelled — nothing was changed".into()), true), (Ok(vec![]), false)] {
-            app.loading = None;
-            app.state = State::Loaded(sample());
-            app.inboxes = Some(State::Failed("old".into()));
-            app.domains = Some(State::Failed("old".into()));
+            app.addresses.clear();
+            app.addresses.state = Some(State::Loaded(sample()));
+            app.inboxes.state = Some(State::Failed("old".into()));
+            app.domains.state = Some(State::Failed("old".into()));
             let settings =
                 Settings { site: app.home.site_if_any(), rows: Vec::new(), outcome: Some(outcome), import: false };
-            app.loading_settings = Some(Operation::start(&app.workers, &ctx, move |_| Ok(settings)));
+            app.kept().changing = Some(Operation::start(&app.workers, &ctx, move |_| Ok(settings)));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while app.loading_settings.is_some() {
+            while app.kept().changing.is_some() {
                 app.logic(&ctx, &mut eframe::Frame::_new_kittest());
                 assert!(std::time::Instant::now() < deadline, "the change never ended");
             }
-            let kept = (matches!(app.state, State::Loaded(_)), app.inboxes.is_some(), app.domains.is_some());
+            let kept =
+                (matches!(app.addresses.state, Some(State::Loaded(_))), !app.inboxes.unread(), !app.domains.unread());
             assert_eq!(kept, (stale, stale, stale), "a change that was not saved reads nothing again");
         }
     }
@@ -2247,12 +2364,16 @@ mod tests {
         assert_eq!(std::env::var("CMAIL_CF_API").as_deref(), Ok("http://127.0.0.1:9"));
     }
 
+    fn header(home: &Home) -> Header {
+        Header::read(home, &home.site_if_any())
+    }
+
     #[test]
     fn the_sidebar_says_the_version_and_which_tokens_are_set_and_never_shows_one() {
         let directory = TempDir::new();
         let token = "synthetic-token-7f3a";
         let path = directory.config(&format!("DOMAIN=example.com\nCLOUDFLARE_API_TOKEN={token}\nGDDY_PAT=\n"));
-        let header = Header::read(&path.clone().into());
+        let header = header(&path.clone().into());
         let mut window = crate::theme::harness().build_ui(move |ui| sidebar(ui, &mut Screen::Addresses, &header));
         window.run();
         window.get_by_label(TITLE); // one node: the logo beside the name adds none
@@ -2278,8 +2399,8 @@ mod tests {
         let directory = TempDir::new();
         let config = directory.config("DOMAIN=example.com\n");
         let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
-        app.loading = None;
-        app.state = State::Loaded(sample());
+        app.addresses.clear();
+        app.addresses.state = Some(State::Loaded(sample()));
         let mut window =
             theme::harness().build_ui_state(|ui, app: &mut App| app.ui(ui, &mut eframe::Frame::_new_kittest()), app);
         // The harness puts a margin of 8 around the app, which the real window does not have.
@@ -2296,14 +2417,14 @@ mod tests {
         let store = serde_json::json!({"version": 1, "domains": {"example.com": {"token": "client"}}});
         let env = site::tests::split(&directory, "CLOUDFLARE_API_TOKEN__CLIENT=synthetic-token\n", &store);
         let home = Home::from(env);
-        assert!(Header::read(&home).tokens.contains(&(token_name("CLOUDFLARE_API_TOKEN"), true)));
+        assert!(header(&home).tokens.contains(&(token_name("CLOUDFLARE_API_TOKEN"), true)));
         let settings = settings::load(home.site().unwrap()).unwrap();
         assert!(settings.rows.iter().any(|row| row.key == "CLOUDFLARE_API_TOKEN" && row.shown == "set"));
     }
 
     #[test]
     fn a_file_that_cannot_be_read_sets_no_token() {
-        let header = Header::read(&PathBuf::from("/does/not/exist/cmail.env").into());
+        let header = header(&PathBuf::from("/does/not/exist/cmail.env").into());
         assert_eq!(header.tokens, [("Cloudflare token", false), ("Sending token", false), ("GoDaddy token", false)]);
     }
 
@@ -2702,10 +2823,8 @@ mod tests {
     /// Poll the addresses load to its end, applying its answer as `logic()` does.
     fn settle_addresses(app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while app.loading.is_some() {
-            if let Some(answer) = finished(&mut app.loading, &mut app.dialog) {
-                app.state = answer.map_or_else(State::Failed, State::Loaded);
-            }
+        while app.addresses.busy() {
+            app.addresses.finished();
             assert!(Instant::now() < deadline, "the addresses never loaded");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2714,10 +2833,8 @@ mod tests {
     /// Poll the inboxes load to its end, applying its answer as `logic()` does.
     fn settle_inboxes(app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while app.loading_inboxes.is_some() {
-            if let Some(answer) = finished(&mut app.loading_inboxes, &mut app.dialog) {
-                app.inboxes = Some(answer.map_or_else(State::Failed, State::Loaded));
-            }
+        while app.inboxes.busy() {
+            app.inboxes.finished();
             assert!(Instant::now() < deadline, "the inboxes never loaded");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2737,10 +2854,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, config.into(), Workers::default(), None, Outcome::default());
         settle_addresses(&mut app);
-        assert!(matches!(app.state, State::Loaded(_)), "the addresses loaded");
+        assert!(matches!(app.addresses.state, Some(State::Loaded(_))), "the addresses loaded");
         app.load_inboxes(&ctx);
         settle_inboxes(&mut app);
-        assert!(matches!(app.inboxes, Some(State::Loaded(_))), "the inboxes loaded");
+        assert!(matches!(app.inboxes.state, Some(State::Loaded(_))), "the inboxes loaded");
         (app, ctx, directory, environment)
     }
 
@@ -2803,7 +2920,7 @@ mod tests {
         routes.push((format!("GET {rules}/r1"), vec![Reply::Result(rule("new@example.net"))]));
         let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
         // The Inboxes screen was opened earlier and shows the old forwarding.
-        let Some(State::Loaded(before)) = &app.inboxes else { panic!("the inboxes did not load") };
+        let Some(State::Loaded(before)) = &app.inboxes.state else { panic!("the inboxes did not load") };
         let owner = before.accounts[0].inboxes.iter().find(|inbox| inbox.email == "owner@example.net").unwrap();
         assert_eq!(owner.used_by, ["hello@example.com"]);
         // Change where hello@example.com forwards, from the Addresses panel.
@@ -2819,10 +2936,10 @@ mod tests {
         );
         run_change(&mut app, &ctx, Answer::Yes);
         // The Inboxes screen reads the new state the next time it is opened, without Reload.
-        assert!(app.inboxes.is_none(), "the inboxes must be read again when their screen is next shown");
+        assert!(app.inboxes.unread(), "the inboxes must be read again when their screen is next shown");
         app.load_inboxes(&ctx);
         settle_inboxes(&mut app);
-        let Some(State::Loaded(after)) = &app.inboxes else { panic!("the inboxes did not load") };
+        let Some(State::Loaded(after)) = &app.inboxes.state else { panic!("the inboxes did not load") };
         let new = after.accounts[0].inboxes.iter().find(|inbox| inbox.email == "new@example.net").unwrap();
         assert_eq!(new.used_by, ["hello@example.com"], "the Inboxes screen shows the new forwarding");
     }
@@ -2858,7 +2975,7 @@ mod tests {
         routes.push((post.clone(), vec![Reply::Result(json!({"email": "ghost@example.io", "verified": null}))]));
         let (mut app, ctx, _directory, _environment) = loaded_app(routes.into_iter().collect());
         // The catch-all forwards to an inbox Cloudflare does not list yet.
-        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
         assert_eq!(
             listing.domains[0].catch_all.as_ref().map(|row| row.target.as_str()),
             Some("ghost@example.io (unregistered)")
@@ -2876,18 +2993,18 @@ mod tests {
         );
         run_change(&mut app, &ctx, Answer::Yes);
         // The Addresses table shows the registered inbox as unverified, without Reload.
-        assert!(app.loading.is_some(), "the addresses must be read again after the registration");
+        assert!(app.addresses.busy(), "the addresses must be read again after the registration");
         settle_addresses(&mut app);
-        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
         assert_eq!(
             listing.domains[0].catch_all.as_ref().map(|row| row.target.as_str()),
             Some("ghost@example.io (unverified)")
         );
         // A registration refreshes the Inboxes screen too, when next opened.
-        assert!(app.inboxes.is_none(), "the inboxes must be read again when their screen is next shown");
+        assert!(app.inboxes.unread(), "the inboxes must be read again when their screen is next shown");
         app.load_inboxes(&ctx);
         settle_inboxes(&mut app);
-        let Some(State::Loaded(inboxes)) = &app.inboxes else { panic!("the inboxes did not load") };
+        let Some(State::Loaded(inboxes)) = &app.inboxes.state else { panic!("the inboxes did not load") };
         let ghost = inboxes.accounts[0].inboxes.iter().find(|inbox| inbox.email == "ghost@example.io").unwrap();
         assert_eq!(ghost.state, "unverified");
     }
@@ -2920,9 +3037,9 @@ mod tests {
             },
         );
         run_change(&mut app, &ctx, Answer::No);
-        assert!(app.loading.is_none(), "a refused change loads the addresses again");
-        assert!(matches!(app.inboxes, Some(State::Loaded(_))), "a refused change invalidates the inboxes");
-        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        assert!(!app.addresses.busy(), "a refused change loads the addresses again");
+        assert!(matches!(app.inboxes.state, Some(State::Loaded(_))), "a refused change invalidates the inboxes");
+        let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
         assert_eq!(listing.domains[0].rows[0].target, "owner@example.net (verified)", "the table changed");
     }
 
@@ -2951,9 +3068,9 @@ mod tests {
         let change = addresses::Change { domain: "example.com".into(), address: "hello@example.com".into(), inbox };
         app.panel.start(&app.workers, &ctx, &app.home, change);
         run_change(&mut app, &ctx, Answer::Yes);
-        assert!(app.loading.is_some() && app.inboxes.is_none(), "both screens must be read again");
+        assert!(app.addresses.busy() && app.inboxes.unread(), "both screens must be read again");
         settle_addresses(&mut app);
-        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
         assert_eq!(listing.domains[0].rows[0].target, "new@example.net (verified)");
     }
 
@@ -2966,13 +3083,15 @@ mod tests {
         let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
         let mut listing = list::tests::parse(list::tests::SAMPLE);
         listing.rows = (0..60).map(|n| list::Row { address: format!("a{n}"), ..listing.rows[0].clone() }).collect();
-        app.state = State::Loaded(listing.into());
-        app.loading = Some(Operation::start(&app.workers, &egui::Context::default(), |run| {
+        app.addresses.clear();
+        app.addresses.state = Some(State::Loaded(listing.into()));
+        let load = Operation::start(&app.workers, &egui::Context::default(), |run| {
             run.wait("_dmarc record", Instant::now(), "missing", 600)?;
             cmail::error::die("the wait never ended")
-        }));
+        });
+        app.addresses.running = vec![(app.shown.clone(), load)];
         let deadline = Instant::now() + Duration::from_secs(10);
-        while app.loading.as_ref().and_then(Operation::waiting).is_none() {
+        while app.addresses.waiting().is_none() {
             assert!(Instant::now() < deadline, "the operation never waited");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -3054,9 +3173,8 @@ mod tests {
             let requested = requested_screenshot(&output);
             // The run waits for the shown screen and the addresses: no screenshot while either is
             // still loading, so a screen whose load never ends keeps the run waiting here.
-            let loading = matches!(app.state, State::Loading)
-                || app.send_as.is_none()
-                || matches!(app.send_as, Some(State::Loading));
+            let loading =
+                matches!(app.addresses.shown(), State::Loading) || matches!(app.kept().send_as.shown(), State::Loading);
             if loading {
                 assert!(requested.is_none(), "the screenshot was requested before the shown screen loaded");
             }
@@ -3075,9 +3193,9 @@ mod tests {
             Some(Ok(printed)) => printed,
             other => panic!("the run did not finish with the addresses summary: {other:?}"),
         };
-        let State::Loaded(listing) = &app.state else { panic!("the addresses did not load") };
+        let Some(State::Loaded(listing)) = &app.addresses.state else { panic!("the addresses did not load") };
         assert_eq!(printed, listing.summary());
-        assert!(matches!(app.send_as, Some(State::Loaded(_))), "the Send as screen did not load");
+        assert!(matches!(app.kept().send_as.state, Some(State::Loaded(_))), "the Send as screen did not load");
         let data = std::fs::read(&png).expect("the screenshot was not saved");
         assert!(data.starts_with(b"\x89PNG") && data.len() > 100, "the saved screenshot is not a PNG");
     }
@@ -3102,24 +3220,22 @@ mod tests {
             app.load_health(&ctx);
             app.load_settings(&ctx);
             app.load_send_as(&ctx);
-            app.sending.load(&app.workers, &ctx, app.site(), false);
+            app.load_sending(&ctx);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while app.loading_health.is_some()
-                || app.loading_settings.is_some()
-                || app.loading_send_as.is_some()
-                || app.sending.busy()
-            {
+            let busy =
+                |kept: &Kept| kept.health.busy() || kept.settings.busy() || kept.send_as.busy() || kept.sending.busy();
+            while busy(app.kept()) {
                 app.logic(&ctx, &mut eframe::Frame::_new_kittest());
                 assert!(std::time::Instant::now() < deadline, "a screen never loaded");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let Some(State::Loaded(health)) = &app.health else { panic!("no checks") };
+            let Some(State::Loaded(health)) = &app.kept().health.state else { panic!("no checks") };
             assert!(health.checks.iter().all(|check| check.state == "pass"), "{:?}", health.checks);
-            let Some(State::Loaded(settings)) = &app.settings else { panic!("no settings") };
+            let Some(State::Loaded(settings)) = &app.kept().settings.state else { panic!("no settings") };
             assert_eq!(settings.site.domain(), "example.com");
             let inbox = settings.rows.iter().find(|row| row.key == "DEST_EMAIL").unwrap();
             assert_eq!(inbox.shown, "owner@example.net");
-            let Some(State::Loaded(guide)) = &app.send_as else { panic!("no guide") };
+            let Some(State::Loaded(guide)) = &app.kept().send_as.state else { panic!("no guide") };
             assert_eq!((guide.address.as_str(), guide.gmail.as_str()), ("hello@example.com", "owner@example.net"));
             app.screen = Screen::Sending;
             let mut window = theme::harness()
@@ -3128,5 +3244,502 @@ mod tests {
             window.get_by_label("Sending for example.com");
             window.get_by_label("Email Sending is enabled");
         }
+    }
+
+    /// example.com, the default domain, and example.org use the shared token and one account; example.dev has a token
+    /// and an account of its own. Each has a zone.
+    const DOMAINS: [(&str, char, char); 3] =
+        [("example.com", 'a', 'b'), ("example.org", 'c', 'b'), ("example.dev", 'd', 'e')];
+
+    fn id(of: char) -> String {
+        of.to_string().repeat(32)
+    }
+
+    /// The app on [`DOMAINS`] in `domains.json`, over a loopback Cloudflare.
+    struct Several {
+        app: App,
+        ctx: egui::Context,
+        env: PathBuf,
+        requests: runner::tests::Log<String>,
+        _directory: TempDir,
+        _environment: Environment,
+    }
+
+    impl Several {
+        fn new() -> Several {
+            let environment = environment();
+            drop_exported_settings();
+            let verified = |email: &str| json!({"email": email, "verified": "2026-01-01T00:00:00Z"});
+            let mut routes = HashMap::new();
+            for (domain, zone, account) in DOMAINS {
+                let rules = format!("/zones/{}/email/routing/rules", id(zone));
+                let inboxes = format!("/accounts/{}/email/routing/addresses", id(account));
+                let rule = |inbox: &str| {
+                    json!({"id": "r1", "name": "fwd", "enabled": true, "priority": 3,
+                        "matchers": [{"type": "literal", "field": "to", "value": format!("hello@{domain}")}],
+                        "actions": [{"type": "forward", "value": [inbox]}]})
+                };
+                let zone_data =
+                    json!({"id": id(zone), "name": domain, "status": "active", "account": {"id": id(account)}});
+                routes.extend([
+                    (format!("GET /zones/{}", id(zone)), zone_data),
+                    (format!("GET /zones/{}/email/routing", id(zone)), json!({"enabled": true, "status": "ready"})),
+                    (format!("GET {rules}?per_page=50&page=1"), json!([rule("owner@example.net")])),
+                    (format!("GET {rules}/catch_all"), serde_json::Value::Null),
+                    (format!("PUT {rules}/r1"), rule("new@example.net")),
+                    (format!("GET {rules}/r1"), rule("new@example.net")),
+                    (
+                        format!("GET {inboxes}?per_page=50&page=1"),
+                        json!([verified("owner@example.net"), verified("new@example.net")]),
+                    ),
+                    (format!("POST {inboxes}"), json!({"email": "ghost@example.io", "verified": null})),
+                ]);
+            }
+            let (url, requests) = runner::tests::cloudflare(routes);
+            std::env::set_var("CMAIL_CF_API", url);
+            let record = |zone, account| {
+                json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": id(zone),
+                    "account_id": id(account)})
+            };
+            let mut domains: serde_json::Map<String, serde_json::Value> =
+                DOMAINS.into_iter().map(|(domain, zone, account)| (domain.into(), record(zone, account))).collect();
+            domains["example.dev"]["token"] = "dev".into();
+            let store = json!({"version": 1, "default": "example.com", "domains": domains});
+            let directory = TempDir::new();
+            let tokens = "CLOUDFLARE_API_TOKEN=shared-token\nCLOUDFLARE_API_TOKEN__DEV=dev-token\n\
+                          CF_SENDING_TOKEN__DEV=dev-sending-token\n";
+            let env = site::tests::split(&directory, tokens, &store);
+            let ctx = egui::Context::default();
+            let mut app = App::new(&ctx, env.clone().into(), Workers::default(), None, Outcome::default());
+            app.recheck.stop(); // it reads the zones too
+            app.offline.on = true;
+            Several { app, ctx, env, requests, _directory: directory, _environment: environment }
+        }
+
+        /// Run frames until nothing is loading or changing. Every question gets `answer`; their texts.
+        fn settle(&mut self, answer: Answer) -> Vec<String> {
+            let mut asked = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                eframe::App::logic(&mut self.app, &self.ctx, &mut eframe::Frame::_new_kittest());
+                while let Some((question, _)) = self.app.dialog.pop_front() {
+                    let Kind::Confirm(text) = &question.kind else { panic!("unexpected question {:?}", question.kind) };
+                    asked.push(text.clone());
+                    question.answer(answer.clone());
+                }
+                let app = &self.app;
+                let kept = |kept: &Kept| {
+                    let reading = kept.health.busy() || kept.settings.busy() || kept.send_as.busy();
+                    reading || kept.sending.busy() || kept.changing.is_some()
+                };
+                let lists = app.addresses.busy() || app.inboxes.busy() || app.domains.busy();
+                if !lists && !app.panel.busy() && !app.kept.values().any(kept) {
+                    return asked;
+                }
+                assert!(Instant::now() < deadline, "a load or a change never ended; asked: {asked:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn site(&self, domain: &str) -> Site {
+            self.app.home.site_of(domain)
+        }
+
+        /// Another domain becomes the default one, which the screens about one domain then show.
+        fn switch(&mut self, domain: &str) {
+            cmail::domains::set_default(&self.env, domain).unwrap();
+            self.app.look().unwrap();
+            assert_eq!(self.app.shown.domain(), domain);
+        }
+
+        /// Read every screen, the ones about one domain for each of them.
+        fn read_everything(&mut self) {
+            for (domain, ..) in DOMAINS.into_iter().rev() {
+                self.switch(domain);
+                self.app.load_health(&self.ctx);
+                self.app.load_settings(&self.ctx);
+                self.app.load_send_as(&self.ctx);
+                self.app.load_sending(&self.ctx);
+            }
+            self.app.load_inboxes(&self.ctx);
+            self.app.load_domains(&self.ctx);
+            self.settle(Answer::No);
+            assert_eq!(self.unread(), Vec::<String>::new());
+            self.requests.lock().unwrap().clear();
+        }
+
+        /// The screens of [`DOMAINS`] that will be read again when next shown.
+        fn unread(&self) -> Vec<String> {
+            let mut unread = Vec::new();
+            for (domain, ..) in DOMAINS {
+                let kept = &self.app.kept[&self.site(domain)];
+                let screens = [
+                    ("health", kept.health.unread()),
+                    ("settings", kept.settings.unread()),
+                    ("sending", kept.sending.unread()),
+                    ("send as", kept.send_as.unread()),
+                ];
+                unread.extend(
+                    screens.iter().filter(|(_, unread)| *unread).map(|(name, _)| format!("{name} of {domain}")),
+                );
+            }
+            unread
+        }
+
+        /// The domains whose zones were read since the last time, in the order of [`DOMAINS`].
+        fn read(&self) -> Vec<&'static str> {
+            let requests = std::mem::take(&mut *self.requests.lock().unwrap());
+            let was_read = |zone: char| {
+                let path = format!("GET /zones/{}", id(zone));
+                requests.iter().any(|request| request.starts_with(&path))
+            };
+            DOMAINS.into_iter().filter(|(_, zone, _)| was_read(*zone)).map(|(domain, ..)| domain).collect()
+        }
+
+        fn save(&mut self, key: &'static str, value: &str, answer: Answer) -> Vec<String> {
+            self.app.change_settings(&self.ctx, settings::Action::Save { key, value: value.into() });
+            assert!(self.app.kept().changing.is_some(), "the change did not start");
+            self.settle(answer)
+        }
+
+        fn forward(&mut self, domain: &str, inbox: &str) -> Vec<String> {
+            let (address, inbox) = (format!("hello@{domain}"), inbox.into());
+            let change = addresses::Change { domain: domain.into(), address, inbox };
+            self.app.panel.start(&self.app.workers, &self.ctx, &self.app.home, change);
+            self.settle(Answer::Yes)
+        }
+    }
+
+    #[test]
+    fn a_slow_answer_is_kept_for_its_domain_and_never_shown_for_another() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let site = several.site("example.com");
+        // The settings of example.com take long to read.
+        let slow = Operation::load(&several.app.workers, &several.ctx, move |_| {
+            wait.recv().unwrap();
+            settings::load(site)
+        });
+        several.app.kept().settings.start(slow);
+        several.switch("example.org");
+        let Several { mut app, ctx, .. } = several;
+        app.screen = Screen::Settings;
+        // Its own settings load as soon as the screen shows it, and end first.
+        let mut window = theme::harness().build_ui_state(
+            |ui, app: &mut App| {
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::logic(app, ui.ctx(), &mut frame);
+                eframe::App::ui(app, ui, &mut frame);
+            },
+            app,
+        );
+        window.set_size(egui::vec2(1040.0, 1400.0));
+        let until = |window: &mut Harness<'_, App>, done: &dyn Fn(&mut App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(window.state_mut()) {
+                assert!(Instant::now() < deadline, "the settings never loaded");
+                window.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            window.run_steps(3);
+        };
+        let shows = |window: &Harness<'_, App>, domain: &str| {
+            ["example.com", "example.org"].map(|text| window.query_all_by_label(text).count() > 0)
+                == ["example.com", "example.org"].map(|text| text == domain)
+        };
+        until(&mut window, &|app| !app.kept().settings.busy() && !app.kept().settings.unread());
+        assert!(shows(&window, "example.org"), "{:?}", tree_text(&window));
+        let com = window.state().home.site_of("example.com");
+        assert!(window.state().kept[&com].settings.busy(), "example.com is still being read");
+        // The late answer comes while example.org is shown.
+        release.send(()).unwrap();
+        until(&mut window, &|app| !app.kept[&com].settings.busy());
+        assert!(shows(&window, "example.org"), "{:?}", tree_text(&window));
+        // It is there once example.com is shown again, without another load.
+        window.state_mut().show(com.clone());
+        window.run_steps(3);
+        assert!(!window.state().kept[&com].settings.busy());
+        assert!(shows(&window, "example.com"), "{:?}", tree_text(&window));
+        drop(ctx);
+    }
+
+    #[test]
+    fn a_change_finishes_on_its_domain_after_a_switch_and_its_question_names_it() {
+        let mut several = Several::new();
+        several.read_everything();
+        several
+            .app
+            .change_settings(&several.ctx, settings::Action::Save { key: "NOTIFY_FROM", value: "alerts".into() });
+        several.switch("example.org");
+        let asked = several.settle(Answer::Yes);
+        let file = several.env.with_file_name("domains.json");
+        assert_eq!(asked, [format!("Change NOTIFY_FROM for example.com in {}?", file.display())]);
+        let saved = |domain| several.site(domain).config().unwrap().get("NOTIFY_FROM").to_string();
+        assert_eq!((saved("example.com"), saved("example.org")), ("alerts".into(), String::new()));
+        let outcome = |domain: &str| match &several.app.kept[&several.site(domain)].settings.state {
+            Some(State::Loaded(settings)) => settings.outcome.clone(),
+            _ => panic!("the settings of {domain} are not there"),
+        };
+        assert_eq!(outcome("example.com"), Some(Ok(vec!["Updated NOTIFY_FROM (value hidden).".into()])));
+        assert_eq!(outcome("example.org"), None);
+    }
+
+    /// Another program can change the default domain while a change is on screen: what it did stays there.
+    #[test]
+    fn a_new_default_domain_is_shown_at_the_next_load_and_not_before() {
+        let mut several = Several::new();
+        several.read_everything();
+        cmail::domains::set_default(&several.env, "example.org").unwrap();
+        several.save("NOTIFY_FROM", "alerts", Answer::Yes);
+        assert_eq!(several.app.shown.domain(), "example.com");
+        several.app.load_settings(&several.ctx);
+        assert_eq!(several.app.shown.domain(), "example.org");
+    }
+
+    /// The core's questions do not all name a domain. The window has them do so for a domain with a file of its own too.
+    #[test]
+    fn a_question_that_names_no_domain_gets_its_name() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\n");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config.clone().into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        let settings = settings::load(app.shown.clone()).unwrap();
+        app.kept().settings.state = Some(State::Loaded(settings));
+        app.change_settings(&ctx, settings::Action::Save { key: "NOTIFY_FROM", value: "alerts".into() });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.dialog.is_empty() {
+            app.finish_kept(&ctx);
+            assert!(Instant::now() < deadline, "the change never asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let expected = format!("example.com: Change NOTIFY_FROM in {}?", config.display());
+        assert_eq!(app.dialog[0].0.kind, Kind::Confirm(expected));
+    }
+
+    #[test]
+    fn a_change_reads_again_only_the_domain_it_is_for() {
+        let mut several = Several::new();
+        several.read_everything();
+        several.save("NOTIFY_FROM", "alerts", Answer::No);
+        assert_eq!((several.unread(), several.read()), (vec![], vec![]), "a refused change reads nothing");
+        several.save("NOTIFY_FROM", "alerts", Answer::Yes);
+        let unread = ["health", "sending", "send as"].map(|screen| format!("{screen} of example.com"));
+        assert_eq!(several.unread(), unread, "its settings were read with the change");
+        assert_eq!(several.read(), ["example.com"], "the addresses");
+        assert!(several.app.inboxes.unread() && several.app.domains.unread());
+        several.app.load_inboxes(&several.ctx);
+        several.app.load_domains(&several.ctx);
+        several.settle(Answer::No);
+        assert_eq!(several.read(), ["example.com"], "the inboxes and the domains");
+        let Some(State::Loaded(listings)) = &several.app.addresses.state else { panic!("no addresses") };
+        assert_eq!(listings.summary(), "3 addresses in 3 domains, 3 enabled");
+        let Some(State::Loaded(inboxes)) = &several.app.inboxes.state else { panic!("no inboxes") };
+        assert_eq!(inboxes.summary(), "4 inboxes in 2 accounts");
+        let Some(State::Loaded(overview)) = &several.app.domains.state else { panic!("no domains") };
+        assert_eq!(overview.summary(), "3 domains, 0 need attention");
+    }
+
+    #[test]
+    fn a_new_shared_token_reads_every_domain_that_uses_it_again() {
+        let mut several = Several::new();
+        several.read_everything();
+        several.save("CLOUDFLARE_API_TOKEN", "another-token", Answer::Yes);
+        let mut unread = vec![];
+        for domain in ["example.com", "example.org"] {
+            let screens = ["health", "settings", "sending", "send as"].map(|screen| format!("{screen} of {domain}"));
+            unread.extend(screens.into_iter().filter(|screen| screen != "settings of example.com"));
+        }
+        assert_eq!(several.unread(), unread, "example.dev has a token of its own");
+        assert_eq!(several.read(), ["example.com", "example.org"]);
+        // The token of its own is read again for that domain only.
+        several.read_everything();
+        several.switch("example.dev");
+        several.save("CLOUDFLARE_API_TOKEN", "another-dev-token", Answer::Yes);
+        assert_eq!(several.read(), ["example.dev"]);
+    }
+
+    /// The domains are read at the same time, and the inboxes of an account only once.
+    #[test]
+    fn an_account_with_several_domains_is_read_once() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        several.requests.lock().unwrap().clear();
+        several.app.load_inboxes(&several.ctx);
+        several.settle(Answer::No);
+        let requests = several.requests.lock().unwrap();
+        let mut accounts: Vec<&String> = requests.iter().filter(|request| request.contains("/accounts/")).collect();
+        accounts.sort();
+        let read = |account| format!("GET /accounts/{}/email/routing/addresses?per_page=50&page=1", id(account));
+        assert_eq!(accounts, [&read('b'), &read('e')]);
+    }
+
+    /// Enable sending can save a token of the domain's own. Its screen has read the plan again by itself.
+    #[test]
+    fn a_token_that_enable_sending_saves_is_shown_on_the_other_screens() {
+        let mut several = Several::new();
+        several.read_everything();
+        let store = several.env.with_file_name("domains.json");
+        let site = several.site("example.com");
+        let enable = Operation::start(&several.app.workers, &several.ctx, move |run| {
+            let saved = std::fs::read_to_string(&store).unwrap();
+            let own = saved.replacen("\"example.com\": {", "\"example.com\": {\"sending_token\": \"dev\",", 1);
+            assert_ne!(own, saved);
+            std::fs::write(&store, own).unwrap();
+            run.info("synthetic outcome");
+            Ok(sending::plan(run, &site, sending::CHOICES[0].dmarc))
+        });
+        several.app.kept().sending.enable_with(enable);
+        several.settle(Answer::No);
+        let unread = ["health", "settings", "send as"].map(|screen| format!("{screen} of example.com"));
+        assert_eq!(several.unread(), unread);
+        assert_eq!(several.read(), ["example.com"]);
+        assert_eq!(several.app.kept().sending.outcome().map(|lines| lines[0].as_str()), Some("synthetic outcome"));
+    }
+
+    #[test]
+    fn a_changed_address_reads_its_domain_again_and_a_new_inbox_every_domain_of_the_account() {
+        let mut several = Several::new();
+        several.read_everything();
+        let asked = several.forward("example.org", "new@example.net");
+        assert_eq!(asked, ["Change where hello@example.org forwards?"]);
+        assert_eq!(several.read(), ["example.org"]);
+        let unread = ["health", "settings", "sending", "send as"].map(|screen| format!("{screen} of example.org"));
+        assert_eq!(several.unread(), unread, "the change can have saved DEST_EMAIL");
+
+        several.read_everything();
+        let asked = several.forward("example.org", "ghost@example.io");
+        let register = "Register ghost@example.io and send Cloudflare's verification email to it?";
+        assert_eq!(asked, [format!("example.org: {register}")]);
+        assert_eq!(several.read(), ["example.com", "example.org"], "both show the inboxes of the account");
+        assert!(several.unread().iter().all(|screen| screen.ends_with("example.org")), "{:?}", several.unread());
+    }
+
+    #[test]
+    fn a_setup_reads_its_domain_again_and_those_of_the_account_that_miss_its_inbox() {
+        let mut several = Several::new();
+        several.read_everything();
+        setup::tests::finished_setup(&mut several.app.setup, "example.org");
+        several.app.after_setup(&several.ctx);
+        several.app.recheck.stop();
+        several.settle(Answer::No);
+        assert_eq!(several.read(), ["example.org"]);
+        several.read_everything();
+        // Its inbox is one that example.com, in the same account, does not list as verified.
+        let store = several.env.with_file_name("domains.json");
+        let mut saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        saved["domains"]["example.org"]["destination"] = "ghost@example.io".into();
+        std::fs::write(&store, saved.to_string()).unwrap();
+        several.app.after_setup(&several.ctx);
+        several.app.recheck.stop();
+        several.settle(Answer::No);
+        assert_eq!(several.read(), ["example.com", "example.org"]);
+    }
+
+    #[test]
+    fn what_is_typed_for_one_domain_is_not_carried_to_another() {
+        let mut several = Several::new();
+        several.read_everything();
+        several.app.screen = Screen::Settings;
+        let (com, org) = (several.site("example.com"), several.site("example.org"));
+        let Several { app, _directory, _environment, .. } = several;
+        let mut window =
+            theme::harness().build_ui_state(|ui, app: &mut App| app.ui(ui, &mut eframe::Frame::_new_kittest()), app);
+        window.set_size(egui::vec2(1040.0, 1400.0));
+        window.run();
+        let field = |window: &Harness<'_, App>| {
+            let field = window.get_by_label_contains("New value of NOTIFY_FROM");
+            assert_eq!(field.accesskit_node().role(), Role::TextInput);
+            field.accesskit_node().value().unwrap_or_default()
+        };
+        let undo = |window: &mut Harness<'_, App>| {
+            window.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+            window.run();
+        };
+        let type_in = |window: &mut Harness<'_, App>, label: &str, text: &str| {
+            window.get_by_role_and_label(Role::TextInput, label).focus();
+            window.run();
+            window.get_by_role_and_label(Role::TextInput, label).type_text(text);
+            // Past egui's one second without a change, so undo goes back to it.
+            window.run_steps(8);
+        };
+        window.get_by_label("Change NOTIFY_FROM").click();
+        window.run();
+        window
+            .get_by_role_and_label(Role::TextInput, &label_of(&window, "New value of NOTIFY_FROM"))
+            .type_text("for-com");
+        window.run_steps(8);
+        assert_eq!(field(&window), "for-com");
+        // The field of the other domain opens empty, and undo in it brings nothing back.
+        window.state_mut().show(org.clone());
+        window.run();
+        assert_eq!(window.query_all_by_label_contains("New value of").count(), 0, "nothing is being changed there");
+        window.get_by_label("Change NOTIFY_FROM").click();
+        window.run();
+        undo(&mut window);
+        assert_eq!(field(&window), "");
+        window.state_mut().show(com.clone());
+        window.run();
+        assert_eq!(field(&window), "for-com", "it is still there for its own domain");
+
+        window.state_mut().screen = Screen::Sending;
+        window.run();
+        type_in(&mut window, "Subject", " for com");
+        window.state_mut().show(org.clone());
+        window.run();
+        window.get_by_role_and_label(Role::TextInput, "Subject").focus();
+        window.run();
+        undo(&mut window);
+        let subject = |window: &Harness<'_, App>, site| window.state().kept[site].sending.subject().to_string();
+        assert_eq!(
+            (subject(&window, &com), subject(&window, &org)),
+            ("cmail test for com".into(), "cmail test".into())
+        );
+    }
+
+    /// The whole label that starts with `start`.
+    fn label_of(window: &Harness<'_, App>, start: &str) -> String {
+        window.get_by_label_contains(start).accesskit_node().label().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn a_new_domain_in_the_apps_own_file_keeps_the_outcome_on_screen() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\nNOTIFY_FROM=alerts\n");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config.into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        app.kept().settings.state = Some(State::Loaded(settings::load(app.shown.clone()).unwrap()));
+        app.change_settings(&ctx, settings::Action::Save { key: "DOMAIN", value: "example.org".into() });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.kept.values().any(|kept| kept.changing.is_some()) {
+            app.finish_kept(&ctx);
+            if let Some((question, _)) = app.dialog.pop_front() {
+                question.answer(Answer::Yes);
+            }
+            assert!(Instant::now() < deadline, "the change never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.shown.domain(), "example.org");
+        let shown = app.shown.clone();
+        let Some(State::Loaded(settings)) = &app.kept().settings.state else { panic!("the settings are not there") };
+        assert_eq!((&settings.site, settings.changed()), (&shown, true), "a further change is for the new domain");
+    }
+
+    #[test]
+    fn checks_that_ran_online_are_not_shown_for_another_domain_once_offline_is_on() {
+        let mut several = Several::new();
+        several.read_everything();
+        several.app.offline.on = false;
+        several.app.load_health(&several.ctx);
+        assert!(several.app.kept[&several.site("example.org")].health.unread(), "they ran offline");
+        several.settle(Answer::No);
+        let Some(State::Loaded(health)) = &several.app.kept().health.state else { panic!("no checks") };
+        assert!(!health.offline);
     }
 }

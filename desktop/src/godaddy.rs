@@ -457,6 +457,9 @@ esac
         press(&mut window, START);
         window.get_by_label(CHANGED);
         window.state_mut().wizard.prefill("other.example", false);
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
         press(&mut window, START);
         window.get_by_label(&format!("Set up other.example with {}?", config.display()));
     }
