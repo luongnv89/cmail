@@ -47,8 +47,8 @@
   could not be loaded. With all of them selected it is as before. A domain whose token
   cannot list the inboxes of its account now shows those that the token of another domain
   in the account can list; it was not loaded before (#280).
-- In the app, a screen opens at its top when another one, or another domain, was scrolled
-  down before (#280).
+- In the app, a screen, or a domain on it, opens at its top the first time, also when the
+  one shown before was scrolled down. One you go back to is where you left it (#280).
 - The app offers to move v0.8.0 files to `domains.json`, in a banner above every screen.
   **Show the plan** shows what `cmail config migrate` prints and then asks; No changes
   nothing, and Yes writes the same files as the command, the backup included. Then every

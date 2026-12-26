@@ -4734,8 +4734,17 @@ mod tests {
         };
         all(&window);
         requests.lock().unwrap().clear();
+        // Only the scroll area is another one for each domain, so a screen reader stays in the table.
+        let table = |window: &Harness<'_, App>| {
+            let name = format!("Inboxes of {}", account('b'));
+            window.get_by_role_and_label(Role::Table, &name).accesskit_node().id()
+        };
+        let before = table(&window);
         for (domain, _, its) in DOMAINS {
             select(&mut window, Some(domain));
+            if its == 'b' {
+                assert_eq!(table(&window), before, "{domain}");
+            }
             window.get_by_role_and_label(Role::Heading, "Inboxes");
             window.get_by_label("2 inboxes in 1 account");
             assert_eq!(['b', 'e'].map(|id| has(&window, &account(id))), ['b', 'e'].map(|id| id == its), "{domain}");
