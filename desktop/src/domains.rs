@@ -6,10 +6,11 @@
 //! `cmail status`. A domain whose Cloudflare data cannot be read shows why in its own row, and the
 //! others still show. The screen only reads.
 
-use crate::kept::Part;
+use crate::kept::{self, Part};
 use crate::runner::{describe_for, sentence_for, with_hints};
-use crate::site::Home;
+use crate::site::{Home, Site};
 use crate::theme::{toned, Tone};
+use crate::State;
 use cmail::cloudflare::{nonempty_str, Cf};
 use cmail::context::Context;
 use cmail::domains::{Entry, State as Setup};
@@ -136,8 +137,9 @@ pub fn entries(home: &Home) -> Result<Vec<Entry>> {
 impl Part for Row {
     type Screen = Overview;
 
-    fn join(parts: &[&Row]) -> std::result::Result<Overview, String> {
-        Ok(Overview { rows: parts.iter().map(|row| (*row).clone()).collect() })
+    fn join(parts: &[(&Site, Option<&Row>)]) -> State<Overview> {
+        let rows = kept::all(parts).map(|rows| rows.into_iter().cloned().collect());
+        rows.map_or(State::Loading, |rows| State::Loaded(Overview { rows }))
     }
 }
 

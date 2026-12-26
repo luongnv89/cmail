@@ -180,6 +180,15 @@ impl Site {
         &self.domain
     }
 
+    /// How the window names it: by its file while it has no domain name.
+    pub fn name(&self) -> String {
+        if self.domain.is_empty() {
+            self.file().display().to_string()
+        } else {
+            self.domain.clone()
+        }
+    }
+
     /// Whether the settings are in `domains.json`, with the tokens apart in `.env`.
     pub fn is_split(&self) -> bool {
         matches!(self.place, Place::Split { .. })

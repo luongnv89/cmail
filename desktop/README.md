@@ -1,10 +1,12 @@
 # cmail desktop trial
 
 A small [egui](https://github.com/emilk/egui) window, `cmail-app`, with eight screens.
-**Addresses** shows, in one table, what `cmail list` reports for every domain
+**Addresses** shows what `cmail list` reports for every domain
 `cmail domains list` shows: each address, where it forwards and whether it is enabled.
-A domain that cannot be loaded is named below the table with the reason, and the
-others still show. A click on an address opens a dialog that shows
+Each domain has a section with its name as the heading, which shows as soon as that
+domain has loaded. One that cannot be loaded says why in its section, and the others
+still work. With a domain selected in the sidebar, the screen shows only that one, and
+Reload reads only that one again. A click on an address opens a dialog that shows
 every inbox registered in the domain's Cloudflare account, with the one it forwards to
 now picked. Pick another, or type one, and **Forward to this inbox** changes it with the
 settings and token of the address's own domain, as `cmail forward --destination` does.
@@ -16,12 +18,12 @@ that account), with each inbox's state and the addresses that forward to it.
 zone status and its Email Routing, in the words of `cmail status`, and what needs
 attention. A domain that cannot be read says why in its own row, and the others
 still show.
-The **domain selector** in the sidebar, above the screens, is for the screens about one
-domain: Health, Settings, Sending and Send as. It offers All domains and each configured
+The **domain selector** in the sidebar, above the screens, is for Addresses and the
+screens about one domain: Health, Settings, Sending and Send as. It offers All domains and each configured
 one, and reads them from the configuration files, not from Cloudflare. With one domain it
 is only its name. With All domains selected, Settings, Sending and Send as ask for a
-domain and load nothing, and Health checks the default one. Addresses, Inboxes and Domains
-list every domain, whichever is selected.
+domain and load nothing, and Health checks the default one. Addresses shows the selected
+domain or all of them. Inboxes and Domains list every domain, whichever is selected.
 **Health** runs the checks of `cmail doctor` on the selected domain and shows each result
 with its next step; with **Offline** on, it asks nothing of Cloudflare or GoDaddy, as
 `cmail doctor --offline` does. **Settings** shows every setting and changes one with
@@ -272,6 +274,7 @@ it on Linux.
 | Reload is a named button | Same | Yes, `AXButton` | Yes, `button` |
 | The window has a name | Same | Yes, `cmail` | Yes, a `frame` named `cmail` |
 | The domain, or `Addresses` with several domains, is a heading | Same | Yes, role `Heading`, the name AccessKit gives it | Yes, `heading` |
+| With several domains, each one is a heading and has a table of its own (#279) | Same | Not run yet | `heading`, and `table` `Addresses of DOMAIN`. Checked in CI |
 | The domain selector has a name and a value (#277) | Same | Not run yet: `AXPopUpButton` with a title and a value, by AccessKit's source | `combo box` with a name; AT-SPI has no value for it, so the value is its description. Checked in CI |
 | The addresses are a table with rows and columns | Same | Yes, `AXTable` `Addresses` of `AXRow` and `AXCell` | Yes, `table` `Addresses` of `table row`, `column header` and `table cell` |
 | A finished or failed load is announced | The heading and the count or error are polite live regions that keep their place (`cargo test`) | Set; AccessKit turns a change into an announcement | Set; same |
