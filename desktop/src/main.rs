@@ -3964,9 +3964,14 @@ mod tests {
         let mut app = App::new(&egui::Context::default(), env.into(), Workers::default(), None, Outcome::default());
         app.recheck.stop();
         app.screen = Screen::SendAs;
-        let window = app_window(app, egui::vec2(720.0, 420.0));
+        let mut window = app_window(app, egui::vec2(720.0, 420.0));
         let notice = window.get_by_label(send_as::NOTICE).rect();
         assert!(notice.bottom() < 8.0 + 420.0, "the notice is below the window: {notice:?}");
+        // The keyboard brings a button further down into view.
+        window.get_by_role_and_label(Role::Button, "d49.example").focus();
+        window.run_steps(5);
+        let last = window.get_by_role_and_label(Role::Button, "d49.example").rect();
+        assert!(last.bottom() < 8.0 + 420.0, "the focused button is below the window: {last:?}");
     }
 
     #[test]
@@ -3993,6 +3998,26 @@ mod tests {
         std::fs::write(&store, saved).unwrap();
         several.app.refresh();
         assert_eq!(several.app.home.selected(), Some("example.com"));
+    }
+
+    /// As `cmail domains remove` says to do for the domain of the app's own file.
+    #[test]
+    fn no_other_domain_is_selected_when_the_apps_own_file_is_deleted() {
+        let _environment = environment();
+        drop_exported_settings();
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        let directory = TempDir::new();
+        site::tests::private(&directory, "domains/example.net.env", "DOMAIN=example.net\n");
+        site::tests::private(&directory, "domains/example.org.env", "DOMAIN=example.org\n");
+        let config = directory.config("DOMAIN=example.com\n");
+        let mut home = Home::from(config.clone());
+        home.select(Some("example.com".into()));
+        let mut app = App::new(&egui::Context::default(), home, Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        std::fs::remove_file(&config).unwrap();
+        app.refresh();
+        assert_eq!(app.home.selected(), None);
+        assert!(app.asks(Screen::Settings) && app.asks(Screen::Health));
     }
 
     #[test]

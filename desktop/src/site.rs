@@ -128,8 +128,9 @@ impl Home {
         if !site.domain.is_empty() && !was_in_own_file {
             return site.clone();
         }
-        // An import can also have added files beside an app's file that does not exist: the first of them goes on.
-        if own.domain.is_empty() && !config::exists_or_link(&own.settings_path()) {
+        // An import can also have added files beside an app's file that does not exist: the first of them goes on. A
+        // domain whose file is gone has no other name.
+        if site.domain.is_empty() && !config::exists_or_link(&own.settings_path()) {
             if let Some(first) = self.entries().ok().as_ref().and_then(|entries| entries.first()) {
                 return first.into();
             }

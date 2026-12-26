@@ -146,6 +146,9 @@ pub fn ask(
         ui.add_space(theme::GAP);
         for name in &domains.names {
             let button = ui.add(egui::Button::new(name.as_str()).wrap());
+            if button.gained_focus() {
+                button.scroll_to_me(None);
+            }
             if button.clicked() {
                 chosen = Some((name.clone(), button.has_focus()));
             }
