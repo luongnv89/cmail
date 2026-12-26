@@ -87,6 +87,11 @@ impl Recheck {
         self.set_up.insert(domain.to_string());
     }
 
+    #[cfg(test)]
+    pub fn is_due(&self) -> bool {
+        self.next.is_some()
+    }
+
     /// Take the read that ended: its rows, for the Domains screen. Start the next read once it is due. The window
     /// is woken for it, so it runs while nothing else happens on screen.
     pub fn update(&mut self, workers: &Workers, window: &egui::Context, home: &Home) -> Vec<Row> {
