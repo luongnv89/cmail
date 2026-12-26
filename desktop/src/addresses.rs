@@ -355,7 +355,15 @@ pub fn screen(
     refocus: &mut bool,
     panel: &mut Panel,
 ) -> (bool, Option<Change>) {
+    // The row of a closed dialog can be away while its domain loads: it does not take the focus later.
+    let forget = |ui: &egui::Ui, panel: &mut Panel| {
+        if panel.give_back.is_some() && crate::has_gone_on(ui) {
+            panel.give_back = None;
+        }
+    };
+    forget(ui, panel);
     let reload = crate::view(ui, state, selected, refocus, panel);
+    forget(ui, panel);
     (reload, panel.dialog(ui.ctx(), state))
 }
 
@@ -365,6 +373,7 @@ pub(crate) fn run(ctx: &Context<'_>, home: &Home, change: Change) -> Result<Resu
     let Change { domain, address, inbox } = change;
     let site = home.site_of(&domain);
     let cmail = site.program().to_string();
+    // The source names the domain: in the request too, a command to run next would name it twice.
     let request = Request { address, domain: None, action: Action::Destination(inbox), cmail };
     Forward::load(site.source(), request)?.run_in(ctx)?;
     Ok(list::one(ctx, &site))

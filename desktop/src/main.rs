@@ -601,7 +601,7 @@ impl App {
         let kept = self.kept.get(&self.shown);
         match self.screen {
             // The domains that the screen does not show can still be loading.
-            Screen::Addresses => self.addresses.is_reading(self.home.selected()) || self.panel.busy(),
+            Screen::Addresses => self.addresses.is_reading(self.choices.chosen(&self.home)) || self.panel.busy(),
             Screen::Inboxes => self.inboxes.busy(),
             Screen::Domains => self.domains.busy(),
             Screen::Health => kept.is_some_and(|kept| kept.health.busy()),
@@ -620,7 +620,7 @@ impl App {
         let kept = self.kept.get(&self.shown);
         match self.screen {
             // One that another program has added can be selected before the addresses are listed again.
-            Screen::Addresses => self.addresses.unread() || self.addresses.misses(self.home.selected()),
+            Screen::Addresses => self.addresses.unread() || self.addresses.misses(self.choices.chosen(&self.home)),
             Screen::Inboxes => self.inboxes.unread(),
             Screen::Domains => self.domains.unread(),
             Screen::Health => kept.is_none_or(|kept| kept.health.unread()),
@@ -678,7 +678,7 @@ impl App {
         match self.screen {
             Screen::Addresses => {
                 if reload {
-                    match self.home.selected() {
+                    match self.choices.chosen(&self.home) {
                         Some(domain) => self.addresses.forget(&self.home.site_of(domain)),
                         None => self.addresses.clear(),
                     }
@@ -848,7 +848,7 @@ impl eframe::App for App {
                 let kept = self.kept.entry(shown.clone()).or_default();
                 let reload = match screen {
                     Screen::Addresses => {
-                        let (state, selected) = (self.addresses.shown(), self.home.selected());
+                        let (state, selected) = (self.addresses.shown(), self.choices.chosen(&self.home));
                         let (reload, change) = addresses::screen(ui, state, selected, refocus, &mut self.panel);
                         if let Some(change) = change {
                             self.panel.start(&self.workers, ui.ctx(), &self.home, change);
@@ -1433,10 +1433,7 @@ fn screen<T>(
         body(ui, loaded);
     }
     let Some(reload) = reload else {
-        // The user has gone on to another control meanwhile, which keeps the focus.
-        let focused = ui.memory(egui::Memory::focused);
-        let is_drawn = |id| ui.ctx().viewport(|viewport| viewport.this_pass.widgets.get(id).is_some());
-        if focused.is_some_and(is_drawn) || ui.memory(|memory| memory.top_modal_layer().is_some()) {
+        if has_gone_on(ui) || ui.memory(|memory| memory.top_modal_layer().is_some()) {
             *refocus = false;
         }
         return false;
@@ -1448,6 +1445,13 @@ fn screen<T>(
     let clicked = reload.clicked();
     *refocus = clicked && reload.has_focus();
     clicked
+}
+
+/// Whether the user has gone on to another control, so that one which comes back later must not take the focus from it.
+/// The focus stays for a moment on a control that is no longer drawn, which does not count.
+fn has_gone_on(ui: &egui::Ui) -> bool {
+    let is_drawn = |id| ui.ctx().viewport(|viewport| viewport.this_pass.widgets.get(id).is_some());
+    ui.memory(egui::Memory::focused).is_some_and(is_drawn) || ui.input(|input| input.pointer.any_pressed())
 }
 
 /// The 1 px black line under a screen's heading: the one firm line on a page, as on the website.
@@ -1533,28 +1537,32 @@ fn scroll_by_page(ui: &egui::Ui) {
 }
 
 /// Scroll the widget that has just got the keyboard focus into view, if it is in the scroll area `ui` is in: egui does
-/// not. Only once, so the user can scroll away from it, and not when the screen scrolls to something else, such as the
-/// outcome of a change. Call it after the content.
+/// not. Only once, so the user can scroll away from it, and again when the content above it has grown and pushed it out
+/// of view, such as a domain that has loaded. Not when the screen scrolls to something else, such as the outcome of a
+/// change. Call it after the content.
 fn scroll_to_focused(ui: &egui::Ui) {
     if ui.memory(|memory| memory.top_modal_layer().is_some()) {
         return; // the focus is in the dialog
     }
     let focused = ui.memory(egui::Memory::focused);
-    let last = egui::Id::unique("last focused widget");
-    let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(last), focused));
-    let Some(id) = focused.filter(|_| focused != before) else { return };
-    // What is clicked is in view already, and text that moves under a pressed button is selected.
-    if ui.input(|input| input.pointer.any_down()) {
-        return;
-    }
-    let target = ui.ctx().viewport(|viewport| {
-        let pass = &viewport.this_pass;
-        let ((layer, area), (its_layer, place)) = (pass.widgets.order(ui.unique_id())?, pass.widgets.order(id)?);
-        // What the area holds comes after it; what is drawn below the area is not there yet.
-        let is_here = its_layer == layer && place > area && pass.scroll_target.iter().all(Option::is_none);
-        pass.widgets.get(id).filter(|_| is_here).map(|widget| widget.rect)
+    let rect = focused.and_then(|id| {
+        ui.ctx().viewport(|viewport| {
+            let pass = &viewport.this_pass;
+            let ((layer, area), (its_layer, place)) = (pass.widgets.order(ui.unique_id())?, pass.widgets.order(id)?);
+            // What the area holds comes after it; what is drawn below the area is not there yet.
+            pass.widgets.get(id).filter(|_| its_layer == layer && place > area).map(|widget| widget.rect)
+        })
     });
-    if let Some(rect) = target {
+    // Where it is in the content, which scrolling does not change, and whether it is in view.
+    let now = rect.map(|rect| (rect.top() - ui.min_rect().top(), ui.clip_rect().contains_rect(rect)));
+    let last = egui::Id::unique("last focused widget");
+    let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default(last), (focused, now)));
+    let (Some(rect), Some((place, _))) = (rect, now) else { return };
+    let was_pushed = matches!(before.1, Some((old, true)) if (old - place).abs() > 0.5);
+    let is_taken = ui.ctx().viewport(|viewport| viewport.this_pass.scroll_target.iter().any(Option::is_some));
+    // What is clicked is in view already, and text that moves under a pressed button is selected.
+    let is_pressed = ui.input(|input| input.pointer.any_down());
+    if (focused != before.0 || was_pushed) && !is_taken && !is_pressed {
         ui.scroll_to_rect(rect, None);
     }
 }
@@ -1635,9 +1643,11 @@ fn sections(ui: &mut egui::Ui, shown: &list::Shown, panel: &mut addresses::Panel
     let tables: Vec<Vec<AddressRow>> =
         listings.map(|listing| listing.map_or_else(Vec::new, |listing| address_rows(listing, is_one))).collect();
     let columns = Columns::of(ui, tables.iter().flatten());
+    let width = ui.available_width();
     for (section, rows) in shown.sections.iter().zip(tables) {
         // Its ids do not depend on the sections above it, so the keyboard focus stays when one of them has loaded.
         ui.push_id(&section.name, |ui| {
+            ui.set_max_width(width); // a table that is wider than a narrow window does not widen the texts below it
             if !is_one {
                 subheading(ui, &section.name);
             }
@@ -1646,7 +1656,8 @@ fn sections(ui: &mut egui::Ui, shown: &list::Shown, panel: &mut addresses::Panel
                     ui.label(egui::RichText::new("Loading…").color(theme::MUTED));
                 }
                 Some(Err(failure)) => {
-                    ui.label(egui::RichText::new(&failure.hinted).color(theme::DANGER));
+                    let why = format!("Could not load: {}", failure.hinted);
+                    ui.label(egui::RichText::new(why).color(theme::DANGER));
                 }
                 Some(Ok(_)) if is_one => table(ui, "Addresses", rows, &columns, panel),
                 Some(Ok(_)) => table(ui, &format!("Addresses of {}", section.name), rows, &columns, panel),
@@ -2039,8 +2050,13 @@ mod tests {
         assert_eq!(window.query_all_by_role(Role::Heading).count(), 4);
         // A domain that failed says why under its own name, between the two others.
         let top = |text: &str| window.get_by_label(text).rect().top();
-        let order =
-            ["hello@example.com", "broken.example", "DOMAIN is other.example", "example.dev", "hello@example.dev"];
+        let order = [
+            "hello@example.com",
+            "broken.example",
+            "Could not load: DOMAIN is other.example",
+            "example.dev",
+            "hello@example.dev",
+        ];
         assert!(order.map(top).is_sorted(), "{:?}", order.map(top));
         for (domain, catch_all) in [("example.com", ["drop", "disabled"]), ("example.dev", ["", "not configured"])] {
             let name = format!("Addresses of {domain}");
@@ -2054,6 +2070,21 @@ mod tests {
             assert_eq!(row_of(&window, &name), [&name, catch_all[0], catch_all[1]]);
         }
         assert_eq!(window.query_all_by_role(Role::Table).count(), 2);
+    }
+
+    #[test]
+    fn an_error_below_a_table_that_is_too_wide_wraps_in_the_window() {
+        let mut listings = sample_domains();
+        let reason = "Cloudflare refused the token of this domain because it does not have the permissions it needs";
+        listings.sections[1] = list::Section::failed("broken.example", reason);
+        listings.sections[2] = list::Section::failed("other.example", reason);
+        let mut window = window(State::Loaded(listings));
+        window.set_size(egui::vec2(300.0, 1200.0)).run();
+        let table = window.get_by_role_and_label(Role::Table, "Addresses of example.com");
+        assert!(table.get_by_label("Status").rect().right() > 300.0, "the table must not fit");
+        for error in window.get_all_by_label_contains("Could not load: ") {
+            assert!(error.rect().right() <= 300.0, "{:?}", error.rect());
+        }
     }
 
     #[test]
@@ -4743,23 +4774,29 @@ mod tests {
         assert_eq!(DOMAINS.map(|(domain, ..)| target(domain)), [old, new, old]);
     }
 
-    #[test]
-    fn the_sections_that_have_loaded_can_be_used_while_another_one_loads() {
-        let mut several = Several::new();
-        several.settle(Answer::No);
-        let org = several.site("example.org");
-        several.app.addresses.forget(&org);
-        several.app.load(&several.ctx);
-        let (_, load) = several.app.addresses.running.pop().expect("example.org is read again");
+    /// Read the addresses of `domain` again; the load ends once the sender says so.
+    fn read_slowly(app: &mut App, ctx: &egui::Context, domain: &str) -> std::sync::mpsc::Sender<()> {
+        let site = app.home.site_of(domain);
+        app.addresses.forget(&site);
+        app.load(ctx);
+        let (_, load) = app.addresses.running.pop().expect("the domain is read again");
         let (release, wait) = std::sync::mpsc::channel::<()>();
-        let slow = Operation::start(&several.app.workers, &several.ctx, move |_| {
+        let slow = Operation::start(&app.workers, ctx, move |_| {
             wait.recv().unwrap();
             match runner::tests::next(&load) {
                 Message::Done(read, _) => read,
                 Message::Ask(_) => panic!("a load asked something"),
             }
         });
-        several.app.addresses.running.push((org, slow));
+        app.addresses.running.push((site, slow));
+        release
+    }
+
+    #[test]
+    fn the_sections_that_have_loaded_can_be_used_while_another_one_loads() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let release = read_slowly(&mut several.app, &several.ctx, "example.org");
         // Reload was pressed from the keyboard.
         several.app.refocus = true;
         let (mut window, _directory, _environment) = several.window(1040.0);
@@ -4786,6 +4823,144 @@ mod tests {
         assert_eq!(on_screen(&window).len(), 3);
         window.get_by_label("Reload");
         assert!(window.get_by_label("hello@example.dev").is_focused(), "the focus moved when the load ended");
+    }
+
+    #[test]
+    fn a_row_with_the_focus_stays_in_view_when_a_section_above_it_loads() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let release = read_slowly(&mut several.app, &several.ctx, "example.com");
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        window.get_by_label("hello@example.org").focus();
+        window.run_steps(3);
+        // The row is the last one in view.
+        let row = |window: &Harness<'_, App>| window.get_by_label("hello@example.org").rect();
+        let page = row(&window).bottom() + 10.0;
+        window.set_size(egui::vec2(1056.0, page + 24.0 + 8.0));
+        window.run_steps(3);
+        let before = row(&window);
+        release.send(()).unwrap();
+        shown_screen(&mut window);
+        window.run_steps(30); // the scroll is animated
+        assert!(window.get_by_label("hello@example.org").is_focused());
+        assert!(row(&window).bottom() <= page + 4.0, "{before:?} went to {:?}, below {page}", row(&window));
+        let above = window.get_by_label("hello@example.com").rect();
+        assert!(above.bottom() < row(&window).top(), "example.com is above it");
+        // The user can scroll away from it.
+        window.key_press(egui::Key::Home);
+        window.run_steps(30);
+        assert!(row(&window).bottom() > page, "{:?}", row(&window));
+    }
+
+    #[test]
+    fn the_row_of_a_closed_dialog_takes_no_focus_from_another_one_when_it_comes_back() {
+        for goes_on in [true, false] {
+            let mut several = Several::new();
+            several.settle(Answer::No);
+            let ctx = several.ctx.clone();
+            let (mut window, _directory, _environment) = several.window(1040.0);
+            window.get_by_label("hello@example.com").focus();
+            window.run_steps(3);
+            window.key_press(egui::Key::Enter);
+            window.run_steps(3);
+            window.get_by_label("Forward hello@example.com to");
+            // As after a registration, the domain is read again while its dialog is open.
+            let release = read_slowly(window.state_mut(), &ctx, "example.com");
+            window.run_steps(3);
+            window.key_press(egui::Key::Escape);
+            window.run_steps(3);
+            assert_eq!(on_screen(&window), ["example.org", "example.dev"]);
+            if goes_on {
+                window.get_by_label("hello@example.dev").focus();
+                window.run_steps(3);
+            }
+            release.send(()).unwrap();
+            shown_screen(&mut window);
+            let focused = if goes_on { "hello@example.dev" } else { "hello@example.com" };
+            assert!(window.get_by_label(focused).is_focused(), "{focused} must have the focus");
+        }
+    }
+
+    #[test]
+    fn a_load_that_stops_fails_in_its_section_only() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let org = several.site("example.org");
+        several.app.addresses.forget(&org);
+        several.app.load(&several.ctx);
+        let load = &mut several.app.addresses.running[0].1;
+        *load = Operation::start(&several.app.workers, &several.ctx, |_| cmail::error::die("the load stopped"));
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window), ["example.com", "example.dev"]);
+        window.get_by_label("Could not load: the load stopped");
+        window.get_by_label("2 addresses in 2 domains, 2 enabled, 1 domain not loaded");
+        // Reload reads it again.
+        select(&mut window, Some("example.org"));
+        window.get_by_label("example.org: the load stopped");
+        window.get_by_label("Reload").click();
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window), ["example.org"]);
+    }
+
+    /// The selector offers only names that are domains, and the only one is then selected by itself.
+    #[test]
+    fn a_record_without_a_valid_name_has_a_section_beside_the_only_domain() {
+        let mut several = Several::new();
+        let store = several.env.with_file_name("domains.json");
+        let mut saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        let domains = saved["domains"].as_object_mut().unwrap();
+        domains.remove("example.dev");
+        let record = domains.remove("example.org").unwrap();
+        domains.insert("example,org".into(), record);
+        std::fs::write(&store, saved.to_string()).unwrap();
+        several.app.addresses.clear();
+        several.app.load(&several.ctx);
+        assert_eq!(several.app.home.selected(), Some("example.com"));
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        shown_screen(&mut window);
+        assert_eq!(on_screen(&window), ["example.com"]);
+        window.get_by_role_and_label(Role::Heading, "example,org");
+        window.get_by_label("1 address in 1 domain, 1 enabled, 1 domain not loaded");
+    }
+
+    /// Run frames of a --screenshot run until it ends, or for `frames`; what it prints, once it has.
+    fn screenshot_run(several: &mut Several, frames: usize) -> Option<Result<String, String>> {
+        for _ in 0..frames {
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = several.ctx.run_ui(egui::RawInput::default(), |ui| {
+                eframe::App::logic(&mut several.app, ui, &mut frame);
+                eframe::App::ui(&mut several.app, ui, &mut frame);
+            });
+            output.textures_delta.clear();
+            if let Some(callback) = requested_screenshot(&output) {
+                callback.complete(Arc::new(egui::ColorImage::new([8, 8], vec![egui::Color32::WHITE; 64])));
+                return several.app.outcome.lock().unwrap().take();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[test]
+    fn a_screenshot_run_waits_for_every_domain_and_fails_when_none_loaded() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        several.app.screenshot = Some(several._directory.0.join("window.png"));
+        several.app.select(Some("example.com".into()));
+        let release = read_slowly(&mut several.app, &several.ctx.clone(), "example.org");
+        assert_eq!(screenshot_run(&mut several, 20), None, "example.org is still being read");
+        release.send(()).unwrap();
+        let printed = screenshot_run(&mut several, 2000).expect("the run never ended");
+        assert_eq!(printed, Ok("3 addresses in 3 domains, 3 enabled".into()));
+
+        std::fs::write(&several.env, "").unwrap();
+        several.app.addresses.clear();
+        several.app.load(&several.ctx);
+        several.app.select(None);
+        several.app.screenshot = Some(several._directory.0.join("window.png"));
+        let error = screenshot_run(&mut several, 2000).expect("the run never ended").unwrap_err();
+        assert!(DOMAINS.iter().all(|(domain, ..)| error.contains(&format!("{domain}: "))), "{error}");
     }
 
     #[test]

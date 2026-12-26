@@ -234,6 +234,10 @@ impl Part for Read {
             failure.lines = lines;
         }
     }
+
+    fn stopped(error: String) -> Option<Read> {
+        Some(Err(Failure { default: false, hinted: error.clone(), reason: error, lines: Vec::new() }))
+    }
 }
 
 /// Why commands would refuse the settings of a configured domain, if they would.

@@ -59,6 +59,12 @@ impl Domains {
         !self.names.is_empty() && self.only().is_none()
     }
 
+    /// The domain that a screen which can show all of them is about: the one selected in `home`, when there is a
+    /// choice. Without one, the screen also has the record that is not offered because its name is not valid.
+    pub fn chosen<'a>(&self, home: &'a Home) -> Option<&'a str> {
+        home.selected().filter(|_| self.is_choice())
+    }
+
     /// `domain`, as it was given to the app, if it is configured.
     pub fn find(&self, domain: &str) -> Result<String> {
         let name = domain.to_ascii_lowercase();

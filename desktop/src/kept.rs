@@ -119,6 +119,11 @@ pub trait Part: Sized {
 
     /// The lines that the load reported, for a part that shows them.
     fn reported(&mut self, _lines: Vec<String>) {}
+
+    /// The part of a domain whose load stopped with `error`. None when the screen cannot say it for one domain.
+    fn stopped(_error: String) -> Option<Self> {
+        None
+    }
 }
 
 /// The part of each domain, once every one has been read: for a screen that shows them only together.
@@ -184,7 +189,13 @@ impl<T: Part> Every<T> {
                     self.parts.insert(site, part);
                     is_new = true;
                 }
-                Some(Message::Done(Err(error), _)) => broken = Some(describe(&error)),
+                Some(Message::Done(Err(error), _)) => match T::stopped(describe(&error)) {
+                    Some(part) => {
+                        self.parts.insert(site, part);
+                        is_new = true;
+                    }
+                    None => broken = Some(describe(&error)),
+                },
             }
         }
         match broken {
