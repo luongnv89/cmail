@@ -309,7 +309,7 @@ impl App {
     fn load_settings(&mut self, ctx: &egui::Context) {
         let _ = self.look();
         let site = self.shown.clone();
-        let load = Operation::load(&self.workers, ctx, move |_| settings::load(site));
+        let load = Operation::start(&self.workers, ctx, move |_| settings::load(site)); // asks nobody, so it need not wait
         self.kept().settings.start(load);
     }
 
@@ -321,7 +321,7 @@ impl App {
 
     fn load_send_as(&mut self, ctx: &egui::Context) {
         let site = self.look();
-        let load = Operation::load(&self.workers, ctx, move |_| send_as::load(&site?));
+        let load = Operation::start(&self.workers, ctx, move |_| send_as::load(&site?)); // as for the settings
         self.kept().send_as.start(load);
     }
 
@@ -433,8 +433,14 @@ impl App {
     fn forget_inbox(&mut self, account: &str, inbox: &str) {
         let shares = |listing: &Listing| listing.account == account && !listing.has_verified(inbox);
         let parts = self.addresses.parts().iter();
-        let sharing = parts.filter(|(_, part)| part.as_ref().is_ok_and(shares)).map(|(site, _)| site.clone());
-        for site in sharing.collect::<Vec<_>>() {
+        let sharing = parts.filter(|(_, part)| part.as_ref().is_ok_and(shares)).map(|(site, _)| site);
+        // One that is being read can have read the inboxes before the change.
+        let in_account = |site: &&Site| {
+            let saved = site.config().map(|config| config.get("CF_ACCOUNT_ID").to_string()).unwrap_or_default();
+            saved.is_empty() || saved == account
+        };
+        let reading = self.addresses.running.iter().map(|(site, _)| site).filter(in_account);
+        for site in sharing.chain(reading).cloned().collect::<Vec<_>>() {
             self.addresses.forget(&site);
         }
     }
@@ -3618,6 +3624,21 @@ mod tests {
         assert_eq!(asked, [format!("example.org: {register}")]);
         assert_eq!(several.read(), ["example.com", "example.org"], "both show the inboxes of the account");
         assert!(several.unread().iter().all(|screen| screen.ends_with("example.org")), "{:?}", several.unread());
+
+        // example.com is still being read when the inbox is registered: that read can be from before it.
+        let (never, wait) = std::sync::mpsc::channel::<()>();
+        let old = Operation::start(&several.app.workers, &several.ctx, move |_| {
+            let _ = wait.recv();
+            cmail::error::die("the old read was used")
+        });
+        let com = several.site("example.com");
+        several.app.addresses.forget(&com);
+        several.app.addresses.state = Some(State::Loading);
+        several.app.addresses.running.push((com, old));
+        several.forward("example.org", "ghost@example.io");
+        assert_eq!(several.read(), ["example.com", "example.org"]);
+        assert!(matches!(several.app.addresses.state, Some(State::Loaded(_))));
+        drop(never);
     }
 
     /// A change can end while a screen about every domain is still being read for the others.

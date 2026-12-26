@@ -258,8 +258,8 @@ impl<T: Send + 'static> Operation<T> {
         Operation { messages, shared }
     }
 
-    /// [`Operation::start`] for a load, which only reads: at most [`LOADS`] of them run at a time. What the user asked for,
-    /// such as a change, does not wait for them. One that is dropped before its turn reads nothing.
+    /// [`Operation::start`] for a load that asks Cloudflare or another service: at most [`LOADS`] of them run at a time.
+    /// What the user asked for, such as a change, does not wait for them, and neither does reading only files. One that is dropped before its turn reads nothing.
     pub fn load(
         workers: &Workers,
         window: &egui::Context,
@@ -1193,13 +1193,18 @@ pub mod tests {
         let waiting: Vec<usize> = (0..loads.len()).filter(|n| !running.contains(n)).collect();
         let dropped = waiting[0];
         loads[dropped].stop_waiting();
+        let mut ran = running.clone();
         while let Some(n) = running.pop() {
             release[n].send(()).unwrap();
             assert_eq!(done(&loads[n]).0.unwrap(), n);
-            if let Ok(n) = starts.recv_timeout(Duration::from_millis(200)) {
+            if ran.len() < loads.len() - 1 {
+                let n = next();
+                ran.push(n);
                 running.push(n);
             }
         }
+        ran.sort();
+        assert_eq!(ran, (0..loads.len()).filter(|n| *n != dropped).collect::<Vec<_>>(), "every other one ran once");
         assert!(matches!(done(&loads[dropped]).0, Err(Error::Cancelled(_))));
         assert_eq!(*locked(&workers.slots.used), 0);
     }
