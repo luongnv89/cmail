@@ -159,7 +159,7 @@ impl<'a> Shown<'a> {
     fn state(self) -> State<Shown<'a>> {
         match self.sections.as_slice() {
             [] | [Section { read: None, .. }] => State::Loading,
-            [_] => self.failure().map_or_else(|| State::Loaded(self), State::Failed),
+            [_] => self.failure().map_or(State::Loaded(self), State::Failed),
             _ => State::Loaded(self),
         }
     }
