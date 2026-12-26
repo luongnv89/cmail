@@ -511,7 +511,7 @@ pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, home: &Home) -> Option<Actio
     egui::ScrollArea::vertical().id_salt("setup").show(ui, |ui| {
         asked = form(ui, wizard, home, target.as_ref());
         progress(ui, wizard);
-        outcome(ui, wizard);
+        outcome(ui, wizard, home);
         crate::scroll_with_keys(ui);
     });
     asked
@@ -735,8 +735,21 @@ fn app_next(recovery: &Recovery) -> String {
     }
 }
 
+/// [`app_next`] for a stopped setup of `domain`. The Settings screen edits only one domain, so for another one the
+/// advice names the command that changes the setting there.
+fn next_for(home: &Home, domain: &str, recovery: &Recovery) -> String {
+    let (advice, site) = (app_next(recovery), home.site_of(domain));
+    if home.site().is_ok_and(|shown| shown == site) {
+        return advice;
+    }
+    // The setting that the advice is about: a token can be shared, and is then not changed for one domain.
+    let steps = [("Cloudflare API token", "CLOUDFLARE_API_TOKEN"), ("GoDaddy authentication", "GDDY_PAT")];
+    let key = steps.iter().find(|(step, _)| recovery.step.starts_with(step)).map_or("CF_ACCOUNT_ID", |(_, key)| key);
+    advice.replace("on the Settings screen", &format!("with {} config set in a terminal", site.program().for_set(key)))
+}
+
 /// What the last preview or run ended with.
-fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
+fn outcome(ui: &mut egui::Ui, wizard: &Wizard, home: &Home) {
     let Some(outcome) = &wizard.outcome else { return };
     ui.add_space(8.0);
     let said = |ui: &mut egui::Ui, text: &str| {
@@ -774,7 +787,7 @@ fn outcome(ui: &mut egui::Ui, wizard: &Wizard) {
             }
             // A stop the user asked for needs no fix.
             if !matches!(error, Error::Cancelled(_)) {
-                ui.label(app_next(recovery));
+                ui.label(next_for(home, &wizard.started, recovery));
             }
             ui.label(recovery.dns);
             ui.label("To go on, run setup again on this screen: every step that is already done is skipped.");
@@ -1108,6 +1121,41 @@ pub mod tests {
             "startup",
         ] {
             assert_eq!(app_next(&recovery(step)), "Next: library words.", "{step} keeps the library's words");
+        }
+    }
+
+    /// The Settings screen edits only the default domain, so the advice for another one names a command for it.
+    #[test]
+    fn stopped_advice_for_another_domain_does_not_name_the_settings_screen() {
+        let _environment = environment();
+        let recovery = |step: &str| Recovery { step: step.into(), next: "Next: library words.".into(), dns: "" };
+        let (single, beside) = (TempDir::new(), TempDir::new());
+        let file = single.config("DOMAIN=example.com\n");
+        let own = domain_file(&file, "example.org", "DOMAIN=example.org\n");
+        let store = json!({"version": 1, "default": "example.com",
+            "domains": {"example.com": {}, "example.org": {"token": "client"}}});
+        let env = crate::site::tests::split(&beside, "", &store);
+        let named = |path: &Path, rest: &str| {
+            let path = cmail::forward::quoted(&path.display().to_string());
+            format!("with cmail --config {path}{rest} config set in a terminal")
+        };
+        let domain = " --domain example.org";
+        for (home, zone, token, pat) in [
+            (Home::from(file), named(&own, ""), named(&own, ""), named(&own, "")),
+            // example.org has a Cloudflare token of its own, and the shared GoDaddy one.
+            (Home::from(env.clone()), named(&env, domain), named(&env, domain), named(&env, "")),
+        ] {
+            for (step, command) in [
+                ("Configuration", &zone),
+                ("Cloudflare zone: example.org", &zone),
+                ("Cloudflare API token", &token),
+                ("GoDaddy authentication (prod)", &pat),
+            ] {
+                let advice = next_for(&home, "example.org", &recovery(step));
+                assert!(advice.contains(command) && !advice.contains("Settings screen"), "{step}: {advice}");
+                let of_default = next_for(&home, "example.com", &recovery(step));
+                assert_eq!(of_default, app_next(&recovery(step)), "{step}: the default domain is on that screen");
+            }
         }
     }
 
