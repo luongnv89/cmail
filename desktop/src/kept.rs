@@ -271,7 +271,7 @@ impl Stamps {
 
     /// The domains whose settings are not what they were the last time, with those that came and went.
     pub fn renew(&mut self, home: &Home) -> HashSet<Site> {
-        let own = home.site_if_any(); // listed below too, unless it has no domain yet
+        let own = home.own_site_if_any(); // listed below too, unless it has no domain yet
         let mut now = HashMap::from([(own.clone(), self.stamp(&own, None))]);
         now.extend(home.entries().unwrap_or_default().iter().map(|entry| {
             let site = Site::from(entry);

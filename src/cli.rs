@@ -129,6 +129,8 @@ Open the desktop app, cmail-app, installed next to cmail or on PATH. It needs a
 graphical session; the other commands work without one. The app uses only its
 configuration file (--config, else the default file), never exported settings
 such as DOMAIN or CLOUDFLARE_API_TOKEN, and asks before it changes it.
+With --domain it opens with that configured domain selected, else with the only
+one, or with all of them. Another one can be selected in the window.
 With --install-launcher (macOS), create a launcher app in ~/Applications that
 opens cmail and keeps working across brew upgrades.";
 
@@ -690,10 +692,18 @@ pub fn parse(args: Vec<std::ffi::OsString>, stdout: &Mode) -> Parsed {
     if cli.global.config.is_some() && matches!(command, Some(Command::Domains { .. })) {
         return fail("domains works on the default configuration and the files in domains/ beside it, not on --config");
     }
-    if cli.global.domain.is_some()
-        && matches!(command, Some(Command::Domains { .. } | Command::Completion { .. } | Command::App { .. }))
-    {
-        return fail(&format!("{command_path} does not accept --domain"));
+    if cli.global.domain.is_some() {
+        match command {
+            Some(Command::Domains { .. } | Command::Completion { .. }) => {
+                return fail(&format!("{command_path} does not accept --domain"));
+            }
+            Some(Command::App { install_launcher: true }) => {
+                return fail(
+                    "app --install-launcher does not accept --domain: the launcher opens cmail for every domain",
+                );
+            }
+            _ => {}
+        }
     }
     if let Some(Command::Config { command: Some(ConfigCommand::Migrate { .. }) }) = command {
         if cli.global.config.is_some() {

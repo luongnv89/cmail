@@ -19,12 +19,10 @@
   addresses forward elsewhere; `cmail forward` still does.
 - The app's sidebar shows the logo before the name, and below the screens the version
   that is running.
-- The app works with `domains.json`. Health, Settings, Send as and Sending are about its
-  default domain, or the only one, and no longer say that the configuration is
-  incomplete. With several domains and no default, Settings has only the shared tokens
-  and the import to offer, and the other three say how to choose a domain. A change is
-  made for the domain on screen, also when another program has changed the default one
-  since, and the cron command names the domain. On Settings, the question about a token
+- The app works with `domains.json`. Health, Settings, Send as and Sending are about one
+  domain, which the selector below chooses, and no longer say that the configuration is
+  incomplete. A change is made for the domain on screen, also when another program has
+  changed the default one since, and the cron command names the domain. On Settings, the question about a token
   says which domains use it. Setup continues a domain that is in `domains.json`,
   and on a fresh start it creates `.env` and `domains.json`, as `cmail setup` does. A
   problem of a domain that Settings does not edit names the domain beside the file
@@ -36,6 +34,12 @@
   ones that share the account of an inbox that was not verified there. Domains are
   read at the same time, at most four at once. Continue setup in the banner no longer
   keeps the inbox, addresses and token typed for another domain (#276).
+- The app's sidebar has a domain selector above the screens: All domains, or one of
+  them. With one domain it is only its name. The app opens on all of them, on the only
+  one, or on the one given with `--domain`, which `cmail app` and `cmail-app` now take.
+  With all of them selected, Settings, Sending and Send as ask for a domain and load
+  nothing, and Health checks the default one and says so. Addresses, Inboxes and Domains
+  list every domain, whichever is selected (#277).
 
 ## v0.9.0-beta.1 — 2026-12-24
 

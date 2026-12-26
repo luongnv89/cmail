@@ -169,7 +169,7 @@ fn set_token(ctx: &Context<'_>, site: &Site, change: &str, key: &str, value: &st
 /// Import configuration files as `cmail domains import` does with the app's file as the default one, once the
 /// user approves it; then the settings of `site`, the domain on screen, as they are now, with the outcome.
 pub fn import(ctx: &Context<'_>, home: &Home, site: &Site, sources: Vec<PathBuf>) -> Result<Settings> {
-    let imported = copy(ctx, &home.site_if_any(), &sources);
+    let imported = copy(ctx, &home.own_site_if_any(), &sources);
     let outcome = Some(imported.map_err(|error| describe(&error)));
     load(home.after_change(site)).map(|settings| Settings { outcome, import: true, ..settings })
 }

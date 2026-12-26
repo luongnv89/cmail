@@ -543,7 +543,8 @@ impl DomainWords<'_> {
     }
 }
 
-/// A problem of a listed domain, in the words of what can fix it: the Settings screen edits only the default domain.
+/// A problem of a listed domain, in the words of what can fix it: for the default domain the Settings screen, which edits
+/// it once it is selected.
 pub fn sentence_for(entry: &Entry, problem: &Problem) -> String {
     if entry.default {
         problem.sentence(&AppWords)

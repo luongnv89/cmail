@@ -485,7 +485,7 @@ fn run(ctx: &Context<'_>, ui: &Ui, invocation: &Invocation, path: Source, domain
             if *install_launcher {
                 app::install_launcher()
             } else {
-                app::launch(invocation.cli.global.config.as_deref())
+                app::launch(invocation.cli.global.config.as_deref(), invocation.cli.global.domain.as_deref())
             }
         }
         Command::Completion { shell } => {

@@ -169,6 +169,23 @@ esac''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(argv.read_text(), f'2\n--config\n{chosen}\n')
 
+    def test_app_passes_on_a_domain_that_is_given_and_no_other(self):
+        argv = self.app_stub(self.mock)
+        chosen = str(self.directory / 'chosen config.env')
+        env = dict(self.DISPLAYED, DOMAIN='exported.example')
+        for args, passed in ((('app', '--domain', 'example.org'), '2\n--domain\nexample.org\n'),
+                             (('--domain=example.org', '-c', chosen, 'app'),
+                              f'4\n--config\n{chosen}\n--domain\nexample.org\n')):
+            with self.subTest(args=args):
+                result = self.invoke(*args, env=env)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+                self.assertEqual(argv.read_text(), passed)
+        argv.unlink()
+        result = self.invoke('app', '--domain', 'not_a_domain', env=env)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('give --domain a domain name such as example.com, not "not_a_domain"', result.stderr)
+        self.assertFalse(argv.exists())
+
     def test_app_prefers_the_cmail_app_beside_cmail(self):
         install = self.copied_cmail()
         beside, on_path = self.app_stub(install), self.directory / 'app-argv-path'
@@ -234,9 +251,10 @@ esac''')
         result = self.invoke('app', env={'DISPLAY': '', 'WAYLAND_DISPLAY': 'wayland-0'})
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_app_refuses_domain_and_json(self):
+    def test_app_refuses_json_and_a_domain_for_the_launcher(self):
         argv = self.app_stub(self.mock)
-        for args, env, message in ((('app', '--domain', 'example.org'), {}, 'app does not accept --domain'),
+        for args, env, message in ((('app', '--install-launcher', '--domain', 'example.org'), {},
+                                    'app --install-launcher does not accept --domain'),
                                    (('app', '--format', 'json'), {}, 'JSON is available for'),
                                    (('app',), {'CMAIL_FORMAT': 'json'}, 'JSON is available for')):
             with self.subTest(args=args, env=env):

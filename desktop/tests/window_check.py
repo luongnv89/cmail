@@ -16,7 +16,11 @@ and an empty HOME, so no real config, token or network is involved:
      session bus: xvfb-run -a dbus-run-session -- python3 desktop/tests/window_check.py
      The tree must also name the window and hold the domain as a heading and the
      addresses as a table, and say which tokens the file sets, never their values.
-  3. Both again when Cloudflare refuses the request with an error that repeats
+  3. With a second domain: the tree has the domain selector with its name and
+     value, which is all of them, or the domain given with --domain. A screenshot
+     of a screen about one domain is taken with and without one, and a domain that
+     is not configured opens no window.
+  4. Both again when Cloudflare refuses the request with an error that repeats
      the token: the window shows the error without it.
 Options: --screenshot FILE and --tree FILE keep the results.
 """
@@ -55,6 +59,9 @@ DUMP = ['swift', str(HERE / 'ax_tree.swift')] if sys.platform == 'darwin' else \
 STRUCTURE = ("AXWindow 'cmail'", "Heading 'example.com'", "AXTable 'Addresses'", 'AXRow', 'AXCell') \
     if sys.platform == 'darwin' else \
     ("frame 'cmail'", "heading 'example.com'", "table 'Addresses'", 'table row', 'column header', 'table cell')
+
+# The domain selector, by its role, name and value.
+SELECTOR = "AXPopUpButton 'Domain' {!r}" if sys.platform == 'darwin' else "combo box 'Domain' {!r}"
 
 
 def fixtures():
@@ -155,6 +162,28 @@ def main():
         print('PASS the window is named, the domain is a heading and the addresses are a table')
         print('PASS the tree says which tokens are set')
 
+        check(not any('Domain' in line for line in tree.splitlines() if 'AXPopUpButton' in line or 'combo box' in line),
+              'one domain needs no selector')
+        other = tmp / 'domains' / 'example.org.env'
+        other.parent.mkdir()
+        other.write_text(f'DOMAIN=example.org\nCLOUDFLARE_API_TOKEN={TOKEN}\n')
+        other.chmod(0o600)
+        several_outputs = []
+        for given, value in (((), 'All domains'), (('--domain', 'example.org'), 'example.org')):
+            several, several_printed = read_tree([*command, *given], env, [SELECTOR.format(value)])
+            selected = subprocess.run([*command, *given, '--screenshot', str(png), '--screen', 'settings'], env=env,
+                                  text=True, capture_output=True, timeout=60)
+            check(selected.returncode == 0, f'--screen settings exited {selected.returncode}: {selected.stderr}')
+            several_outputs += [several, several_printed, selected.stdout, selected.stderr]
+        print('PASS the domain selector has a name and a value, and --domain sets it')
+        unknown = subprocess.run([*command, '--domain', 'example.net'], env=headless, text=True, capture_output=True,
+                                 timeout=10)
+        check(unknown.returncode == 3 and 'example.net is not one of the configured domains' in unknown.stderr,
+              f'an unknown domain exited {unknown.returncode}: {unknown.stderr!r}')
+        several_outputs += [unknown.stdout, unknown.stderr]
+        print('PASS a domain that is not configured opens no window')
+        other.unlink()
+
         refused = {'_status': 403, 'success': False, 'errors': [{'code': 10000, 'message': f'denied {TOKEN}'}]}
         (tmp / 'responses.json').write_text(json.dumps({'/zones?name=example.com': refused}))
         failed = screenshot()
@@ -162,7 +191,7 @@ def main():
         failed_tree, failed_printed = read_tree(command, env, ["'Could not load addresses'", 'denied [redacted]'])
         print('PASS a refused request is shown in the window')
 
-        everything = [shot.stdout, shot.stderr, tree, printed, failed.stdout, failed.stderr, failed_tree, failed_printed]
+        everything = [*several_outputs, shot.stdout, shot.stderr, tree, printed, failed.stdout, failed.stderr, failed_tree, failed_printed]
         check(TOKEN not in ''.join(everything), 'the token leaked')
         check(EXPORTED['CLOUDFLARE_API_TOKEN'] not in ''.join(everything), 'the exported token was used')
         check(all(line.startswith('GET ') for line in calls.read_text().splitlines()), 'the window sent a write')

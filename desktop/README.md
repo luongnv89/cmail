@@ -16,7 +16,13 @@ that account), with each inbox's state and the addresses that forward to it.
 zone status and its Email Routing, in the words of `cmail status`, and what needs
 attention. A domain that cannot be read says why in its own row, and the others
 still show.
-**Health** runs the checks of `cmail doctor` on your config and shows each result
+The **domain selector** in the sidebar, above the screens, is for the screens about one
+domain: Health, Settings, Sending and Send as. It offers All domains and each configured
+one, and reads them from the configuration files, not from Cloudflare. With one domain it
+is only its name. With All domains selected, Settings, Sending and Send as ask for a
+domain and load nothing, and Health checks the default one. Addresses, Inboxes and Domains
+list every domain, whichever is selected.
+**Health** runs the checks of `cmail doctor` on the selected domain and shows each result
 with its next step; with **Offline** on, it asks nothing of Cloudflare or GoDaddy, as
 `cmail doctor --offline` does. **Settings** shows every setting and changes one with
 the checks of `cmail config set`. A token shows only as set or not set: **Replace**
@@ -94,7 +100,9 @@ Addresses screen writes only after you answer yes, and the Settings screen chang
 file only after you answer Yes. The Sending screen reads public DNS for the
 domain's `_dmarc` record, onboards it only after you answer yes, and sends a test
 message when you press its button. Add
-`--config FILE` for another file. `cmail-app --version` prints the same version
+`--config FILE` for another file, and `--domain DOMAIN` to open with that configured
+domain selected; without it the app opens on the only one, or on all of them. A domain
+that is not configured opens no window (exit 3). `cmail-app --version` prints the same version
 as `cmail --version` and opens no window. With `cmail-app` installed next to
 `cmail` or on `PATH`, `cmail app` opens it too.
 
@@ -206,7 +214,8 @@ against the loopback Cloudflare fixture with a temporary config, an empty `HOME`
 and other values exported for `DOMAIN`, `CLOUDFLARE_API_TOKEN`, `CMAIL_CONFIG`
 and `ENV_FILE`. It checks that the window opens,
 loads, saves a picture of itself and exits, then reads the operating system's
-accessibility tree while the window is open. `--screenshot FILE` and
+accessibility tree while the window is open. With a second domain it also checks the
+domain selector's name and value, and `--domain`. `--screenshot FILE` and
 `--tree FILE` keep the results. `cmail-app --screenshot FILE --screen NAME` saves
 another screen in the same way (`addresses`, `inboxes`, `domains`, `health`,
 `settings`, `setup`, `sending` or `send-as`), to look at each one. On macOS the terminal needs the Accessibility
@@ -240,6 +249,7 @@ it on Linux.
 | Reload is a named button | Same | Yes, `AXButton` | Yes, `button` |
 | The window has a name | Same | Yes, `cmail` | Yes, a `frame` named `cmail` |
 | The domain, or `Addresses` with several domains, is a heading | Same | Yes, role `Heading`, the name AccessKit gives it | Yes, `heading` |
+| The domain selector has a name and a value (#277) | Same | Not run yet: `AXPopUpButton` with a title and a value, by AccessKit's source | `combo box` with a name; AT-SPI has no value for it, so the value is its description. Checked in CI |
 | The addresses are a table with rows and columns | Same | Yes, `AXTable` `Addresses` of `AXRow` and `AXCell` | Yes, `table` `Addresses` of `table row`, `column header` and `table cell` |
 | A finished or failed load is announced | The heading and the count or error are polite live regions that keep their place (`cargo test`) | Set; AccessKit turns a change into an announcement | Set; same |
 | VoiceOver or Orca reads the window well | A person listening | **Not verified** | **Not verified** |
@@ -251,7 +261,9 @@ window for the app while the window is off screen.
 What this means for the decision on egui (#76): `egui::Grid`, used here, adds no
 table information, so the window adds the table, row and cell roles and the
 heading, live regions and window name itself (#106). A full app would do the
-same. Reload and each address are keyboard stops: Space or Return on an address opens
+same. The domain selector is the first keyboard stop: Space or Return opens it, Up and Down
+move through the domains, Return selects one and Escape closes it, and the selector gets
+the focus back. Reload and each address are keyboard stops: Space or Return on an address opens
 its dialog, and the address gets the focus back when the dialog closes. Reload keeps the focus through a reload started from the keyboard. Page Up, Page Down, Home and
 End scroll the list; Left and Right scroll it sideways when the window is too
 narrow or zoomed in for every column, except while a field is being typed in.
