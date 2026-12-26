@@ -146,7 +146,7 @@ pub fn ask(
     let mut chosen = None;
     crate::headline(ui, heading, ASK);
     crate::rule(ui);
-    crate::page(ui, |ui| {
+    crate::page(ui, heading, |ui| {
         above(ui);
         ui.label(
             "This screen is about one domain. Choose it here, or in the Domain list above the screens on the left:",

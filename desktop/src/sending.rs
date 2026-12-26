@@ -449,7 +449,7 @@ impl Page {
             words,
             |plan| (heading(plan), summary(plan)),
             |ui, plan| {
-                crate::page(ui, |ui| {
+                crate::page(ui, "sending", |ui| {
                     let mut form = Form {
                         choice,
                         planned: *planned,

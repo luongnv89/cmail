@@ -621,7 +621,7 @@ impl App {
         match self.screen {
             // One that another program has added can be selected before the addresses are listed again.
             Screen::Addresses => self.addresses.unread() || self.addresses.misses(self.choices.chosen(&self.home)),
-            Screen::Inboxes => self.inboxes.unread(),
+            Screen::Inboxes => self.inboxes.unread() || self.inboxes.misses(self.choices.chosen(&self.home)),
             Screen::Domains => self.domains.unread(),
             Screen::Health => kept.is_none_or(|kept| kept.health.unread()),
             Screen::Settings => kept.is_none_or(|kept| kept.settings.unread()),
@@ -687,7 +687,12 @@ impl App {
             }
             Screen::Inboxes => {
                 if reload {
-                    self.inboxes.clear();
+                    match self.choices.chosen(&self.home).map(|domain| self.home.site_of(domain)) {
+                        Some(site) => inboxes::sharing(self.inboxes.parts(), &site)
+                            .iter()
+                            .for_each(|site| self.inboxes.forget(site)),
+                        None => self.inboxes.clear(),
+                    }
                 }
                 self.load_inboxes(ctx);
             }
@@ -855,7 +860,7 @@ impl eframe::App for App {
                         }
                         reload
                     }
-                    Screen::Inboxes => inboxes_view(ui, self.inboxes.shown(), refocus),
+                    Screen::Inboxes => inboxes_view(ui, self.inboxes.shown(), self.choices.chosen(&self.home), refocus),
                     Screen::Domains => domains_view(ui, self.domains.shown(), refocus),
                     Screen::Setup => {
                         if let Some(action) = setup::view(ui, &mut self.setup, &self.home) {
@@ -1230,7 +1235,7 @@ fn view(
         words,
         |shown| (shown.title(), shown.summary()),
         |ui, shown| {
-            page(ui, |ui| {
+            page(ui, ("addresses", selected), |ui| {
                 let mut listings = shown.listings().peekable();
                 if listings.peek().is_some() {
                     let hint = if listings.any(|listing| !listing.addresses.is_empty()) {
@@ -1248,19 +1253,20 @@ fn view(
     )
 }
 
-/// Draw the Inboxes screen; true when the user asked to reload.
-fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, refocus: &mut bool) -> bool {
+/// Draw the Inboxes screen for the domain `selected` in the sidebar, or for all of them; true when the user asked to
+/// reload.
+fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, selected: Option<&str>, refocus: &mut bool) -> bool {
     let words = Words { loading: ("Inboxes", "Loading inboxes…"), failed: "Could not load inboxes" };
     screen(
         ui,
-        state,
+        &inboxes::shown(state, selected),
         false,
         refocus,
         words,
         |loaded| ("Inboxes".into(), loaded.summary()),
         |ui, loaded| {
-            page(ui, |ui| {
-                inboxes::view(ui, loaded);
+            page(ui, ("inboxes", selected), |ui| {
+                inboxes::view(ui, loaded, selected);
                 scroll_with_keys(ui);
             });
         },
@@ -1286,7 +1292,7 @@ fn health_view(
         words,
         |loaded| ("Health".into(), loaded.summary()),
         |ui, loaded| {
-            page(ui, |ui| {
+            page(ui, "health", |ui| {
                 if let Some(default) = default {
                     ui.label(format!(
                         "These checks are for {default}, the default domain. To check another one, choose it in the \
@@ -1318,7 +1324,7 @@ fn settings_view(
         words,
         |loaded| ("Settings".into(), loaded.summary()),
         |ui, loaded| {
-            page(ui, |ui| {
+            page(ui, "settings", |ui| {
                 change = settings::view(ui, loaded, form);
                 // The keys move the text cursor while a field is being typed in.
                 if !ui.ctx().egui_wants_keyboard_input() {
@@ -1348,7 +1354,7 @@ fn send_as_view(
         words,
         |loaded| ("Send as".into(), send_as::summary(loaded)),
         |ui, loaded| {
-            page(ui, |ui| {
+            page(ui, "send as", |ui| {
                 send_as_notice(ui);
                 send_as::view(ui, loaded, ticks);
                 scroll_with_keys(ui);
@@ -1377,7 +1383,7 @@ fn domains_view(ui: &mut egui::Ui, state: &State<Overview>, refocus: &mut bool) 
         words,
         |loaded| ("Domains".into(), loaded.summary()),
         |ui, loaded| {
-            page(ui, |ui| {
+            page(ui, "domains", |ui| {
                 domains::view(ui, loaded);
                 scroll_with_keys(ui);
             });
@@ -1485,14 +1491,17 @@ fn headline_in(ui: &mut egui::Ui, heading: &str, status: &str, tone: egui::Color
 }
 
 /// Draw a screen's content in a scroll area, and return where the area is. It takes the width of the screen also when the content is
-/// narrower, so its scrollbar is at the right edge and not on the content.
-fn page(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
+/// narrower, so its scrollbar is at the right edge and not on the content. Each page that `shows` something else opens
+/// at its top and keeps its own place. Only the area depends on that: the ids in it stay as they are, and so does the
+/// keyboard focus.
+fn page(ui: &mut egui::Ui, shows: impl egui::AsIdSalt, content: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
     // The area cuts off what is drawn outside it, such as the ring of a focused field: it starts a little
     // before the content, which stays in line with the heading, and ends a little after it.
     const REACH: i8 = 4;
     let screen = ui.available_rect_before_wrap();
     let room = screen.with_min_x(screen.left() - f32::from(REACH));
-    let area = egui::ScrollArea::both().auto_shrink([false, true]).content_margin(egui::Margin::symmetric(REACH, 0));
+    let area = egui::ScrollArea::both().id_salt(shows).auto_shrink([false, true]);
+    let area = area.content_margin(egui::Margin::symmetric(REACH, 0));
     // Not a scope: that would widen the screen, and move what is drawn below the area out of line.
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
     let content = |ui: &mut egui::Ui| {
@@ -2106,10 +2115,14 @@ mod tests {
     }
 
     fn sample_inboxes() -> Inboxes {
+        let user = |name: &&str| {
+            let domain = name.split(['@', ' ']).nth(1).unwrap().into();
+            inboxes::User { domain, name: name.to_string() }
+        };
         let inbox = |email: &str, state, used_by: &[&str]| inboxes::Inbox {
             email: email.into(),
             state,
-            used_by: used_by.iter().map(|address| address.to_string()).collect(),
+            used_by: used_by.iter().map(user).collect(),
         };
         let account = |id: &str, name: &str, domains: &[&str], inboxes| inboxes::Account {
             id: id.into(),
@@ -2143,7 +2156,7 @@ mod tests {
     #[test]
     fn the_inboxes_screen_groups_inboxes_by_account_with_their_state_and_users() {
         let mut window = crate::theme::harness().build_ui(move |ui| {
-            inboxes_view(ui, &State::Loaded(sample_inboxes()), &mut false);
+            inboxes_view(ui, &State::Loaded(sample_inboxes()), None, &mut false);
         });
         window.run();
         for text in [
@@ -2187,7 +2200,7 @@ mod tests {
             (State::Failed("no network".into()), "Could not load inboxes", "no network"),
         ] {
             let mut window = crate::theme::harness().build_ui(move |ui| {
-                inboxes_view(ui, &state, &mut false);
+                inboxes_view(ui, &state, None, &mut false);
             });
             window.run();
             assert_eq!(window.get_by_label(heading).accesskit_node().role(), Role::Heading);
@@ -2373,7 +2386,7 @@ mod tests {
         let mut window = theme::harness().build_ui_state(
             |ui, (room, area): &mut (egui::Rect, egui::Rect)| {
                 *room = ui.available_rect_before_wrap();
-                *area = page(ui, |ui| {
+                *area = page(ui, "test", |ui| {
                     ui.label("short");
                 });
                 ui.label("below");
@@ -2399,7 +2412,7 @@ mod tests {
         let mut inboxes = sample_inboxes();
         inboxes.accounts[0].inboxes[0].email = long.into();
         let mut addresses = window(State::Loaded(listing.into()));
-        let mut inboxes = theme::harness().build_ui(move |ui| inboxes::view(ui, &inboxes));
+        let mut inboxes = theme::harness().build_ui(move |ui| inboxes::view(ui, &inboxes, None));
         for (window, last, texts) in [
             (&mut addresses, "Status", ["enabled", "disabled"]),
             (&mut inboxes, "Used by", ["hello@example.com, team@example.org", "no address"]),
@@ -3283,7 +3296,7 @@ mod tests {
         // The Inboxes screen was opened earlier and shows the old forwarding.
         let Some(State::Loaded(before)) = &app.inboxes.state else { panic!("the inboxes did not load") };
         let owner = before.accounts[0].inboxes.iter().find(|inbox| inbox.email == "owner@example.net").unwrap();
-        assert_eq!(owner.used_by, ["hello@example.com"]);
+        assert_eq!(owner.users().as_deref(), Some("hello@example.com"));
         // Change where hello@example.com forwards, from the Addresses panel.
         app.panel.start(
             &app.workers,
@@ -3302,7 +3315,7 @@ mod tests {
         settle_inboxes(&mut app);
         let Some(State::Loaded(after)) = &app.inboxes.state else { panic!("the inboxes did not load") };
         let new = after.accounts[0].inboxes.iter().find(|inbox| inbox.email == "new@example.net").unwrap();
-        assert_eq!(new.used_by, ["hello@example.com"], "the Inboxes screen shows the new forwarding");
+        assert_eq!(new.users().as_deref(), Some("hello@example.com"), "the Inboxes screen shows the new forwarding");
     }
 
     #[test]
@@ -4697,6 +4710,97 @@ mod tests {
         assert_eq!(on_screen(&window), every);
     }
 
+    /// The Inboxes screen of `several`, once it has loaded.
+    fn inboxes_window(mut several: Several) -> (Harness<'static, App>, TempDir, Environment) {
+        several.settle(Answer::No);
+        several.app.screen = Screen::Inboxes;
+        let (mut window, directory, environment) = several.window(1040.0);
+        shown_screen(&mut window);
+        (window, directory, environment)
+    }
+
+    #[test]
+    fn the_inboxes_screen_follows_the_selector() {
+        let several = Several::new();
+        let requests = Arc::clone(&several.requests);
+        let (mut window, _directory, _environment) = inboxes_window(several);
+        let account = |id: char| format!("Cloudflare account {}", self::id(id));
+        let has = |window: &Harness<'_, App>, text: &str| window.query_all_by_label(text).count() > 0;
+        let all = |window: &Harness<'_, App>| {
+            window.get_by_label("4 inboxes in 2 accounts");
+            assert!(has(window, &account('b')) && has(window, &account('e')));
+            assert_eq!(row_of(window, "hello@example.com, hello@example.org")[0], "owner@example.net");
+            assert_eq!(window.query_all_by_label("no address").count(), 2);
+        };
+        all(&window);
+        requests.lock().unwrap().clear();
+        // Only the scroll area is another one for each domain, so a screen reader stays in the table.
+        let table = |window: &Harness<'_, App>| {
+            let name = format!("Inboxes of {}", account('b'));
+            window.get_by_role_and_label(Role::Table, &name).accesskit_node().id()
+        };
+        let before = table(&window);
+        for (domain, _, its) in DOMAINS {
+            select(&mut window, Some(domain));
+            if its == 'b' {
+                assert_eq!(table(&window), before, "{domain}");
+            }
+            window.get_by_role_and_label(Role::Heading, "Inboxes");
+            window.get_by_label("2 inboxes in 1 account");
+            assert_eq!(['b', 'e'].map(|id| has(&window, &account(id))), ['b', 'e'].map(|id| id == its), "{domain}");
+            assert_eq!(row_of(&window, "owner@example.net")[2], format!("hello@{domain}"));
+            assert_eq!(row_of(&window, "new@example.net")[2], format!("no address of {domain}"));
+        }
+        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new(), "each one had been read");
+        // Reload is for the account on screen: any of its tokens can be the one that lists the inboxes.
+        for (domain, read) in
+            [("example.dev", vec!["example.dev"]), ("example.org", vec!["example.com", "example.org"])]
+        {
+            select(&mut window, Some(domain));
+            window.get_by_label("Reload").click();
+            window.step();
+            shown_screen(&mut window);
+            window.get_by_label("2 inboxes in 1 account");
+            assert_eq!(zones_read(&std::mem::take(&mut *requests.lock().unwrap())), read);
+        }
+        select(&mut window, None);
+        all(&window);
+    }
+
+    #[test]
+    fn a_selected_domain_without_inboxes_to_show_says_why() {
+        let several = Several::new();
+        let tokens = std::fs::read_to_string(&several.env).unwrap();
+        std::fs::write(&several.env, tokens.replace("CLOUDFLARE_API_TOKEN__DEV=dev-token\n", "")).unwrap();
+        let (env, requests) = (several.env.clone(), Arc::clone(&several.requests));
+        let (mut window, _directory, _environment) = inboxes_window(several);
+        window.get_by_label("2 inboxes in 1 account, 1 domain not loaded");
+        select(&mut window, Some("example.dev"));
+        window.get_by_role_and_label(Role::Heading, "Could not load inboxes");
+        window.get_by_label_contains("CLOUDFLARE_API_TOKEN__DEV");
+        window.get_by_label("Reload");
+        select(&mut window, Some("example.com"));
+        window.get_by_label("2 inboxes in 1 account");
+        assert_eq!(
+            window.query_all_by_label_contains("CLOUDFLARE_API_TOKEN__DEV").count(),
+            0,
+            "it is another domain's"
+        );
+
+        // One that another program has added is read once it is selected.
+        let store = env.with_file_name("domains.json");
+        let mut saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        saved["domains"]["example.net"] = json!({"destination": "owner@example.net", "zone_id": id('f')});
+        std::fs::write(&store, saved.to_string()).unwrap();
+        window.state_mut().refresh(); // as another screen does when it loads
+        requests.lock().unwrap().clear();
+        select(&mut window, Some("example.net"));
+        shown_screen(&mut window);
+        window.get_by_role_and_label(Role::Heading, "Could not load inboxes"); // it has no zone here
+        window.get_by_label_contains("example.net: ");
+        assert_eq!(zones_read(&requests.lock().unwrap()), Vec::<&str>::new(), "the others are as they were");
+    }
+
     #[test]
     fn a_domain_that_fails_says_why_in_its_section_and_the_others_still_work() {
         let mut several = Several::new();
@@ -4724,6 +4828,58 @@ mod tests {
         window.get_by_label_contains("CLOUDFLARE_API_TOKEN__DEV");
         window.get_by_label("Reload");
         assert_eq!(on_screen(&window), Vec::<&str>::new());
+    }
+
+    /// The page once kept its place when another domain was selected or another screen shown, so a long list opened
+    /// partway down.
+    #[test]
+    fn a_domain_and_a_screen_open_at_the_top_and_keep_the_focus_and_their_own_place() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        for domain in ["example.com", "example.org"] {
+            let site = several.site(domain);
+            let mut listing = several.app.addresses.parts()[&site].clone().unwrap();
+            let row = |n| list::Row { address: format!("a{n}@{domain}"), target: "drop".into(), enabled: true };
+            listing.rows.extend((0..60).map(row));
+            several.app.addresses.put(site, Ok(listing));
+        }
+        several.app.load(&several.ctx);
+        several.app.load_inboxes(&several.ctx);
+        several.settle(Answer::No);
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        window.set_size(egui::vec2(1056.0, 420.0));
+        window.run_steps(3);
+        let top = |window: &Harness<'_, App>, label: &str| window.get_by_label(label).rect().top();
+        select(&mut window, Some("example.org"));
+        let start = top(&window, "hello@example.org");
+        select(&mut window, Some("example.com"));
+        assert_eq!(top(&window, "hello@example.com"), start);
+        // The selector is not in the page, so it keeps the keyboard focus.
+        window.get_by_role_and_label(Role::ComboBox, selector::NAME).focus();
+        window.run_steps(3);
+        let ids = |window: &Harness<'_, App>| {
+            let heading = window.get_by_role_and_label(Role::Heading, window.state().home.selected().unwrap());
+            let status = window.get_by_label("61 addresses, 61 enabled");
+            [heading, status, window.get_by_label("Reload")].map(|node| node.accesskit_node().id())
+        };
+        let before = ids(&window);
+        window.key_press(egui::Key::End);
+        window.run_steps(3);
+        let end = top(&window, "hello@example.com");
+        assert!(end < start - 1000.0, "End did not scroll: {end}");
+
+        select(&mut window, Some("example.org"));
+        assert_eq!(top(&window, "hello@example.org"), start, "it opens partway down");
+        assert!(window.get_by_role_and_label(Role::ComboBox, selector::NAME).is_focused());
+        assert_eq!(ids(&window), before, "a screen reader would take them for new ones");
+        select(&mut window, Some("example.com"));
+        assert_eq!(top(&window, "hello@example.com"), end, "it was left there");
+
+        window.state_mut().screen = Screen::Inboxes;
+        window.set_size(egui::vec2(1056.0, 160.0)); // the inboxes do not fit
+        window.run_steps(3);
+        let (reload, first) = (window.get_by_label("Reload"), window.get_by_label_contains("Cloudflare keeps inboxes"));
+        assert!(first.rect().top() > reload.rect().bottom(), "the inboxes open partway down: {:?}", first.rect());
     }
 
     /// Forward `address` to the listed `inbox` in the window, and answer yes.
