@@ -4304,6 +4304,48 @@ mod tests {
         assert!(settings.changed() && settings.import && settings.site.domain() == "example.net");
     }
 
+    /// Without a file of its own the app starts with no domain. An import adds files beside it, and not that file.
+    #[test]
+    fn the_outcome_of_a_first_import_without_an_app_file_stays_on_screen() {
+        let _environment = environment();
+        drop_exported_settings();
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        for names in [&["example.org"][..], &["example.org", "example.net"]] {
+            let directory = TempDir::new();
+            let private = |name: &&str| {
+                site::tests::private(
+                    &directory,
+                    &format!("{name}.old"),
+                    &format!("DOMAIN={name}\nNOTIFY_FROM=alerts\n"),
+                )
+            };
+            let sources = names.iter().map(private).collect();
+            let config = directory.0.join("cmail.env");
+            let ctx = egui::Context::default();
+            let mut app = App::new(&ctx, config.clone().into(), Workers::default(), None, Outcome::default());
+            app.recheck.stop();
+            app.kept().settings.state = Some(State::Loaded(settings::load(app.shown.clone()).unwrap()));
+            app.change_settings(&ctx, settings::Action::Import(sources));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.kept.values().any(|kept| kept.changing.is_some()) {
+                app.finish_kept(&ctx);
+                if let Some((question, _)) = app.dialog.pop_front() {
+                    question.answer(Answer::Yes);
+                }
+                assert!(Instant::now() < deadline, "the import never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!config.exists());
+            let first = names.iter().min().unwrap(); // the files are listed by name
+            assert_eq!(app.home.selected(), Some(*first));
+            app.screen = Screen::Settings;
+            assert!(!app.asks(Screen::Settings) && !app.unread(), "nothing replaces the outcome");
+            let Some(State::Loaded(settings)) = &app.kept().settings.state else { panic!("no settings") };
+            assert!(settings.changed() && settings.import && settings.site.domain() == *first);
+            assert!(settings.rows.iter().any(|row| row.key == "NOTIFY_FROM" && row.shown == "alerts"));
+        }
+    }
+
     /// The table loads other domains again after the change, and the dialog over it must not offer the old inbox.
     #[test]
     fn after_a_change_the_dialog_has_the_new_inbox_picked_while_other_domains_load() {

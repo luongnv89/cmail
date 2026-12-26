@@ -125,11 +125,16 @@ impl Home {
     pub fn after_change(&self, site: &Site) -> Site {
         let own = self.own_site_if_any();
         let was_in_own_file = !site.is_split() && own.file() == site.file();
-        if site.domain.is_empty() || was_in_own_file {
-            own
-        } else {
-            site.clone()
+        if !site.domain.is_empty() && !was_in_own_file {
+            return site.clone();
         }
+        // An import can also have added files beside an app's file that does not exist: the first of them goes on.
+        if own.domain.is_empty() && !config::exists_or_link(&own.settings_path()) {
+            if let Some(first) = self.entries().ok().as_ref().and_then(|entries| entries.first()) {
+                return first.into();
+            }
+        }
+        own
     }
 
     /// Whether the Settings screen edits the settings of `site`: those of the domain it shows, or the app's own file

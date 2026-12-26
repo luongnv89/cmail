@@ -168,17 +168,19 @@ def main():
         other.parent.mkdir()
         other.write_text(f'DOMAIN=example.org\nCLOUDFLARE_API_TOKEN={TOKEN}\n')
         other.chmod(0o600)
+        several_outputs = []
         for given, value in (((), 'All domains'), (('--domain', 'example.org'), 'example.org')):
             several, several_printed = read_tree([*command, *given], env, [SELECTOR.format(value)])
-            check(TOKEN not in several + several_printed, 'the token leaked')
-            shot = subprocess.run([*command, *given, '--screenshot', str(png), '--screen', 'settings'], env=env,
+            selected = subprocess.run([*command, *given, '--screenshot', str(png), '--screen', 'settings'], env=env,
                                   text=True, capture_output=True, timeout=60)
-            check(shot.returncode == 0, f'--screen settings exited {shot.returncode}: {shot.stderr}')
+            check(selected.returncode == 0, f'--screen settings exited {selected.returncode}: {selected.stderr}')
+            several_outputs += [several, several_printed, selected.stdout, selected.stderr]
         print('PASS the domain selector has a name and a value, and --domain sets it')
         unknown = subprocess.run([*command, '--domain', 'example.net'], env=headless, text=True, capture_output=True,
                                  timeout=10)
         check(unknown.returncode == 3 and 'example.net is not one of the configured domains' in unknown.stderr,
               f'an unknown domain exited {unknown.returncode}: {unknown.stderr!r}')
+        several_outputs += [unknown.stdout, unknown.stderr]
         print('PASS a domain that is not configured opens no window')
         other.unlink()
 
@@ -189,7 +191,7 @@ def main():
         failed_tree, failed_printed = read_tree(command, env, ["'Could not load addresses'", 'denied [redacted]'])
         print('PASS a refused request is shown in the window')
 
-        everything = [shot.stdout, shot.stderr, tree, printed, failed.stdout, failed.stderr, failed_tree, failed_printed]
+        everything = [*several_outputs, shot.stdout, shot.stderr, tree, printed, failed.stdout, failed.stderr, failed_tree, failed_printed]
         check(TOKEN not in ''.join(everything), 'the token leaked')
         check(EXPORTED['CLOUDFLARE_API_TOKEN'] not in ''.join(everything), 'the exported token was used')
         check(all(line.startswith('GET ') for line in calls.read_text().splitlines()), 'the window sent a write')
