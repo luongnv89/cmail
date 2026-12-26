@@ -39,8 +39,16 @@
   them. With one domain it is only its name. The app opens on all of them, on the only
   one, or on the one given with `--domain`, which `cmail app` and `cmail-app` now take.
   With all of them selected, Settings, Sending and Send as ask for a domain and load
-  nothing, and Health checks the default one and says so. Inboxes and Domains list every
-  domain, whichever is selected (#277).
+  nothing, and Health checks the default one and says so. Domains lists every domain,
+  whichever is selected (#277).
+- With a domain selected in the sidebar, the app's Inboxes screen shows only the Cloudflare
+  account of that domain, with every inbox there and only that domain's own addresses
+  under Used by, and Reload reads only the domains of that account again. With all of them
+  selected it is as before. A domain whose token cannot list the inboxes of its account
+  now shows those that the token of another domain in the account can list; it was not
+  loaded before (#280).
+- In the app, a screen opens at its top when another one, or another domain, was scrolled
+  down before (#280).
 - The app offers to move v0.8.0 files to `domains.json`, in a banner above every screen.
   **Show the plan** shows what `cmail config migrate` prints and then asks; No changes
   nothing, and Yes writes the same files as the command, the backup included. Then every

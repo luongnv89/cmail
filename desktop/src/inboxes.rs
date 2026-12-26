@@ -1,6 +1,7 @@
 //! The Inboxes screen: the destination inboxes of every configured domain, grouped by the
 //! Cloudflare account that owns the domain. Cloudflare keeps destination addresses per account, so
-//! one verification covers every domain in that account.
+//! one verification covers every domain in that account. With a domain selected in the sidebar, only
+//! its account shows, with the addresses of that domain.
 //!
 //! The domains are those in `domains.json`, or in the configuration file, and in the files in `domains/` beside it, as
 //! `cmail domains list` shows them. The screen only reads: it registers and verifies nothing.
@@ -13,21 +14,40 @@ use crate::State;
 use cmail::cloudflare::{destination, destination_state, nonempty_str, Cf};
 use cmail::context::Context;
 use cmail::domains::Entry;
-use cmail::error::{die, Problem, Result, Step};
+use cmail::error::{die, Error, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// What forwards to an inbox.
+#[derive(Clone, Debug, PartialEq)]
+pub struct User {
+    /// The domain it is of, which its name does not always tell.
+    pub domain: String,
+    /// The address, such as `hello@example.com`, or what the rule is for when that is no single address.
+    pub name: String,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inbox {
     pub email: String,
     /// `verified`, `unverified` or `unregistered`, the words of `cmail list`.
     pub state: &'static str,
-    /// The addresses that forward to it, such as `hello@example.com`; empty when none does.
-    pub used_by: Vec<String>,
+    /// By name; empty when nothing forwards to it.
+    pub used_by: Vec<User>,
+}
+
+impl Inbox {
+    /// What forwards to it, as the screen shows it. None when nothing does.
+    pub fn users(&self) -> Option<String> {
+        let mut names: Vec<&str> = self.used_by.iter().map(|user| user.name.as_str()).collect();
+        names.dedup(); // custom matchers of two domains can have the same name
+        (!names.is_empty()).then(|| names.join(", "))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +86,33 @@ impl Inboxes {
             summary += &format!(", {} not loaded", count(self.skipped.len(), "domain", "domains"));
         }
         summary
+    }
+
+    /// The account of `domain` with every inbox it has, each used only by the addresses of that domain. An inbox that
+    /// is not registered there shows only if the domain itself forwards to it.
+    fn of(&self, domain: &str) -> Option<Inboxes> {
+        let is_its = |account: &&Account| account.domains.iter().any(|name| name == domain);
+        let mut account = self.accounts.iter().find(is_its)?.clone();
+        account.inboxes.iter_mut().for_each(|inbox| inbox.used_by.retain(|user| user.domain == domain));
+        account.inboxes.retain(|inbox| inbox.state != "unregistered" || !inbox.used_by.is_empty());
+        Some(Inboxes { accounts: vec![account], skipped: vec![] })
+    }
+}
+
+/// What the screen shows while `selected` is the domain in the sidebar, or None for all of them.
+pub fn shown<'a>(state: &'a State<Inboxes>, selected: Option<&str>) -> State<Cow<'a, Inboxes>> {
+    let every = match state {
+        State::Loading => return State::Loading,
+        State::Failed(error) => return State::Failed(error.clone()),
+        State::Loaded(every) => every,
+    };
+    let Some(domain) = selected else { return State::Loaded(Cow::Borrowed(every)) };
+    if let Some(own) = every.of(domain) {
+        return State::Loaded(Cow::Owned(own));
+    }
+    match every.skipped.iter().find(|(name, _)| name == domain) {
+        Some((name, reason)) => State::Failed(format!("{name}: {reason}")),
+        None => State::Loading, // it is not listed yet
     }
 }
 
@@ -108,44 +155,69 @@ impl Accounts {
     }
 }
 
-/// One domain's rules and the inboxes of its account.
+/// A part of what was read, or why it could not be, with the hints that the read reported, such as the token permission
+/// to add.
+type Hinted<T> = std::result::Result<T, String>;
+
+/// One domain's rules and the inboxes of its account. Its token can be refused one and not the other.
 pub struct Found {
-    zone: Zone,
-    listed: Listed,
+    account: String,
+    zone: Hinted<Zone>,
+    listed: Hinted<Listed>,
 }
 
-/// What reading one domain gave; one that could not be read by its name, with the reason and the hints the read
-/// reported, such as the token permission to add.
-pub type Read = std::result::Result<Found, (String, String)>;
+/// What reading one domain gave; an error when not even its account is known.
+pub type Read = Hinted<Found>;
 
 /// The domain of `entry`, from Cloudflare. `accounts` is shared by the domains that are loaded with it.
 pub fn read(ctx: &Context<'_>, entry: &Entry, accounts: &Accounts) -> Read {
+    if let Some(reason) = list::invalid(entry) {
+        return Err(reason);
+    }
+    let hinted = |mark: usize, error: Error| with_hints(ctx, mark, describe_for(entry, &error));
     let mark = ctx.warnings_mark();
-    let read = match list::invalid(entry) {
-        Some(reason) => Err(reason),
-        None => zone(ctx, entry, accounts).map_err(|error| with_hints(ctx, mark, describe_for(entry, &error))),
-    };
-    read.map_err(|reason| (Site::from(entry).name(), reason))
+    let owned = owned(ctx, entry).map_err(|error| hinted(mark, error))?;
+    let mark = ctx.warnings_mark();
+    let listed = accounts.inboxes(ctx, &owned.cf, &owned.account).map_err(|error| hinted(mark, error));
+    let mark = ctx.warnings_mark();
+    let account = owned.account.clone();
+    let zone = zone(ctx, owned).map_err(|error| hinted(mark, error));
+    Ok(Found { account, zone, listed })
+}
+
+/// The domains to read again for a reload of `site` alone: every one known to be in its account, as the token of any of
+/// them can be the one that lists the inboxes.
+pub fn sharing(parts: &HashMap<Site, Read>, site: &Site) -> Vec<Site> {
+    let account = |read: &Read| read.as_ref().ok().map(|found| found.account.clone());
+    let own = parts.get(site).and_then(account);
+    let others = parts.iter().filter(|(other, read)| *other != site && own.is_some() && account(read) == own);
+    others.map(|(other, _)| other).chain([site]).cloned().collect()
 }
 
 impl Part for Read {
     type Screen = Inboxes;
 
-    /// A domain that could not be read is named, and the others still show.
+    /// A domain that could not be read is named, and the others still show. One whose token cannot list the inboxes of
+    /// its account shows those that the token of another domain there has listed.
     fn join(parts: &[(&Site, Option<&Read>)]) -> State<Inboxes> {
-        let Some(parts) = kept::all(parts) else { return State::Loading };
-        let (mut zones, mut skipped) = (Vec::new(), Vec::new());
+        let Some(reads) = kept::all(parts) else { return State::Loading };
         let mut listed: HashMap<String, Listed> = HashMap::new();
-        for part in parts {
-            match part {
-                Ok(found) => {
-                    let newest = listed.entry(found.zone.account.clone()).or_insert_with(|| found.listed.clone());
-                    if found.listed.at > newest.at {
-                        *newest = found.listed.clone();
-                    }
-                    zones.push(found.zone.clone());
-                }
-                Err(failure) => skipped.push(failure.clone()),
+        for found in reads.iter().filter_map(|read| read.as_ref().ok()) {
+            let Ok(own) = &found.listed else { continue };
+            let newest = listed.entry(found.account.clone()).or_insert_with(|| own.clone());
+            if own.at > newest.at {
+                *newest = own.clone();
+            }
+        }
+        let (mut zones, mut skipped) = (Vec::new(), Vec::new());
+        for ((site, _), read) in parts.iter().zip(reads) {
+            let zone = read.as_ref().map_err(String::clone).and_then(|found| match &found.listed {
+                Err(reason) if !listed.contains_key(&found.account) => Err(reason.clone()),
+                _ => found.zone.clone(),
+            });
+            match zone {
+                Ok(zone) => zones.push(zone),
+                Err(reason) => skipped.push((site.name(), reason)),
             }
         }
         let destinations = listed.into_iter().map(|(account, listed)| (account, listed.destinations.to_vec()));
@@ -153,8 +225,16 @@ impl Part for Read {
     }
 }
 
-/// One domain's account, its rules and the inboxes of the account.
-fn zone(ctx: &Context<'_>, entry: &Entry, accounts: &Accounts) -> Result<Found> {
+/// The zone of a domain and the account that owns it.
+struct Owned {
+    cf: Cf,
+    domain: String,
+    id: String,
+    account: String,
+    account_name: String,
+}
+
+fn owned(ctx: &Context<'_>, entry: &Entry) -> Result<Owned> {
     let config = entry.config()?;
     list::required(&config)?;
     let domain = config.get("DOMAIN").to_string();
@@ -169,11 +249,17 @@ fn zone(ctx: &Context<'_>, entry: &Entry, accounts: &Accounts) -> Result<Found> 
             .step(Step::Settings)
             .and(" and the Cloudflare dashboard"));
     };
-    let listed = accounts.inboxes(ctx, &cf, account)?;
+    let (account, account_name) =
+        (account.to_string(), zone["account"]["name"].as_str().unwrap_or_default().to_string());
+    Ok(Owned { cf, domain, id, account, account_name })
+}
+
+/// The rules of a domain.
+fn zone(ctx: &Context<'_>, owned: Owned) -> Result<Zone> {
+    let Owned { cf, domain, id, account, account_name } = owned;
     let rules = cf.rules(ctx, &id)?;
     let catch_all = cf.get(ctx, &format!("/zones/{id}/email/routing/rules/catch_all"))?["result"].clone();
-    let account_name = zone["account"]["name"].as_str().unwrap_or_default().to_string();
-    Ok(Found { zone: Zone { domain, account: account.to_string(), account_name, rules, catch_all }, listed })
+    Ok(Zone { domain, account, account_name, rules, catch_all })
 }
 
 /// Group the inboxes by account: every inbox the account has, then every one a rule forwards to.
@@ -197,7 +283,8 @@ fn group(zones: Vec<Zone>, destinations: &HashMap<String, Vec<Value>>, skipped: 
         let rules = zone.rules.iter().filter(|rule| !matchers(rule).iter().any(|m| m["type"] == "all"));
         let catch_all = zone.catch_all.is_object().then(|| (&zone.catch_all, format!("catch-all of {}", zone.domain)));
         for (rule, address) in rules.map(|rule| (rule, address(rule))).chain(catch_all) {
-            let user = if rule["enabled"] == true { address } else { format!("{address} (disabled)") };
+            let name = if rule["enabled"] == true { address } else { format!("{address} (disabled)") };
+            let user = User { domain: zone.domain.clone(), name };
             for email in forwards(rule) {
                 let inbox = inboxes.entry(email.to_ascii_lowercase()).or_insert_with(|| inbox(listed, email));
                 if !inbox.used_by.contains(&user) {
@@ -211,7 +298,7 @@ fn group(zones: Vec<Zone>, destinations: &HashMap<String, Vec<Value>>, skipped: 
         .map(|(mut account, inboxes)| {
             account.domains.sort();
             account.inboxes = inboxes.into_values().collect();
-            account.inboxes.iter_mut().for_each(|inbox| inbox.used_by.sort());
+            account.inboxes.iter_mut().for_each(|inbox| inbox.used_by.sort_by(|a, b| a.name.cmp(&b.name)));
             account
         })
         .collect();
@@ -248,9 +335,11 @@ fn forwards(rule: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-/// Draw the loaded screen: each account with its domains and a table of its inboxes, then the
+/// Draw what [`shown`] gave for `selected`: each account with its domains and a table of its inboxes, then the
 /// domains that could not be loaded.
-pub fn view(ui: &mut egui::Ui, inboxes: &Inboxes) {
+pub fn view(ui: &mut egui::Ui, inboxes: &Inboxes, selected: Option<&str>) {
+    // Another domain of the account can use an inbox that the selected one does not.
+    let unused = selected.map_or_else(|| "no address".into(), |domain| format!("no address of {domain}"));
     ui.label("Cloudflare keeps inboxes per account: one verification covers every domain in that account.");
     for account in &inboxes.accounts {
         ui.add_space(8.0);
@@ -259,21 +348,25 @@ pub fn view(ui: &mut egui::Ui, inboxes: &Inboxes) {
         if account.inboxes.is_empty() {
             ui.label("No inboxes");
         } else {
-            table(ui, account);
+            table(ui, account, &unused);
         }
     }
     crate::not_loaded(ui, &inboxes.skipped);
 }
 
-fn table(ui: &mut egui::Ui, account: &Account) {
+/// The table of the inboxes of `account`; `unused` stands for the addresses of one that has none.
+fn table(ui: &mut egui::Ui, account: &Account, unused: &str) {
     let wrapped = |ui: &egui::Ui, text: &str, width: f32| {
         egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Body)
     };
     let width = |text: &str| wrapped(ui, text, f32::INFINITY).size().x;
     let mono = |text: &str| crate::theme::width(ui, crate::theme::mono(text));
     let emails = account.inboxes.iter().map(|inbox| mono(&inbox.email)).fold(width("Inbox"), f32::max);
-    let used = |inbox: &Inbox| if inbox.used_by.is_empty() { "no address".into() } else { inbox.used_by.join(", ") };
-    let users = account.inboxes.iter().map(|inbox| width(&used(inbox))).fold(0.0, f32::max);
+    let used = |inbox: &Inbox| match inbox.users() {
+        Some(users) => crate::theme::toned(users),
+        None => egui::RichText::new(unused).color(crate::theme::MUTED),
+    };
+    let users = account.inboxes.iter().map(|inbox| width(used(inbox).text())).fold(0.0, f32::max);
     let room = ui.available_width() - width("unregistered") - 2.0 * 24.0;
     let (email_width, used_width) = crate::theme::columns(room, emails, users);
     let grid = egui::Grid::new(("inboxes", &account.id)).num_columns(3).spacing([24.0, 8.0]);
@@ -287,7 +380,7 @@ fn table(ui: &mut egui::Ui, account: &Account) {
         let titles = ["Inbox", "Status", "Used by"].map(|title| crate::theme::strong(title).into());
         crate::table_row(ui, 0, Role::ColumnHeader, titles);
         for (index, inbox) in account.inboxes.iter().enumerate() {
-            let used = crate::theme::wrapped(ui, crate::theme::toned(used(inbox)), used_width).into();
+            let used = crate::theme::wrapped(ui, used(inbox), used_width).into();
             let email = crate::theme::wrapped(ui, crate::theme::mono(&inbox.email), email_width).into();
             let state = crate::theme::toned(inbox.state).into();
             crate::table_row(ui, index + 1, Role::Cell, [email, state, used]);
@@ -334,7 +427,9 @@ mod tests {
     type Shown = (String, Vec<String>, Vec<(String, &'static str, Vec<String>)>);
 
     fn shown(inboxes: &Inboxes) -> Vec<Shown> {
-        let inbox = |i: &Inbox| (i.email.clone(), i.state, i.used_by.clone());
+        let inbox = |i: &Inbox| {
+            (i.email.clone(), i.state, i.used_by.iter().map(|user| user.name.clone()).collect::<Vec<String>>())
+        };
         inboxes.accounts.iter().map(|a| (a.title(), a.domains.clone(), a.inboxes.iter().map(inbox).collect())).collect()
     }
 
@@ -412,7 +507,7 @@ mod tests {
         let start = Instant::now();
         let found = |domain: &str, after: u64, inboxes: Vec<Value>| -> Read {
             let listed = Listed { at: start + std::time::Duration::from_secs(after), destinations: Arc::new(inboxes) };
-            Ok(Found { zone: zone(domain, ONE, vec![], Value::Null), listed })
+            Ok(Found { account: ONE.into(), zone: Ok(zone(domain, ONE, vec![], Value::Null)), listed: Ok(listed) })
         };
         let old = found("example.com", 0, vec![verified("owner@example.net")]);
         let new = found("example.org", 1, vec![verified("owner@example.net"), verified("new@example.net")]);
@@ -423,6 +518,135 @@ mod tests {
         }
         let one_unread = [(&site, Some(&old)), (&site, None)];
         assert!(matches!(Read::join(&one_unread), State::Loading), "the accounts show once every domain is read");
+    }
+
+    /// The token of a domain was changed, and the new one cannot list the account.
+    #[test]
+    fn an_account_shows_the_inboxes_that_another_domain_has_listed_before() {
+        let found = |domain: &str, listed: Hinted<Listed>| -> Read {
+            Ok(Found { account: ONE.into(), zone: Ok(zone(domain, ONE, vec![], Value::Null)), listed })
+        };
+        let listed = Listed { at: Instant::now(), destinations: Arc::new(vec![verified("owner@example.net")]) };
+        let (refused, before) = (found("example.com", Err("refused".into())), found("example.org", Ok(listed)));
+        let site = Home::from(std::path::PathBuf::from("cmail.env")).shared();
+        for parts in [[&refused, &before], [&before, &refused]] {
+            let State::Loaded(inboxes) = Read::join(&parts.map(|part| (&site, Some(part)))) else { panic!() };
+            assert_eq!(inboxes.summary(), "1 inbox in 1 account");
+            assert_eq!(inboxes.accounts[0].domains, ["example.com", "example.org"]);
+        }
+        let State::Loaded(inboxes) = Read::join(&[(&site, Some(&refused))]) else { panic!() };
+        assert_eq!(inboxes.skipped, [(site.name(), "refused".to_string())]);
+    }
+
+    /// The inboxes of example.com and example.org, which have a token each and share an account: `lists` answers when
+    /// its inboxes are asked for, in turn, and `rules` when the rules of example.org are.
+    fn two_tokens(lists: Vec<Reply>, rules: Reply) -> (Inboxes, usize) {
+        let _environment = environment();
+        let mut routes = HashMap::new();
+        let inboxes = format!("GET /accounts/{ONE}/email/routing/addresses?per_page=50&page=1");
+        for (domain, id, rules) in [
+            ("example.com", "a", Reply::Result(json!([rule("hello@example.com", true, &["owner@example.net"])]))),
+            ("example.org", "b", rules),
+        ] {
+            let id = id.repeat(32);
+            let zone = json!({"id": id, "name": domain, "account": {"id": ONE, "name": "Work"}});
+            routes.insert(format!("GET /zones/{id}"), vec![Reply::Result(zone)]);
+            routes.insert(format!("GET /zones/{id}/email/routing/rules?per_page=50&page=1"), vec![rules]);
+            routes.insert(format!("GET /zones/{id}/email/routing/rules/catch_all"), vec![Reply::Result(Value::Null)]);
+        }
+        routes.insert(inboxes.clone(), lists);
+        let (url, requests, _) = serving(routes);
+        std::env::set_var("CMAIL_CF_API", url);
+        let directory = TempDir::new();
+        let record = |zone: &str, token: &str| json!({"zone_id": zone.repeat(32), "token": token});
+        let store =
+            json!({"version": 1, "domains": {"example.com": record("a", "one"), "example.org": record("b", "two")}});
+        let tokens = "CLOUDFLARE_API_TOKEN__ONE=synthetic-one\nCLOUDFLARE_API_TOKEN__TWO=synthetic-two\n";
+        let env = crate::site::tests::split(&directory, tokens, &store);
+        let loaded = load(&Context::new(&Silent), &env.into()).unwrap();
+        let asked = requests.lock().unwrap().iter().filter(|request| **request == inboxes).count();
+        (loaded, asked)
+    }
+
+    #[test]
+    fn the_token_of_another_domain_is_tried_before_an_account_is_not_loaded() {
+        let refused = || Reply::Status(403, json!({"success": false, "errors": [{"code": 10000, "message": "no"}]}));
+        let listed = || Reply::Result(json!([verified("owner@example.net")]));
+        let rules = || Reply::Result(json!([rule("team@example.org", true, &["owner@example.net"])]));
+        let work = |domains: &[&str], users: &[&str]| -> Shown {
+            let inbox = ("owner@example.net".into(), "verified", strings(users));
+            (format!("Cloudflare account Work ({ONE})"), strings(domains), vec![inbox])
+        };
+
+        let (inboxes, asked) = two_tokens(vec![refused(), listed()], rules());
+        let both = work(&["example.com", "example.org"], &["hello@example.com", "team@example.org"]);
+        assert_eq!((shown(&inboxes), &inboxes.skipped, asked), (vec![both], &vec![], 2));
+
+        // The other domain helps also when its own rules cannot be read.
+        let (inboxes, _) = two_tokens(vec![refused(), listed()], refused());
+        assert_eq!(shown(&inboxes), [work(&["example.com"], &["hello@example.com"])]);
+        assert_eq!(inboxes.skipped.len(), 1, "{:?}", inboxes.skipped);
+        let (name, reason) = &inboxes.skipped[0];
+        assert!(name == "example.org" && reason.contains("Email Routing Rules"), "{name}: {reason}");
+        assert!(!reason.contains("Email Routing Addresses"), "that was the token of example.com: {reason}");
+
+        // No token can: each domain says what its own one needs.
+        let (inboxes, asked) = two_tokens(vec![refused()], rules());
+        assert_eq!((inboxes.accounts.len(), asked), (0, 2));
+        let names: Vec<&str> = inboxes.skipped.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["example.com", "example.org"]);
+        for (name, reason) in &inboxes.skipped {
+            assert_eq!(reason.matches("grant Account > Email Routing Addresses").count(), 1, "{name}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_selected_domain_has_the_inboxes_of_its_account_and_only_its_own_addresses() {
+        let odd = |inbox: &str| {
+            json!({"name": "odd", "enabled": true, "matchers": [{"type": "literal", "field": "subject", "value": "x"}],
+                   "actions": [{"type": "forward", "value": [inbox]}]})
+        };
+        let zones = vec![
+            zone(
+                "example.com",
+                ONE,
+                vec![rule("a@example.com", true, &["one@example.net"]), odd("one@example.net")],
+                Value::Null,
+            ),
+            zone(
+                "example.org",
+                ONE,
+                vec![rule("b@example.org", true, &["one@example.net", "ghost@example.io"]), odd("one@example.net")],
+                Value::Null,
+            ),
+            zone("example.dev", TWO, vec![], Value::Null),
+        ];
+        let listed = vec![verified("one@example.net"), json!({"email": "two@example.net", "verified": null})];
+        let failed = ("example.net".to_string(), "it failed".to_string());
+        let state = State::Loaded(group(zones, &HashMap::from([(ONE.to_string(), listed)]), vec![failed]));
+        let of = |domain: &str| match super::shown(&state, Some(domain)) {
+            State::Loaded(own) => {
+                assert_eq!((own.accounts.len(), own.skipped.len()), (1, 0), "{domain}");
+                let account = shown(&own).remove(0);
+                Ok((account.1, account.2))
+            }
+            State::Failed(error) => Err(error),
+            State::Loading => Err("loading".into()),
+        };
+        let shared = strings(&["example.com", "example.org"]);
+        let one = |users: &[&str]| ("one@example.net".to_string(), "verified", strings(users));
+        let two = ("two@example.net".to_string(), "unverified", vec![]);
+        let com = vec![one(&["a@example.com", "custom matcher (odd)"]), two.clone()];
+        assert_eq!(of("example.com"), Ok((shared.clone(), com)), "ghost@example.io is not in the account");
+        let ghost = ("ghost@example.io".to_string(), "unregistered", strings(&["b@example.org"]));
+        assert_eq!(of("example.org"), Ok((shared, vec![ghost, one(&["b@example.org", "custom matcher (odd)"]), two])));
+        assert_eq!(of("example.dev"), Ok((strings(&["example.dev"]), vec![])));
+        assert_eq!(of("example.net"), Err("example.net: it failed".into()));
+        assert_eq!(of("new.example"), Err("loading".into()), "it is not listed yet");
+        // All of them name a matcher that two domains have once, as before.
+        let State::Loaded(every) = super::shown(&state, None) else { panic!() };
+        let used = every.accounts.iter().flat_map(|account| &account.inboxes).find(|i| i.email == "one@example.net");
+        assert_eq!(used.unwrap().users().as_deref(), Some("a@example.com, b@example.org, custom matcher (odd)"));
     }
 
     #[test]
