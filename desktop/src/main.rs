@@ -459,7 +459,11 @@ impl App {
                 // Setup does not save the account, and a new domain has not been read yet.
                 let read = self.addresses.parts().get(&site).and_then(|part| part.as_ref().ok());
                 let account = read.map(|listing| listing.account.clone());
-                self.forget_inbox(account.as_deref(), config.get("DEST_EMAIL"));
+                // Setup saves the inbox before it registers it: without one here, none was registered.
+                let inbox = config.get("DEST_EMAIL");
+                if !inbox.is_empty() {
+                    self.forget_inbox(account.as_deref(), inbox);
+                }
             }
             affected.insert(site);
         }
@@ -3874,6 +3878,39 @@ mod tests {
         several.app.recheck.stop();
         several.settle(Answer::No);
         assert_eq!(several.read(), ["example.com", "example.org", "example.dev"]);
+    }
+
+    #[test]
+    fn a_setup_that_stops_before_it_saves_anything_reads_no_domain_again() {
+        let mut several = Several::new();
+        several.read_everything();
+        let site = several.site("example.net");
+        let overrides = config::Overrides {
+            domain: Some("example.net".into()),
+            destination: Some("ghost@example.net".into()), // setup refuses an inbox on the domain itself
+            addresses: Some("hello".into()),
+            token: Some("typed-token".into()),
+            ..Default::default()
+        };
+        let request = setup::Request { site: site.clone(), overrides, may_start: false };
+        several.app.setup.prefill("example.net", false);
+        several.app.setup.start(&several.app.workers, &several.ctx, setup::Action::Run(request));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut asked = 0;
+        while !several.app.setup.finished(&mut several.app.dialog) {
+            if let Some((question, _)) = several.app.dialog.pop_front() {
+                question.answer(Answer::Yes);
+                asked += 1;
+            }
+            assert!(Instant::now() < deadline, "the setup never stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((asked, several.app.setup.domain()), (1, "example.net"));
+        assert_eq!(site.config().unwrap().get("DEST_EMAIL"), "", "nothing was saved");
+        several.app.after_setup(&several.ctx);
+        several.app.recheck.stop();
+        several.settle(Answer::No);
+        assert_eq!((several.unread(), several.read()), (vec![], vec![]), "the other domains are as they were");
     }
 
     #[test]
