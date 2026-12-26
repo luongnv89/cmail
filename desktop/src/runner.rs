@@ -20,6 +20,7 @@
 
 use crate::addresses::CHANGE;
 use crate::sending::ENABLE;
+use crate::site::Site;
 use cmail::config::is_secret;
 use cmail::context::Context;
 use cmail::domains::Entry;
@@ -27,7 +28,7 @@ use cmail::error::{die, Error, Input, Part, Problem, Result, Step, Words};
 use cmail::forward::Action;
 use cmail::prompt::{Progress, Prompts, Wait, Waited};
 use eframe::egui;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -446,32 +447,28 @@ fn press(text: &str) -> String {
     text.to_string()
 }
 
-/// How the app words a problem in the configuration file at `path`, which the Settings screen does not edit.
-pub struct FileWords<'a> {
-    path: &'a Path,
-    /// The file with the tokens: the same one, or the `.env` beside `domains.json`.
-    tokens: &'a Path,
-}
+/// How the app words a problem of a domain whose settings no screen edits: it names the domain, and the file to
+/// correct.
+pub struct DomainWords<'a>(pub &'a Site);
 
-impl<'a> FileWords<'a> {
-    /// The words for the settings at `path` with the tokens in `tokens`.
-    pub fn of(path: &'a Path, tokens: &'a Path) -> FileWords<'a> {
-        FileWords { path, tokens }
-    }
-
-    /// The words for a domain that `cmail domains list` shows.
-    pub fn for_entry(entry: &'a Entry) -> FileWords<'a> {
-        FileWords { path: &entry.path, tokens: entry.place.path() }
+impl DomainWords<'_> {
+    /// `what` for the domain, where it is saved; `secret`: with the tokens.
+    fn place(&self, what: &str, secret: bool) -> String {
+        let DomainWords(site) = self;
+        let file = if secret { site.file().to_path_buf() } else { site.settings_path() };
+        match site.domain() {
+            "" => format!("{what} in the configuration file {}", file.display()),
+            domain => format!("{what} for {domain} in the configuration file {}", file.display()),
+        }
     }
 }
 
-/// A problem of a listed domain, in the words of the file that can fix it: Settings edits only the default
-/// file, and none of the settings in `domains.json`.
+/// A problem of a listed domain, in the words of what can fix it: the Settings screen edits only the default domain.
 pub fn sentence_for(entry: &Entry, problem: &Problem) -> String {
-    if entry.default && !entry.is_record() {
+    if entry.default {
         problem.sentence(&AppWords)
     } else {
-        problem.sentence(&FileWords::for_entry(entry))
+        problem.sentence(&DomainWords(&entry.into()))
     }
 }
 
@@ -480,31 +477,30 @@ pub fn describe_for(entry: &Entry, error: &Error) -> String {
     error.problem().map_or_else(|| describe(error), |problem| sentence_for(entry, problem))
 }
 
-impl Words for FileWords<'_> {
+impl Words for DomainWords<'_> {
     fn step(&self, step: &Step) -> String {
         match step {
-            Step::Settings => format!("the configuration file {}", self.path.display()),
-            Step::Set(key) => {
-                let file = if is_secret(key) { self.tokens } else { self.path };
-                format!("{key} in the configuration file {}", file.display())
+            Step::Settings => self.place("the settings", false),
+            Step::Set(key) if is_secret(key) => {
+                // A domain with a token of its own is not fixed by changing the shared one.
+                let named = self.0.config().ok().and_then(|config| config.token_key(key));
+                self.place(named.as_deref().unwrap_or(key), true)
             }
+            Step::Set(key) => self.place(key, false),
             _ => AppWords.step(step),
         }
     }
 
     fn input(&self, input: Input) -> String {
         match input {
-            // The Settings screen edits only the default file, so another file's missing domain
-            // and token stay pointed at that file.
-            Input::DomainAndToken => {
-                format!("DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file {}", self.tokens.display())
-            }
+            // The Settings screen does not edit this domain, so its missing token stays pointed at its file.
+            Input::DomainAndToken => self.place("DOMAIN and CLOUDFLARE_API_TOKEN", true),
             _ => AppWords.input(input),
         }
     }
 
     fn text(&self, text: &str, next: Option<&Part>) -> String {
-        // The verb before a button is the app's, whatever file the words name.
+        // The verb before a button is the app's, whatever domain the words name.
         AppWords.text(text, next)
     }
 }
@@ -533,6 +529,8 @@ pub fn with_hints(ctx: &Context<'_>, mark: usize, sentence: String) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::site::tests::{private, split};
+    use crate::site::Home;
     use crate::tests::{environment, TempDir};
     use cmail::error::Problem;
     use cmail::forward::{Forward, Request, Rerun};
@@ -1038,28 +1036,54 @@ pub mod tests {
             let problem = Problem::new("m").next(" — ", text).step(step);
             assert_eq!(problem.next_in(&AppWords).unwrap(), expected);
         }
-        // Another file's words say press for a button too.
-        let words = FileWords::of(Path::new("domains/exämple org.env"), Path::new("domains/exämple org.env"));
+        // Another domain's words say press for a button too.
+        let site = Home::from(PathBuf::from("/none/config.env")).site_of("example.org");
         let problem = Problem::new("m").next(". ", "To register it, run: ").step(Step::VerifyInbox);
         assert_eq!(
-            problem.next_in(&words).unwrap(),
+            problem.next_in(&DomainWords(&site)).unwrap(),
             "To register it, press Forward to this inbox on the Addresses screen"
         );
     }
 
+    /// Only the settings of the default domain are on the Settings screen, so the words for another one name it, with
+    /// the file to correct, and the token that it uses.
     #[test]
-    fn another_files_words_name_the_file_instead_of_the_settings_screen() {
-        let words = FileWords::of(Path::new("domains/exämple org.env"), Path::new("domains/exämple org.env"));
-        assert_eq!(words.step(&Step::Settings), "the configuration file domains/exämple org.env");
-        assert_eq!(
-            words.step(&Step::Set("CF_ZONE_ID")),
-            "CF_ZONE_ID in the configuration file domains/exämple org.env"
-        );
-        assert_eq!(words.step(&Step::Setup), AppWords.step(&Step::Setup));
-        assert_eq!(words.input(Input::Domain), AppWords.input(Input::Domain));
-        assert_eq!(
-            words.input(Input::DomainAndToken),
-            "DOMAIN and CLOUDFLARE_API_TOKEN in the configuration file domains/exämple org.env"
-        );
+    fn the_words_of_another_domain_name_it_and_its_file() {
+        let directory = TempDir::new();
+        let default = directory.config("DOMAIN=example.com\n");
+        let own = private(&directory, "domains/example.org.env", "DOMAIN=example.org\n");
+        let own = own.display();
+        let tokens = "CLOUDFLARE_API_TOKEN=shared\nCLOUDFLARE_API_TOKEN__CLIENT=client\n";
+        let store = json!({"version": 1, "default": "example.com",
+            "domains": {"example.com": {}, "example.org": {"token": "client"}}});
+        let beside = TempDir::new();
+        let env = split(&beside, tokens, &store);
+        let (env_shown, store) = (env.display(), beside.0.join("domains.json"));
+        let store = store.display();
+        for (home, settings, zone, token, both) in [
+            (
+                Home::from(default),
+                format!("the settings for example.org in the configuration file {own}"),
+                format!("CF_ZONE_ID for example.org in the configuration file {own}"),
+                format!("CLOUDFLARE_API_TOKEN for example.org in the configuration file {own}"),
+                format!("DOMAIN and CLOUDFLARE_API_TOKEN for example.org in the configuration file {own}"),
+            ),
+            (
+                Home::from(env.clone()),
+                format!("the settings for example.org in the configuration file {store}"),
+                format!("CF_ZONE_ID for example.org in the configuration file {store}"),
+                format!("CLOUDFLARE_API_TOKEN__CLIENT for example.org in the configuration file {env_shown}"),
+                format!("DOMAIN and CLOUDFLARE_API_TOKEN for example.org in the configuration file {env_shown}"),
+            ),
+        ] {
+            let site = home.site_of("example.org");
+            let words = DomainWords(&site);
+            assert_eq!(words.step(&Step::Settings), settings);
+            assert_eq!(words.step(&Step::Set("CF_ZONE_ID")), zone);
+            assert_eq!(words.step(&Step::Set("CLOUDFLARE_API_TOKEN")), token);
+            assert_eq!(words.input(Input::DomainAndToken), both);
+            assert_eq!(words.step(&Step::Setup), AppWords.step(&Step::Setup));
+            assert_eq!(words.input(Input::Domain), AppWords.input(Input::Domain));
+        }
     }
 }

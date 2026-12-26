@@ -1,21 +1,20 @@
 //! The Domains screen: every configured domain, its setup state, its Cloudflare zone and Email
 //! Routing, and what needs attention.
 //!
-//! The domains are the configuration file and the domain files in `domains/` beside it, as
+//! The domains are those in `domains.json`, or in the configuration file, and in the files in `domains/` beside it, as
 //! `cmail domains list` shows them, one row each. The zone and routing words are those of
 //! `cmail status`. A domain whose Cloudflare data cannot be read shows why in its own row, and the
 //! others still show. The screen only reads.
 
 use crate::runner::{describe_for, sentence_for, with_hints};
+use crate::site::Home;
 use crate::theme::{toned, Tone};
 use cmail::cloudflare::{nonempty_str, Cf};
-use cmail::config::{Config, Place};
 use cmail::context::Context;
-use cmail::domains::{self, Entry, State as Setup};
+use cmail::domains::{Entry, State as Setup};
 use cmail::error::{die, Error, Problem, Result, Step};
 use eframe::egui;
 use egui::accesskit::Role;
-use std::path::PathBuf;
 
 /// What one Cloudflare read gave.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,26 +134,21 @@ impl Overview {
 
 /// Every configured domain with its setup state, zone and routing. A domain that cannot be read
 /// says why in its own row, and the others are still read.
-pub fn load(ctx: &Context<'_>, path: PathBuf) -> Result<Overview> {
-    let entries = domains::list(&path)?;
+pub fn load(ctx: &Context<'_>, home: &Home) -> Result<Overview> {
+    let entries = home.entries()?;
     if entries.is_empty() {
         // No file at all: say what the addresses screen says.
-        crate::list::required(&Config::saved(path)?)?;
+        crate::list::required(&home.site()?.config()?)?;
     }
     Ok(Overview { rows: entries.iter().map(|entry| row(ctx, entry)).collect() })
 }
 
-/// Each domain `wanted` picks among those that [`load`] would read Cloudflare for, read as it reads
-/// them, with where it is configured. The others are not read.
-pub fn reread(ctx: &Context<'_>, path: PathBuf, wanted: impl Fn(&Place) -> bool) -> Result<Vec<(Place, Row)>> {
-    let entries = domains::list(&path)?;
+/// Each domain `wanted` picks by name among those that [`load`] would read Cloudflare for, read as it reads
+/// them. The others are not read.
+pub fn reread(ctx: &Context<'_>, home: &Home, wanted: impl Fn(&str) -> bool) -> Result<Vec<Row>> {
+    let entries = home.entries()?;
     let readable = |entry: &&Entry| matches!(entry.state, Setup::Ready | Setup::Incomplete) && !entry.domain.is_empty();
-    Ok(entries
-        .iter()
-        .filter(readable)
-        .filter(|entry| wanted(&entry.place))
-        .map(|entry| (entry.place.clone(), row(ctx, entry)))
-        .collect())
+    Ok(entries.iter().filter(readable).filter(|entry| wanted(&entry.domain)).map(|entry| row(ctx, entry)).collect())
 }
 
 fn row(ctx: &Context<'_>, entry: &Entry) -> Row {
@@ -400,7 +394,7 @@ mod tests {
             "example.xyz",
             "DOMAIN=example.xyz\nDEST_EMAIL=owner@example.net\nADDRESSES=hello\nCLOUDFLARE_API_TOKEN=synthetic-token\n",
         );
-        let overview = load(&Context::new(&Silent), path).unwrap();
+        let overview = load(&Context::new(&Silent), &path.into()).unwrap();
         let http_500 = |path: &str| {
             format!(
                 "Cloudflare API error: GET {path} (HTTP 500): non-JSON response: unexpected request\nCloudflare service error — check https://www.cloudflarestatus.com/ and retry later; inspect the dashboard first if a write was attempted"
@@ -408,7 +402,7 @@ mod tests {
         };
         // example.net is another domain's file, which the Settings screen does not edit.
         let mismatch = format!(
-            "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
+            "zone does not match DOMAIN or returned malformed data; check the settings for example.net in the configuration file {} and the Cloudflare dashboard",
             directory.0.join("domains").join("example.net.env").display()
         );
         let expected = [
@@ -458,8 +452,8 @@ mod tests {
         }
     }
 
-    /// Each domain in domains.json is a row with its own zone, although they share one file; a problem names the
-    /// file that can fix it, the .env for a token. The recheck reads one again without the other.
+    /// Each domain in domains.json is a row with its own zone, although they share one file; a problem names
+    /// what can fix it: the Settings screen for the default domain, else the domain and its own token. The recheck reads one again without the other.
     #[test]
     fn domains_in_domains_json_are_read_one_by_one() {
         let _environment = environment();
@@ -488,9 +482,9 @@ mod tests {
         let store = private("domains.json", &store.to_string());
         std::fs::create_dir(directory.0.join("domains")).unwrap();
         private("domains/example.org.env", "DOMAIN=example.org\n");
-        let mut overview = load(&Context::new(&Silent), env.clone()).unwrap();
+        let mut overview = load(&Context::new(&Silent), &env.clone().into()).unwrap();
         let mismatch = format!(
-            "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
+            "zone does not match DOMAIN or returned malformed data; check the settings for example.org in the configuration file {} and the Cloudflare dashboard",
             store.display()
         );
         let lost = "CLOUDFLARE_API_TOKEN__LOST is not set in .env, and domains.json names it for example.net; add the token there, or correct its name in domains.json";
@@ -507,16 +501,20 @@ mod tests {
             ],
         ];
         assert_eq!(shown(&overview), expected.map(|row| row.map(String::from)));
-        let entries = domains::list(&env).unwrap();
+        let entries = Home::from(env.clone()).entries().unwrap();
         let token = |entry: &Entry| entry.config().unwrap().get("CLOUDFLARE_API_TOKEN").to_string();
         assert_eq!((token(&entries[0]), token(&entries[1])), ("shared".into(), "client".into()));
         let rejected = Problem::new("rejected").next("; ", "replace ").step(Step::Set("CLOUDFLARE_API_TOKEN"));
-        let words = format!("rejected; replace CLOUDFLARE_API_TOKEN in the configuration file {}", env.display());
-        assert_eq!([&entries[0], &entries[1]].map(|entry| sentence_for(entry, &rejected)), [words.clone(), words]);
+        let on_settings = "rejected; replace CLOUDFLARE_API_TOKEN on the Settings screen".to_string();
+        let words = format!(
+            "rejected; replace CLOUDFLARE_API_TOKEN__CLIENT for example.org in the configuration file {}",
+            env.display()
+        );
+        assert_eq!([&entries[0], &entries[1]].map(|entry| sentence_for(entry, &rejected)), [on_settings, words]);
 
         requests.lock().unwrap().clear();
-        let read = reread(&Context::new(&Silent), env, |place| *place != entries[1].place).unwrap();
-        assert_eq!(read.iter().map(|(_, row)| row.domain.as_str()).collect::<Vec<_>>(), ["example.com"]);
+        let read = reread(&Context::new(&Silent), &env.into(), |domain| domain != "example.org").unwrap();
+        assert_eq!(read.iter().map(|row| row.domain.as_str()).collect::<Vec<_>>(), ["example.com"]);
         assert!(requests.lock().unwrap().iter().all(|request| !request.contains(&id('b'))));
 
         // A fresh row takes the place of the one for the domain, never of the file that is not used.
@@ -572,7 +570,7 @@ mod tests {
         private("example.net", &settings("example.net", 'b'));
         private("example.org", &settings("example.org", 'c'));
 
-        let overview = load(&Context::new(&Silent), path).unwrap();
+        let overview = load(&Context::new(&Silent), &path.into()).unwrap();
         let detail = "[{\"code\":10000,\"message\":\"Authentication error\"}]";
         let expected = [
             [
@@ -604,7 +602,7 @@ mod tests {
     #[test]
     fn a_missing_file_says_what_is_required() {
         let directory = TempDir::new();
-        let error = load(&Context::new(&Silent), directory.0.join("missing.env")).unwrap_err();
+        let error = load(&Context::new(&Silent), &directory.0.join("missing.env").into()).unwrap_err();
         assert_eq!(
             describe(&error),
             "DOMAIN and CLOUDFLARE_API_TOKEN on the Settings screen are required; run setup on the Setup screen first"
@@ -617,7 +615,7 @@ mod tests {
         let directory = TempDir::new();
         // No DOMAIN at all: the file is incomplete, and says what is missing.
         let path = directory.config("DEST_EMAIL=owner@example.net\n");
-        let overview = load(&Context::new(&Silent), path).unwrap();
+        let overview = load(&Context::new(&Silent), &path.into()).unwrap();
         assert_eq!(overview.rows.len(), 1);
         let listed = &overview.rows[0];
         assert_eq!(listed.domain, "(no domain)");
@@ -627,7 +625,7 @@ mod tests {
         assert_eq!((listed.zone_text(), listed.routing_text()), ("not read".into(), "not read".into()));
         // An invalid DOMAIN value: the file is invalid, and says why.
         let path = directory.config("DOMAIN=invalid\nDEST_EMAIL=owner@example.net\n");
-        let overview = load(&Context::new(&Silent), path).unwrap();
+        let overview = load(&Context::new(&Silent), &path.into()).unwrap();
         assert_eq!(overview.rows.len(), 1);
         let listed = &overview.rows[0];
         assert_eq!(listed.domain, "(no domain)");
@@ -664,7 +662,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        let overview = load(&Context::new(&Silent), path).unwrap();
+        let overview = load(&Context::new(&Silent), &path.into()).unwrap();
         let rows = shown(&overview);
         assert_eq!(rows.len(), 2, "{rows:?}");
         // The default file: the Settings screen edits it, so it is named.
@@ -676,7 +674,7 @@ mod tests {
         // Another domain's file: the Settings screen does not edit it, so its own file is named.
         assert_eq!(rows[1][0], "example.net");
         let expected = format!(
-            "zone does not match DOMAIN or returned malformed data; check the configuration file {} and the Cloudflare dashboard",
+            "zone does not match DOMAIN or returned malformed data; check the settings for example.net in the configuration file {} and the Cloudflare dashboard",
             other.display()
         );
         assert_eq!(rows[1][4], expected);

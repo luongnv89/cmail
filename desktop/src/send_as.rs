@@ -1,21 +1,19 @@
 //! The Send as screen: the steps of `cmail send-as` as a checklist, for sending from your custom
 //! address in Gmail, under Google's notice that it removes third-party "Send as" from January 2027.
 //! The steps come from the core, so they are the ones `cmail send-as` prints. The screen only reads
-//! the configuration file: it changes nothing and opens nothing.
+//! the settings of one domain: it changes nothing and opens nothing.
 
-use crate::addresses::program;
-use cmail::config::Config;
+use crate::site::Site;
 use cmail::error::Result;
 use cmail::send_as::{Guide, SendAs, LINKS};
 use eframe::egui;
-use std::path::Path;
 
 /// The Send as screen draws the notice in every state, so a guide that fails to load still shows it.
 pub use cmail::send_as::NOTICE;
 
-/// The guide for the configuration file at `path`. It needs the settings receiving needs.
-pub fn load(path: &Path) -> Result<Guide> {
-    Ok(SendAs::check(Config::saved(path.to_path_buf())?)?.with_cmail(program(path)).guide())
+/// The guide for the domain of `site`. It needs the settings receiving needs.
+pub fn load(site: &Site) -> Result<Guide> {
+    Ok(SendAs::check(site.config()?)?.with_cmail(site.program()).guide())
 }
 
 /// What the screen says above the guide.
@@ -127,6 +125,7 @@ fn tick(ui: &mut egui::Ui, ticked: &mut bool, text: String) -> egui::Response {
 mod tests {
     use super::*;
     use crate::runner::describe;
+    use crate::site::tests::site;
     use crate::tests::{environment, TempDir};
     use crate::{send_as_view, State};
     use cmail::config;
@@ -138,7 +137,7 @@ mod tests {
 
     fn guide() -> Guide {
         let directory = TempDir::new();
-        load(&directory.config(READY)).unwrap()
+        load(&site(directory.config(READY))).unwrap()
     }
 
     fn window(state: State<Guide>) -> Harness<'static, Ticks> {
@@ -199,7 +198,7 @@ Password : Google App Password (NOT your Gmail password)
         let path = directory.0.join("my  mail : it's.env"); // two spaces, and the colon of a column
         std::fs::rename(directory.config(READY), &path).unwrap();
         let cmail = format!(r"cmail --config '{}/my  mail : it'\''s.env'", directory.0.display());
-        let item = with_commands(load(&path).unwrap());
+        let item = with_commands(load(&site(&path)).unwrap());
         for command in [format!("with {cmail} setup, then"), format!("({cmail} status shows")] {
             assert!(item.contains(&command), "{command}: {item}");
         }
@@ -213,7 +212,7 @@ Password : Google App Password (NOT your Gmail password)
         let path = config::default_path();
         std::fs::create_dir(path.parent().unwrap()).unwrap();
         std::fs::rename(directory.config(READY), &path).unwrap();
-        let item = with_commands(load(&path).unwrap());
+        let item = with_commands(load(&site(&path)).unwrap());
         for command in ["with cmail setup, then", "(cmail status shows"] {
             assert!(item.contains(command), "{command}: {item}");
         }
@@ -299,7 +298,7 @@ Password : Google App Password (NOT your Gmail password)
     fn a_file_without_what_receiving_needs_says_to_run_setup() {
         let _environment = environment();
         let directory = TempDir::new();
-        let error = load(&directory.config("DOMAIN=example.com\nADDRESSES=contact\n")).err().unwrap();
+        let error = load(&site(directory.config("DOMAIN=example.com\nADDRESSES=contact\n"))).err().unwrap();
         assert_eq!(
             describe(&error),
             "no DEST_EMAIL in config — run setup on the Setup screen first so receiving works"
@@ -321,7 +320,7 @@ Password : Google App Password (NOT your Gmail password)
         let _environment = environment();
         let directory = TempDir::new();
         let path = directory.0.join("config.env");
-        let error = load(&path).err().unwrap();
+        let error = load(&site(&path)).err().unwrap();
         assert_eq!(describe(&error), "no DOMAIN in config — run setup on the Setup screen first so receiving works");
         assert!(!path.exists(), "the screen only reads");
     }

@@ -1,15 +1,15 @@
-//! The Health screen: the checks of `cmail doctor` on the configuration file, each with its result
+//! The Health screen: the checks of `cmail doctor` on the settings of one domain, each with its result
 //! and what to do next. Offline, Cloudflare and GoDaddy are not asked, as with `cmail doctor --offline`.
 //! The checks only read: they change nothing.
 
 use crate::runner::AppWords;
-use cmail::config::{self, Config};
+use crate::site::Site;
+use cmail::config;
 use cmail::context::Context;
 use cmail::doctor::{self, Next};
 use cmail::error::{Result, Step, Words};
 use eframe::egui;
 use egui::accesskit::Role;
-use std::path::PathBuf;
 
 /// One check as the screen shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,10 +40,10 @@ impl Health {
     }
 }
 
-/// Run the checks on the configuration file at `path`. A missing or incomplete file is a check that
+/// Run the checks on the settings of `site`. A missing or incomplete file is a check that
 /// fails, not an error, so the screen can say what to do about it.
-pub fn load(ctx: &Context<'_>, path: PathBuf, offline: bool) -> Result<Health> {
-    let config = config::exists_or_link(&path).then(|| Config::saved(path));
+pub fn load(ctx: &Context<'_>, site: &Site, offline: bool) -> Result<Health> {
+    let config = config::exists_or_link(&site.settings_path()).then(|| site.config());
     // The Settings screen can correct a file it can read, not one it cannot.
     let readable = config.as_ref().is_some_and(|read| read.is_ok());
     // The app drops REGISTRAR from the environment, so without a file the registrar is the default one.
@@ -119,6 +119,7 @@ pub fn view(ui: &mut egui::Ui, health: &Health, offline: &mut Offline) -> bool {
 mod tests {
     use super::*;
     use crate::runner::tests::cloudflare;
+    use crate::site::tests::site;
     use crate::tests::{environment, Silent, TempDir};
     use crate::{health_view, State};
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -139,7 +140,7 @@ mod tests {
         std::env::set_var("CMAIL_CF_API", url);
         let directory = TempDir::new();
         let path = text.map_or_else(|| directory.0.join("config.env"), |text| directory.config(text));
-        let health = load(&Context::new(&Silent), path, offline).unwrap();
+        let health = load(&Context::new(&Silent), &site(path), offline).unwrap();
         let requests = requests.lock().unwrap().clone();
         (health, requests)
     }
@@ -282,7 +283,7 @@ mod tests {
         let path = directory.config(READY);
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let health = load(&Context::new(&Silent), path, true).unwrap();
+        let health = load(&Context::new(&Silent), &site(path), true).unwrap();
         let next = "selected config must have mode 600 (chmod 600 on the selected file).";
         assert_eq!(rows(&health), [("config", "fail", "configuration incomplete", next)]);
     }

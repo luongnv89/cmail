@@ -1,21 +1,24 @@
-//! The Settings screen: every setting of the configuration file, changed with the checks of
-//! `cmail config set`, and existing files imported as `cmail domains import` imports them.
+//! The Settings screen: every setting of one domain, changed with the checks of `cmail config set`, and existing
+//! files imported as `cmail domains import` imports them. A change is saved for the domain on screen.
 //!
 //! A token is shown only as set or not set. A new one is typed into a masked field that starts
 //! empty and is emptied when it is saved, so the window never holds or shows a token it could read
-//! back. Each change asks first; No changes nothing.
+//! back. Each change asks first; No changes nothing. With `domains.json` a token can be shared, so the question about
+//! it says which domains use it.
 //!
 //! Each setting's field has an id of its own, and a token field's state, undo history included, is
 //! dropped once it closes, so undo in another field never brings a typed token back.
 
 use crate::runner::describe;
-use cmail::config::{self, Config};
+use crate::site::{Home, Site};
+use cmail::config::{self, TokenSet};
 use cmail::context::Context;
 use cmail::domains;
-use cmail::error::{die, Result};
+use cmail::error::{config_error, die, Result};
+use cmail::store::shown;
 use eframe::egui;
 use egui::accesskit::{Live, Role};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// One setting as the screen shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,18 +29,21 @@ pub struct Setting {
     pub shown: String,
     /// What a change starts with: the value, unless it is a token or redacted.
     pub start: String,
+    /// A token of the domain's own beside `domains.json`: it cannot be removed, only replaced.
+    pub own_token: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// The domain they are for: a change is saved for it, also when another domain is the default one by then.
+    /// With `domains.json`, an import adds to both files instead of copying files.
+    pub site: Site,
     /// Every setting; none when the file does not exist.
     pub rows: Vec<Setting>,
     /// What the last change did, or why it did not.
     pub outcome: Option<std::result::Result<Vec<String>, String>>,
     /// The outcome is of an import, so it is shown under Import; else under the settings.
     pub import: bool,
-    /// `domains.json` is beside the file, so an import adds to both instead of copying files.
-    pub split: bool,
 }
 
 impl Settings {
@@ -55,13 +61,12 @@ impl Settings {
     }
 }
 
-/// Every setting the file at `path` saves, as `cmail config show` shows them.
-pub fn load(path: &Path) -> Result<Settings> {
-    let split = is_split(path);
-    if !config::exists_or_link(path) {
-        return Ok(Settings { rows: Vec::new(), outcome: None, import: false, split });
+/// Every setting saved for the domain of `site`, as `cmail config show` shows them.
+pub fn load(site: Site) -> Result<Settings> {
+    if !config::exists_or_link(&site.settings_path()) {
+        return Ok(Settings { site, rows: Vec::new(), outcome: None, import: false });
     }
-    let config = Config::saved(path.to_path_buf())?;
+    let config = site.config()?;
     let rows = config::KEYS
         .into_iter()
         .map(|key| {
@@ -73,15 +78,11 @@ pub fn load(path: &Path) -> Result<Settings> {
                 (false, false) => value.clone(),
             };
             let start = if value == "<redacted>" { String::new() } else { value };
-            Setting { key, secret, shown, start }
+            let own_token = secret && config.token_key(key).is_some_and(|used| used != key);
+            Setting { key, secret, shown, start, own_token }
         })
         .collect();
-    Ok(Settings { rows, outcome: None, import: false, split })
-}
-
-/// Whether [`domains::import`] finds `domains.json` beside `path`; one that cannot be read is reported by it.
-fn is_split(path: &Path) -> bool {
-    !matches!(config::store_beside(path), Ok(None))
+    Ok(Settings { site, rows, outcome: None, import: false })
 }
 
 /// What the user asked the screen to change.
@@ -91,39 +92,95 @@ pub enum Action {
 }
 
 /// Save one setting once the user approves it; then the settings as they are now, with the outcome.
-pub fn save(ctx: &Context<'_>, path: PathBuf, key: &'static str, value: String) -> Result<Settings> {
-    let saved = set(ctx, &path, key, &value);
-    load(&path).map(|settings| Settings { outcome: Some(saved.map_err(|error| describe(&error))), ..settings })
+pub fn save(ctx: &Context<'_>, site: Site, key: &'static str, value: String) -> Result<Settings> {
+    let saved = set(ctx, &site, key, &value);
+    load(site).map(|settings| Settings { outcome: Some(saved.map_err(|error| describe(&error))), ..settings })
 }
 
-fn set(ctx: &Context<'_>, path: &Path, key: &'static str, value: &str) -> Result<Vec<String>> {
+fn set(ctx: &Context<'_>, site: &Site, key: &'static str, value: &str) -> Result<Vec<String>> {
     config::check_value(key, value)?;
+    site.check_place()?;
     let change = match (value.is_empty(), config::is_secret(key)) {
         (true, _) => "Clear",
         (false, true) => "Replace",
         (false, false) => "Change",
     };
-    if !ctx.prompts.confirm(&format!("{change} {key} in {}?", path.display())) {
+    if site.is_split() && config::is_secret(key) {
+        return set_token(ctx, site, change, key, value);
+    }
+    if site.is_split() {
+        refuse_unsaved(site, key, value)?;
+    }
+    let of_domain = match site.domain() {
+        domain if site.is_split() && !domain.is_empty() => format!(" for {domain}"),
+        _ => String::new(),
+    };
+    if !ctx.prompts.confirm(&format!("{change} {key}{of_domain} in {}?", site.settings_path().display())) {
         return die("cancelled — nothing was changed");
     }
-    config::set_checked(|| Config::saved(path.to_path_buf()), None, key, value)?;
+    site.check_place()?; // again: the question can stay open for long
+    config::set_checked(|| site.config(), None, key, value)?;
     Ok(vec![format!("Updated {key} (value hidden).")])
 }
 
-/// Import configuration files as `cmail domains import` does with `path` as the default file, once the
-/// user approves it; then the settings as they are now, with the outcome.
-pub fn import(ctx: &Context<'_>, path: PathBuf, sources: Vec<PathBuf>) -> Result<Settings> {
-    let imported = copy(ctx, &path, &sources);
-    let outcome = Some(imported.map_err(|error| describe(&error)));
-    load(&path).map(|settings| Settings { outcome, import: true, ..settings })
+/// The core's refusal of a change that `domains.json` never takes, to be shown instead of a question: another DOMAIN,
+/// or a setting without a domain to save it for. This saves nothing. DRY_RUN is refused after the question, as the core
+/// refuses it only while it saves.
+fn refuse_unsaved(site: &Site, key: &str, value: &str) -> Result<()> {
+    let saved = site.config()?;
+    if saved.token_key(key).is_none() {
+        return Ok(()); // domains.json is gone by now, and a single file takes every setting
+    }
+    match key {
+        "DOMAIN" => config::set_checked(|| Ok(saved), None, key, value),
+        _ if site.domain().is_empty() => saved.check_saveable(),
+        _ => Ok(()),
+    }
 }
 
-fn copy(ctx: &Context<'_>, path: &Path, sources: &[PathBuf]) -> Result<Vec<String>> {
+/// Change the token `key` that the domain uses beside `domains.json`: its own if it names one, else the shared one.
+/// The question says which domains use it, as they all get the new one.
+fn set_token(ctx: &Context<'_>, site: &Site, change: &str, key: &str, value: &str) -> Result<Vec<String>> {
+    let store = config::store_beside(site.file())?.unwrap_or_default();
+    let named = store.token_key(site.domain(), key);
+    let saved = named.as_deref().unwrap_or(key);
+    let users = store.users_of(key, saved);
+    if named.is_some() && value.is_empty() {
+        return config_error(format!("the token for {} must not be empty; nothing was saved", shown(&users)));
+    }
+    let used = match users.len() {
+        0 => "No domain uses it".to_string(),
+        1 => format!("Only {} uses it", users[0]),
+        count => format!("{count} domains use it: {}", shown(&users)),
+    };
+    if !ctx.prompts.confirm(&format!("{change} {saved} in {}? {used}", site.file().display())) {
+        return die("cancelled — nothing was changed");
+    }
+    site.check_place()?;
+    match config::set_token(site.file(), key, None, named.is_some().then_some(site.domain()), value)? {
+        TokenSet::Saved { key, .. } => Ok(vec![format!("Updated {key} (value hidden).")]),
+        // Another program changed domains.json since the question: the shared one needs a question of its own.
+        TokenSet::Shared { .. } => {
+            config_error(format!("{} uses the shared token now; nothing was saved — press Reload first", site.domain()))
+        }
+    }
+}
+
+/// Import configuration files as `cmail domains import` does with the app's file as the default one, once the
+/// user approves it; then the settings as they are now, with the outcome.
+pub fn import(ctx: &Context<'_>, home: &Home, sources: Vec<PathBuf>) -> Result<Settings> {
+    let imported = copy(ctx, &home.site_if_any(), &sources);
+    let outcome = Some(imported.map_err(|error| describe(&error)));
+    load(home.site_if_any()).map(|settings| Settings { outcome, import: true, ..settings })
+}
+
+fn copy(ctx: &Context<'_>, site: &Site, sources: &[PathBuf]) -> Result<Vec<String>> {
+    let path = site.file();
     for source in sources {
         ctx.info(&source.display().to_string());
     }
-    let question = if is_split(path) {
-        let store = path.with_file_name("domains.json");
+    let question = if site.is_split() {
+        let store = site.settings_path();
         format!("Add the settings in these files to {} and their tokens to {}?", store.display(), path.display())
     } else {
         let folder = path.with_file_name("domains");
@@ -292,7 +349,7 @@ pub fn view(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<A
     }
     ui.add_space(12.0);
     crate::subheading(ui, "Import configuration files");
-    let label = ui.label(if settings.split {
+    let label = ui.label(if settings.site.is_split() {
         "Add the domains in existing .env-* files: their settings to domains.json beside the configuration file, and \
          their tokens to the configuration file. A token becomes the shared one if there is none yet; one that \
          differs from the shared token is saved for its domain only. The files themselves are not changed. Give one \
@@ -350,14 +407,18 @@ fn outcome(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) {
 fn change(ui: &mut egui::Ui, settings: &Settings, form: &mut Form) -> Option<Action> {
     let (key, typed) = form.editing.as_mut()?;
     let key = *key;
-    let secret = settings.rows.iter().any(|row| row.key == key && row.secret);
+    let row = settings.rows.iter().find(|row| row.key == key);
+    let (secret, own_token) = row.map_or((false, false), |row| (row.secret, row.own_token));
     ui.add_space(8.0);
     let heading = if secret { format!("Replacing {key}") } else { format!("Changing {key}") };
     crate::subheading(ui, &heading);
-    let hint = if secret {
-        "Type the new token. It is saved as typed and never shown. An empty field removes the token."
-    } else {
-        "An empty field clears the setting."
+    let hint = match (secret, own_token) {
+        (true, true) => {
+            "Type the new token. It is saved as typed and never shown. The field must not be empty: this domain has a \
+             token of its own."
+        }
+        (true, false) => "Type the new token. It is saved as typed and never shown. An empty field removes the token.",
+        (false, _) => "An empty field clears the setting.",
     };
     let label = ui.label(format!("New value of {key}. {hint}"));
     let field = ui.add(egui::TextEdit::singleline(typed).id(field_id(key)).password(secret)).labelled_by(label.id);
@@ -429,12 +490,15 @@ mod tests {
     use super::*;
     use crate::runner::tests::{done, question};
     use crate::runner::{Answer, Kind, Operation, Workers};
+    use crate::site::tests::site;
     use crate::tests::{tree_text, TempDir};
     use crate::{settings_view, State};
+    use cmail::config::Config;
     use cmail::forward::quoted;
     use egui_kittest::kittest::{NodeT, Queryable};
     use egui_kittest::Harness;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     const OLD: &str = "synthetic-old-token-41c7";
     const NEW: &str = "synthetic-new-token-8d2b";
@@ -448,10 +512,14 @@ mod tests {
 
     /// A change run as the window runs it. Its question, if it asks one, gets `answer`.
     fn run(path: &Path, action: Action, answer: Option<Answer>) -> (Option<(Vec<String>, Kind)>, Settings) {
-        let path = path.to_path_buf();
+        run_on(site(path), action, answer)
+    }
+
+    /// [`run`] with the settings of `site` on screen.
+    fn run_on(site: Site, action: Action, answer: Option<Answer>) -> (Option<(Vec<String>, Kind)>, Settings) {
         let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| match action {
-            Action::Save { key, value } => save(ctx, path, key, value),
-            Action::Import(sources) => import(ctx, path, sources),
+            Action::Save { key, value } => save(ctx, site, key, value),
+            Action::Import(sources) => import(ctx, &site.file().to_path_buf().into(), sources),
         });
         let asked = answer.map(|answer| {
             let asked = question(&operation);
@@ -499,7 +567,7 @@ mod tests {
     fn every_setting_is_shown_and_a_token_only_as_set_or_not_set() {
         let directory = TempDir::new();
         let path = file(&directory);
-        let settings = load(&path).unwrap();
+        let settings = load(site(&path)).unwrap();
         assert_eq!(settings.rows.iter().map(|row| row.key).collect::<Vec<_>>(), config::KEYS);
         assert_eq!(shown(&settings, "DOMAIN"), ("example.com".into(), "example.com".into()));
         assert_eq!(shown(&settings, "CLOUDFLARE_API_TOKEN"), ("set".into(), String::new()));
@@ -520,14 +588,14 @@ mod tests {
     fn a_value_with_a_token_in_it_is_neither_shown_nor_offered_for_a_change() {
         let directory = TempDir::new();
         let path = directory.config(&format!("DOMAIN=example.com\nNOTIFY_FROM={}\n", "n".repeat(40)));
-        let settings = load(&path).unwrap();
+        let settings = load(site(&path)).unwrap();
         assert_eq!(shown(&settings, "NOTIFY_FROM"), ("<redacted>".into(), String::new()));
     }
 
     #[test]
     fn a_missing_file_says_how_to_create_it_and_still_offers_import() {
         let directory = TempDir::new();
-        let settings = load(&directory.0.join("config.env")).unwrap();
+        let settings = load(site(directory.0.join("config.env"))).unwrap();
         assert_eq!(settings.rows, []);
         let window = window(settings);
         window.get_by_label("No configuration file yet");
@@ -577,7 +645,7 @@ mod tests {
         let no_token = |texts: Vec<String>, when: &str| {
             assert!(texts.iter().all(|text| !text.contains(OLD) && !text.contains(NEW)), "{when}: {texts:?}");
         };
-        let mut window = window(load(&path).unwrap());
+        let mut window = window(load(site(&path)).unwrap());
         no_token(tree_text(&window), "before");
         window.get_by_label("Replace CLOUDFLARE_API_TOKEN").click();
         window.run();
@@ -623,7 +691,7 @@ mod tests {
             window.run();
         };
         for close in ["Cancel", "Save", "Change DOMAIN"] {
-            let mut window = window(load(&path).unwrap());
+            let mut window = window(load(site(&path)).unwrap());
             window.get_by_label("Replace CLOUDFLARE_API_TOKEN").click();
             window.run();
             window.get_by_role(Role::PasswordInput).type_text(NEW);
@@ -649,7 +717,7 @@ mod tests {
     #[test]
     fn a_public_value_stays_typed_until_it_is_saved_and_cancel_drops_it() {
         let directory = TempDir::new();
-        let mut window = window(load(&file(&directory)).unwrap());
+        let mut window = window(load(site(file(&directory))).unwrap());
         window.get_by_label("Change DOMAIN").click();
         window.run();
         let field = window.get_by_role(Role::TextInput);
@@ -682,7 +750,7 @@ mod tests {
                     *change = asked;
                 }
             },
-            (load(path).unwrap(), Form::default(), None),
+            (load(site(path)).unwrap(), Form::default(), None),
         );
         harness.set_size(size).run();
         harness
@@ -1014,7 +1082,7 @@ mod tests {
         for (path, said, other) in
             [(file(&single), COPIED, ADDED), (split(&both), ADDED, COPIED), (missing, ADDED, COPIED)]
         {
-            let window = window(load(&path).unwrap());
+            let window = window(load(site(&path)).unwrap());
             window.get_by_label(said);
             assert_eq!(window.query_all_by_label(other).count(), 0, "{}", path.display());
         }
@@ -1034,7 +1102,7 @@ mod tests {
     #[test]
     fn import_says_what_is_wrong_with_the_typed_files_or_asks_for_them() {
         let directory = TempDir::new();
-        let mut window = window(load(&file(&directory)).unwrap());
+        let mut window = window(load(site(file(&directory))).unwrap());
         window.get_by_label("Import").click();
         window.run();
         let error = "Give the full path of at least one file.";
@@ -1052,5 +1120,152 @@ mod tests {
             matches!(&window.state().1, Some(Action::Import(paths)) if paths == &[PathBuf::from("/home/me/.env-example.org")])
         );
         assert_eq!(window.query_all_by_label("Give the full path of at least one file.").count(), 0);
+    }
+
+    /// Save `value` for the domain of `site`; the question it asked.
+    fn save_for(site: Site, key: &'static str, value: &str, answer: Answer) -> (Kind, Settings) {
+        let (asked, settings) = run_on(site, save_of(key, value), Some(answer));
+        (asked.unwrap().1, settings)
+    }
+
+    /// example.com, the default domain, and example.net use the shared token, and example.org its own one.
+    fn three(directory: &TempDir) -> PathBuf {
+        let store = |default: &str| {
+            serde_json::json!({"version": 1, "default": default, "domains": {
+                "example.com": {"destination": "com@example.net"}, "example.net": {},
+                "example.org": {"destination": "org@example.net", "token": "client"}}})
+        };
+        let tokens = format!("CLOUDFLARE_API_TOKEN={OLD}\nCLOUDFLARE_API_TOKEN__CLIENT={OLD}\n");
+        crate::site::tests::split(directory, &tokens, &store("example.com"))
+    }
+
+    #[test]
+    fn with_domains_json_a_setting_is_saved_for_the_domain_on_screen() {
+        let directory = TempDir::new();
+        let env = three(&directory);
+        let settings = load(site(&env)).unwrap();
+        assert_eq!(shown(&settings, "DOMAIN").0, "example.com");
+        assert_eq!(shown(&settings, "DEST_EMAIL").0, "com@example.net");
+        // Another program changes the default domain while the settings are on screen.
+        cmail::domains::set_default(&env, "example.org").unwrap();
+        let (asked, settings) = save_for(settings.site, "DEST_EMAIL", "new@example.net", Answer::Yes);
+        let store = directory.0.join("domains.json");
+        assert_eq!(asked, Kind::Confirm(format!("Change DEST_EMAIL for example.com in {}?", store.display())));
+        assert_eq!(outcome(&settings), Ok(vec!["Updated DEST_EMAIL (value hidden).".into()]));
+        assert_eq!(shown(&settings, "DEST_EMAIL").0, "new@example.net");
+        let saved = |domain| Config::saved_in_split(env.clone(), domain).unwrap().get("DEST_EMAIL").to_string();
+        assert_eq!((saved("example.com"), saved("example.org")), ("new@example.net".into(), "org@example.net".into()));
+    }
+
+    #[test]
+    fn with_domains_json_a_change_that_is_never_saved_is_refused_without_a_question() {
+        let fixed = "DOMAIN cannot be changed: domains.json has the settings of each domain; nothing was saved";
+        let none = "the domain is required, because domains.json has the settings of each domain; nothing was saved";
+        let directory = TempDir::new();
+        let env = three(&directory);
+        let store = directory.0.join("domains.json");
+        let refuse = |site: Site, key: &'static str, value: &str, refused: &str| {
+            let before = [&env, &store].map(|path| std::fs::read(path).unwrap());
+            let (asked, settings) = run_on(site, save_of(key, value), None);
+            assert_eq!((asked, outcome(&settings)), (None, Err(refused.into())), "{key}");
+            assert_eq!([&env, &store].map(|path| std::fs::read(path).unwrap()), before, "{key}");
+        };
+        refuse(site(&env), "DOMAIN", "example.net", fixed);
+        // Several domains and no default: the screen has no domain to save a setting for.
+        let text = std::fs::read_to_string(&store).unwrap();
+        let mut without: serde_json::Value = serde_json::from_str(&text).unwrap();
+        without.as_object_mut().unwrap().remove("default");
+        std::fs::write(&store, without.to_string()).unwrap();
+        let no_domain = Home::from(env.clone()).site_if_any();
+        assert_eq!(no_domain.domain(), "");
+        let settings = [("DEST_EMAIL", "a@example.net"), ("ADDRESSES", ""), ("DRY_RUN", "1")];
+        for (key, value, refused) in
+            settings.map(|(key, value)| (key, value, none)).into_iter().chain([("DOMAIN", "example.net", fixed)])
+        {
+            refuse(no_domain.clone(), key, value, refused);
+        }
+    }
+
+    #[test]
+    fn the_token_field_promises_to_remove_only_a_token_that_can_be_removed() {
+        const REMOVES: &str =
+            "Type the new token. It is saved as typed and never shown. An empty field removes the token.";
+        const OWN: &str =
+            "Type the new token. It is saved as typed and never shown. The field must not be empty: this \
+            domain has a token of its own.";
+        let (single, beside) = (TempDir::new(), TempDir::new());
+        let home = Home::from(three(&beside));
+        let token = "CLOUDFLARE_API_TOKEN";
+        for (site, key, hint) in [
+            (site(file(&single)), token, REMOVES),
+            (home.site_of("example.com"), token, REMOVES),
+            (home.site_of("example.org"), "GDDY_PAT", REMOVES),
+            (home.site_of("example.org"), token, OWN),
+        ] {
+            let domain = site.domain().to_string();
+            let mut window = window(load(site).unwrap());
+            window.get_by_label(&format!("Replace {key}")).click();
+            window.run();
+            let said = format!("New value of {key}. {hint}");
+            assert!(tree_text(&window).contains(&said), "{domain}, {key}: {:?}", tree_text(&window));
+        }
+    }
+
+    /// `cmail config migrate` can move the settings while they are on screen. A token of the file is then the shared
+    /// one, so it is not replaced before the screen knows that.
+    #[test]
+    fn a_change_waits_for_a_reload_once_the_settings_have_moved() {
+        let moved = "another program has moved the settings; nothing was saved — press Reload first";
+        let store = serde_json::json!({"version": 1, "domains": {"example.com": {}, "example.org": {}}});
+        let tokens = format!("CLOUDFLARE_API_TOKEN={OLD}\n");
+        for own in [false, true] {
+            let directory = TempDir::new();
+            let env = crate::site::tests::private(&directory, ".env", &format!("DOMAIN=example.org\n{tokens}"));
+            let text = format!("DOMAIN=example.com\n{tokens}");
+            let file = crate::site::tests::private(&directory, "domains/example.com.env", &text);
+            let settings = load(site(if own { &file } else { &env })).unwrap();
+            assert!(!settings.site.is_split());
+            std::fs::remove_file(&file).unwrap();
+            crate::site::tests::split(&directory, &tokens, &store);
+            for (key, value) in [("CLOUDFLARE_API_TOKEN", NEW), ("DEST_EMAIL", "new@example.net")] {
+                let (asked, settings) = run_on(settings.site.clone(), save_of(key, value), None);
+                assert_eq!((asked, outcome(&settings)), (None, Err(moved.into())), "{key}");
+            }
+            assert_eq!(std::fs::read_to_string(&env).unwrap(), tokens);
+        }
+    }
+
+    #[test]
+    fn with_domains_json_a_token_is_replaced_only_after_a_question_that_says_who_uses_it() {
+        let directory = TempDir::new();
+        let env = three(&directory);
+        let home = Home::from(env.clone());
+        let tokens = || {
+            let saved = Config::saved(env.clone()).unwrap();
+            ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN__CLIENT"].map(|key| saved.get(key).to_string())
+        };
+        let shared =
+            format!("Replace CLOUDFLARE_API_TOKEN in {}? 2 domains use it: example.com, example.net", env.display());
+        let own = format!("Replace CLOUDFLARE_API_TOKEN__CLIENT in {}? Only example.org uses it", env.display());
+        for (domain, question, key, left) in [
+            ("example.com", shared, "CLOUDFLARE_API_TOKEN", [NEW, OLD]),
+            ("example.org", own, "CLOUDFLARE_API_TOKEN__CLIENT", [NEW, NEW]),
+        ] {
+            let before = tokens();
+            let token = "CLOUDFLARE_API_TOKEN";
+            let (asked, settings) = save_for(home.site_of(domain), token, NEW, Answer::No);
+            assert_eq!(asked, Kind::Confirm(question));
+            assert_eq!(outcome(&settings), Err("cancelled — nothing was changed".into()));
+            assert_eq!(tokens(), before);
+            let (_, settings) = save_for(home.site_of(domain), token, NEW, Answer::Yes);
+            assert_eq!(outcome(&settings), Ok(vec![format!("Updated {key} (value hidden).")]));
+            assert_eq!(tokens(), left);
+        }
+        // A domain that names a token cannot be left without one, as in cmail config set.
+        let (asked, settings) = run_on(home.site_of("example.org"), save_of("CLOUDFLARE_API_TOKEN", ""), None);
+        assert_eq!(asked, None, "it cannot be done, so it is not asked");
+        let refused = "the token for example.org must not be empty; nothing was saved";
+        assert_eq!(outcome(&settings), Err(refused.into()));
+        assert_eq!(tokens(), [NEW, NEW]);
     }
 }
