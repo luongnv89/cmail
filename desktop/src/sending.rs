@@ -642,7 +642,7 @@ fn table(ui: &mut egui::Ui, checks: &[Check]) {
     });
 }
 
-/// What the plan's next steps run after `cmail` or `cmail --config FILE`. A command ends where
+/// What the plan's next steps run after `cmail`, `--config FILE` and `--domain NAME`. A command ends where
 /// one of these does; the words around it ("Run", "first.", "in a terminal") are not part of it.
 const COMMANDS: [&str; 3] = ["config set CF_SENDING_TOKEN --stdin", "sending enable", "setup"];
 
@@ -657,8 +657,10 @@ fn commands(text: &str) -> Vec<std::ops::Range<usize>> {
             continue;
         }
         let mut end = from;
-        if let Some(rest) = text[end..].strip_prefix(" --config ") {
-            end += " --config ".len() + word(rest);
+        for option in [" --config ", " --domain "] {
+            if let Some(rest) = text[end..].strip_prefix(option) {
+                end += option.len() + word(rest);
+            }
         }
         let tail = text[end..].strip_prefix(' ').and_then(|rest| {
             COMMANDS.into_iter().find(|command| {
@@ -925,6 +927,8 @@ pub mod tests {
             .collect();
         assert_eq!(mono, [format!("{path} sending enable").as_str(), "cmail config set CF_SENDING_TOKEN --stdin"]);
         assert_eq!(commands("Run cmail setup first.").first(), Some(&(4..15)));
+        let split = format!("{path} --domain example.com sending enable");
+        assert_eq!(commands(&split).first(), Some(&(0..split.len())), "as it is named with domains.json");
         assert!(commands("Add TXT _dmarc v=DMARC1; p=none; in Cloudflare DNS, then rerun.").is_empty());
         assert!(commands("Run mycmail setup, or cmail setupx.").is_empty(), "only cmail's own commands");
     }

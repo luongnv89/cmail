@@ -11,10 +11,10 @@
 
 use crate::runner::describe;
 use crate::site::{Home, Site};
-use cmail::config;
+use cmail::config::{self, TokenSet};
 use cmail::context::Context;
 use cmail::domains;
-use cmail::error::{die, Result};
+use cmail::error::{config_error, die, Result};
 use cmail::store::shown;
 use eframe::egui;
 use egui::accesskit::{Live, Role};
@@ -122,6 +122,9 @@ fn set_token(ctx: &Context<'_>, site: &Site, change: &str, key: &str, value: &st
     let named = store.token_key(site.domain(), key);
     let saved = named.as_deref().unwrap_or(key);
     let users = store.users_of(key, saved);
+    if named.is_some() && value.is_empty() {
+        return config_error(format!("the token for {} must not be empty; nothing was saved", shown(&users)));
+    }
     let used = match users.len() {
         0 => "No domain uses it".to_string(),
         1 => format!("Only {} uses it", users[0]),
@@ -130,8 +133,13 @@ fn set_token(ctx: &Context<'_>, site: &Site, change: &str, key: &str, value: &st
     if !ctx.prompts.confirm(&format!("{change} {saved} in {}? {used}", site.file().display())) {
         return die("cancelled — nothing was changed");
     }
-    config::set_token(site.file(), key, None, named.is_some().then_some(site.domain()), value)?;
-    Ok(vec![format!("Updated {saved} (value hidden).")])
+    match config::set_token(site.file(), key, None, named.is_some().then_some(site.domain()), value)? {
+        TokenSet::Saved { key, .. } => Ok(vec![format!("Updated {key} (value hidden).")]),
+        // Another program changed domains.json since the question: the shared one needs a question of its own.
+        TokenSet::Shared { .. } => {
+            config_error(format!("{} uses the shared token now; nothing was saved — press Reload first", site.domain()))
+        }
+    }
 }
 
 /// Import configuration files as `cmail domains import` does with the app's file as the default one, once the
@@ -476,10 +484,14 @@ mod tests {
 
     /// A change run as the window runs it. Its question, if it asks one, gets `answer`.
     fn run(path: &Path, action: Action, answer: Option<Answer>) -> (Option<(Vec<String>, Kind)>, Settings) {
-        let path = path.to_path_buf();
+        run_on(site(path), action, answer)
+    }
+
+    /// [`run`] with the settings of `site` on screen.
+    fn run_on(site: Site, action: Action, answer: Option<Answer>) -> (Option<(Vec<String>, Kind)>, Settings) {
         let operation = Operation::start(&Workers::default(), &egui::Context::default(), move |ctx| match action {
-            Action::Save { key, value } => save(ctx, site(path), key, value),
-            Action::Import(sources) => import(ctx, &path.into(), sources),
+            Action::Save { key, value } => save(ctx, site, key, value),
+            Action::Import(sources) => import(ctx, &site.file().to_path_buf().into(), sources),
         });
         let asked = answer.map(|answer| {
             let asked = question(&operation);
@@ -1082,15 +1094,10 @@ mod tests {
         assert_eq!(window.query_all_by_label("Give the full path of at least one file.").count(), 0);
     }
 
-    /// Save `value` as the window does for the settings on screen, those of `site`; the question it asked.
+    /// Save `value` for the domain of `site`; the question it asked.
     fn save_for(site: Site, key: &'static str, value: &str, answer: Answer) -> (Kind, Settings) {
-        let value = value.to_string();
-        let run = move |ctx: &Context<'_>| save(ctx, site, key, value);
-        let operation = Operation::start(&Workers::default(), &egui::Context::default(), run);
-        let asked = question(&operation);
-        let kind = asked.kind.clone();
-        asked.answer(answer);
-        (kind, done(&operation).0.unwrap())
+        let (asked, settings) = run_on(site, save_of(key, value), Some(answer));
+        (asked.unwrap().1, settings)
     }
 
     /// example.com, the default domain, and example.net use the shared token, and example.org its own one.
@@ -1149,7 +1156,8 @@ mod tests {
             assert_eq!(tokens(), left);
         }
         // A domain that names a token cannot be left without one, as in cmail config set.
-        let (_, settings) = save_for(home.site_of("example.org"), "CLOUDFLARE_API_TOKEN", "", Answer::Yes);
+        let (asked, settings) = run_on(home.site_of("example.org"), save_of("CLOUDFLARE_API_TOKEN", ""), None);
+        assert_eq!(asked, None, "it cannot be done, so it is not asked");
         let refused = "the token for example.org must not be empty; nothing was saved";
         assert_eq!(outcome(&settings), Err(refused.into()));
         assert_eq!(tokens(), [NEW, NEW]);

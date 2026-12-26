@@ -27,7 +27,7 @@ mod site;
 mod startup;
 mod theme;
 
-use cmail::config::{self, Config};
+use cmail::config;
 use domains::Overview;
 use eframe::egui;
 use egui::accesskit::{Live, Role};
@@ -666,17 +666,17 @@ impl eframe::App for App {
     }
 }
 
-/// The configuration file and which tokens it holds, never their values.
+/// The configuration file and which tokens the screens for one domain use, never their values.
 struct Header {
     config: PathBuf,
-    /// Each secret setting by its name in the window, and whether the file sets it.
+    /// Each secret setting by its name in the window, and whether it is set, as the Settings screen shows it.
     tokens: Vec<(&'static str, bool)>,
 }
 
 impl Header {
     /// A file that cannot be read sets no token; the load then says why.
     fn read(home: &Home) -> Header {
-        let saved = Config::saved(home.file().to_path_buf()).ok();
+        let saved = home.site_if_any().config().ok();
         let tokens = config::KEYS
             .into_iter()
             .filter(|key| config::is_secret(key))
@@ -2288,6 +2288,17 @@ mod tests {
         // The sidebar scrolls in what its bottom margin of 20 leaves.
         let rect = window.get_by_label("Settings").rect();
         assert!(rect.bottom() <= 8.0 + 420.0 - 20.0, "Settings is cut off: {rect:?}");
+    }
+
+    #[test]
+    fn the_sidebar_and_the_settings_say_the_same_about_a_token_of_its_own() {
+        let directory = TempDir::new();
+        let store = serde_json::json!({"version": 1, "domains": {"example.com": {"token": "client"}}});
+        let env = site::tests::split(&directory, "CLOUDFLARE_API_TOKEN__CLIENT=synthetic-token\n", &store);
+        let home = Home::from(env);
+        assert!(Header::read(&home).tokens.contains(&(token_name("CLOUDFLARE_API_TOKEN"), true)));
+        let settings = settings::load(home.site().unwrap()).unwrap();
+        assert!(settings.rows.iter().any(|row| row.key == "CLOUDFLARE_API_TOKEN" && row.shown == "set"));
     }
 
     #[test]

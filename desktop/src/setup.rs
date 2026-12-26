@@ -54,7 +54,7 @@ const TOKEN_GONE: &str = "The token saved for that domain is no longer there; ch
 pub struct Request {
     pub site: Site,
     pub overrides: Overrides,
-    /// Whether a first domain goes to a new `domains.json`: [`Home::may_start`].
+    /// Whether it may be the first domain of a new `domains.json`: [`Home::may_start`].
     pub may_start: bool,
 }
 
@@ -375,7 +375,7 @@ impl Wizard {
             }
             overrides
         };
-        let request = Request { site, overrides, may_start: home.may_start() };
+        let request = Request { may_start: home.may_start(&site), site, overrides };
         Ok(if preview { Action::Preview(request) } else { Action::Run(request) })
     }
 }
@@ -482,8 +482,7 @@ pub(crate) fn run(ctx: &Context<'_>, request: Request) -> Result<Ran> {
 pub fn view(ui: &mut egui::Ui, wizard: &mut Wizard, home: &Home) -> Option<Action> {
     if !std::mem::replace(&mut wizard.filled, true) && wizard.domain.is_empty() {
         // domains.json is for several domains, so there the form starts empty, for another one.
-        let site = home.site().ok().filter(|site| !site.is_split());
-        wizard.domain = site.map(|site| site.domain().to_string()).unwrap_or_default();
+        wizard.domain = home.own_domain().unwrap_or_default();
     }
     let target = target(home, &wizard.domain);
     let status = match (&wizard.running, &wizard.outcome) {
@@ -1765,6 +1764,30 @@ pub mod tests {
         window.get_by_label("Receiving is set up");
         assert!(!env.with_file_name("domains.json").exists());
         assert_eq!(Config::saved(env).unwrap().get("DOMAIN"), "example.com");
+    }
+
+    /// The v0.8.0 layout is not a fresh start: a further domain gets a file of its own there.
+    #[test]
+    fn a_further_domain_at_the_default_location_gets_its_own_file() {
+        let directory = TempDir::new();
+        let other = settings("other.example", "synthetic-token");
+        let env = crate::site::tests::private(&directory, "cmail/.env", &other);
+        let (mut window, default) = open_default(&directory, false);
+        assert_eq!(default, env);
+        window.state_mut().wizard.domain = "example.com".into();
+        window.run();
+        type_into(&mut window, Role::TextInput, "Inbox that receives the mail", "owner@example.net");
+        type_into(&mut window, Role::PasswordInput, "Cloudflare API token", "synthetic-token");
+        press(&mut window, START);
+        press(&mut window, "Yes");
+        window.get_by_label("Receiving is set up");
+        let own = env.with_file_name("domains").join("example.com.env");
+        assert_eq!(Config::saved(own.clone()).unwrap().get("CF_ZONE_ID"), ZONE);
+        let folder: Vec<_> =
+            std::fs::read_dir(own.parent().unwrap()).unwrap().map(|file| file.unwrap().path()).collect();
+        assert_eq!(folder, [own], "no other file is created");
+        assert!(!env.with_file_name("domains.json").exists());
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), other, "the other domain's file is not changed");
     }
 
     #[test]

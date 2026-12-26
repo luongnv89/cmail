@@ -49,9 +49,10 @@ impl Home {
         &self.file
     }
 
-    /// Whether a first domain goes to a new `domains.json`, as `cmail setup` decides it.
-    pub fn may_start(&self) -> bool {
-        !self.chosen && self.file == config::default_path()
+    /// Whether setup of `site` may create `domains.json` for a first domain, as `cmail setup` decides it: only on
+    /// the default file, never on a file that a domain has beside it.
+    pub fn may_start(&self, site: &Site) -> bool {
+        !self.chosen && site.file() == config::default_path()
     }
 
     /// Every configured domain, as `cmail domains list` lists them. The path of a file whose domain has moved to
@@ -92,6 +93,14 @@ impl Home {
             let place = Place::at(&self.file).unwrap_or_else(|_| Place::File(self.file.clone()));
             Site { domain: String::new(), place }
         })
+    }
+
+    /// The domain that the app's file is for, by itself. None when it is for none, or for those in `domains.json`.
+    pub fn own_domain(&self) -> Option<String> {
+        match Place::at(&self.file).ok()? {
+            Place::Split { domain, .. } => domain,
+            Place::File(_) => Some(self.site().ok()?.domain).filter(|domain| !domain.is_empty()),
+        }
     }
 
     /// The domain named `domain`, configured or not, where `cmail --domain` finds its settings or would put them.
@@ -304,6 +313,8 @@ pub mod tests {
         assert_eq!(names, ["example.org"]);
         let shown = home.site().unwrap();
         assert_eq!((shown.domain(), shown.file()), ("example.org", env.as_path()));
+        assert_eq!(home.own_domain().as_deref(), Some("example.org"));
+        assert_eq!(Home::from(env).own_domain(), None, "that file is for every domain");
         assert_eq!(shown, home.site_of("example.org"));
         assert_eq!(shown.config().unwrap().get("DEST_EMAIL"), "org@example.net");
     }
