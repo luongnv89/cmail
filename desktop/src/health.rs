@@ -191,7 +191,7 @@ mod tests {
     fn window(health: Health) -> Harness<'static, Offline> {
         let mut harness = crate::theme::harness().build_ui_state(
             move |ui, offline: &mut Offline| {
-                health_view(ui, &State::Loaded(health.clone()), &mut false, offline);
+                health_view(ui, &State::Loaded(health.clone()), &mut false, offline, None);
             },
             Offline::default(),
         );
@@ -241,7 +241,7 @@ mod tests {
         let (health, _) = checks(Some(READY), true, false);
         let mut window = crate::theme::harness().build_ui_state(
             move |ui, (offline, runs): &mut (Offline, u32)| {
-                *runs += health_view(ui, &State::Loaded(health.clone()), &mut false, offline) as u32;
+                *runs += health_view(ui, &State::Loaded(health.clone()), &mut false, offline, None) as u32;
             },
             (Offline::default(), 0),
         );
@@ -256,7 +256,7 @@ mod tests {
         let (health, _) = checks(Some(READY), true, false);
         let mut window = crate::theme::harness().build_ui_state(
             move |ui, (state, offline): &mut (State<Health>, Offline)| {
-                if health_view(ui, state, &mut false, offline) {
+                if health_view(ui, state, &mut false, offline, None) {
                     *state = State::Loading;
                 }
             },

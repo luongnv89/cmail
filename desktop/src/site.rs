@@ -21,6 +21,9 @@ pub struct Home {
     file: PathBuf,
     /// The file was given, so a fresh start creates only that one.
     chosen: bool,
+    /// The domain selected in the sidebar, by name, as its settings can move to `domains.json`. None for all of them,
+    /// or while there is none.
+    selected: Option<String>,
 }
 
 /// One domain, by name, and where its settings are.
@@ -34,19 +37,29 @@ pub struct Site {
 impl From<PathBuf> for Home {
     /// The file that the user chose.
     fn from(file: PathBuf) -> Home {
-        Home { file, chosen: true }
+        Home { file, chosen: true, selected: None }
     }
 }
 
 impl Home {
     /// The `chosen` file, else the default one.
     pub fn new(chosen: Option<PathBuf>) -> Home {
-        chosen.map_or_else(|| Home { file: config::default_path(), chosen: false }, Home::from)
+        chosen.map_or_else(|| Home { file: config::default_path(), chosen: false, selected: None }, Home::from)
     }
 
     /// The app's file. With `domains.json` beside it, it holds only the tokens.
     pub fn file(&self) -> &Path {
         &self.file
+    }
+
+    /// The domain selected in the sidebar.
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// Select a configured domain, or all of them.
+    pub fn select(&mut self, domain: Option<String>) {
+        self.selected = domain;
     }
 
     /// Whether setup of `site` may create `domains.json` for a first domain, as `cmail setup` decides it: only on
@@ -68,10 +81,15 @@ impl Home {
         }
     }
 
-    /// The domain of the screens that show one: the one that the app's file is for, else the default or the only
+    /// The domain of the screens that show one: the one selected, else [`Home::own_site`].
+    pub fn site(&self) -> Result<Site> {
+        self.selected.as_ref().map_or_else(|| self.own_site(), |domain| Ok(self.site_of(domain)))
+    }
+
+    /// The domain that commands use without one: the one that the app's file is for, else the default or the only
     /// one in `domains.json`. Its name is empty when there is none yet. An error lists the domains when
     /// `domains.json` has several and no default.
-    pub fn site(&self) -> Result<Site> {
+    fn own_site(&self) -> Result<Site> {
         match Place::at(&self.file)? {
             Place::File(path) => {
                 let saved = Config::saved(path.clone()).map(|saved| saved.get("DOMAIN").to_string());
@@ -86,19 +104,26 @@ impl Home {
         }
     }
 
-    /// [`Home::site`], else the app's file for no domain: the Settings screen has the shared tokens and the import
-    /// to offer without one too.
+    /// [`Home::site`], else the app's file for no domain.
     pub fn site_if_any(&self) -> Site {
-        self.site().unwrap_or_else(|_| {
-            let place = Place::at(&self.file).unwrap_or_else(|_| Place::File(self.file.clone()));
-            Site { domain: String::new(), place }
-        })
+        self.site().unwrap_or_else(|_| self.shared())
+    }
+
+    /// [`Home::site_if_any`], whichever domain is selected.
+    pub fn own_site_if_any(&self) -> Site {
+        self.own_site().unwrap_or_else(|_| self.shared())
+    }
+
+    /// The app's file for no domain: with `domains.json`, the shared tokens.
+    pub fn shared(&self) -> Site {
+        let place = Place::at(&self.file).unwrap_or_else(|_| Place::File(self.file.clone()));
+        Site { domain: String::new(), place }
     }
 
     /// `site` after a change to its settings: DOMAIN in the app's own file can name another domain now, and an import can
     /// have added the first one.
     pub fn after_change(&self, site: &Site) -> Site {
-        let own = self.site_if_any();
+        let own = self.own_site_if_any();
         let was_in_own_file = !site.is_split() && own.file() == site.file();
         if site.domain.is_empty() || was_in_own_file {
             own
@@ -329,6 +354,28 @@ pub mod tests {
         assert_eq!(home.site_of("example.org"), Site::from(&home.entries().unwrap()[1]), "as it is listed");
         assert!(home.site_of("example.org").is_split() && home.site_of("new.example").is_split());
         assert_eq!(home.site_of("own.example").file(), own, "domains.json does not hide a file that is still used");
+    }
+
+    #[test]
+    fn a_screen_for_one_domain_gets_the_one_selected() {
+        let _environment = environment();
+        let (single, beside) = (TempDir::new(), TempDir::new());
+        private(&single, "domains/example.org.env", "DOMAIN=example.org\n");
+        for path in [single.config("DOMAIN=example.com\n"), split(&beside, "", &two("example.com"))] {
+            let mut home = Home::from(path);
+            let own = home.site().unwrap();
+            home.select(Some("example.org".into()));
+            assert_eq!(
+                (home.site().unwrap(), home.site_if_any()),
+                (home.site_of("example.org"), home.site_of("example.org"))
+            );
+            assert_eq!(home.own_site_if_any(), own, "what commands use without a domain");
+            // The Settings screen shows the one selected, so no text sends the user there for another one.
+            assert!(home.is_on_settings(&home.site_of("example.org")) && !home.is_on_settings(&own));
+            assert_eq!(home.after_change(&home.site_of("example.org")).domain(), "example.org");
+            home.select(None);
+            assert_eq!(home.site().unwrap(), own);
+        }
     }
 
     /// The app opened on the file that a domain had before it moved to `domains.json`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print a process's AT-SPI accessibility tree, as Orca would read it: role, then name.
+"""Print a process's AT-SPI accessibility tree, as Orca would read it: role, then name and description.
 
 Usage: atspi_tree.py PID  (needs python3-gi and gir1.2-atspi-2.0)
 Turns accessibility on for the session bus, as starting a screen reader does.
@@ -16,8 +16,8 @@ Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
 
 
 def show(node, depth):
-    name = node.get_name()
-    print('  ' * depth + node.get_role_name() + (f' {name!r}' if name else ''))
+    texts = [repr(text) for text in (node.get_name(), node.get_description()) if text]
+    print('  ' * depth + ' '.join([node.get_role_name(), *texts]))
     for index in range(node.get_child_count()):
         show(node.get_child_at_index(index), depth + 1)
 

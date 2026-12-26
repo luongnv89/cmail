@@ -20,6 +20,7 @@ mod list;
 mod parity;
 mod recheck;
 mod runner;
+mod selector;
 mod send_as;
 mod sending;
 mod settings;
@@ -37,13 +38,14 @@ use inboxes::Inboxes;
 use kept::{Every, Kept, Stamps};
 use list::{Listing, Listings};
 use runner::{Answer, Kind, Message, Operation, Question, Workers};
+use selector::Domains;
 use settings::Settings;
 use site::{Home, Site};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const USAGE: &str = "Usage: cmail-app [--config FILE] [--screenshot FILE [--screen NAME]]
+const USAGE: &str = "Usage: cmail-app [--config FILE] [--domain DOMAIN] [--screenshot FILE [--screen NAME]]
 
 Shows the addresses of every configured domain: the one in your cmail
 configuration file and those beside it. Also shows the inboxes
@@ -56,6 +58,7 @@ The Send as screen shows the steps of cmail send-as as a checklist. Settings
 exported in the environment, such as DOMAIN, are ignored: only the files count.
 
   --config FILE      configuration file (default: ~/.config/cmail/.env)
+  --domain DOMAIN    configured domain to select (default: the only one, else all)
   --screenshot FILE  for checks: save this window as a PNG once loaded, then exit;
                      needs --config and CMAIL_CF_API=http://127.0.0.1:PORT,
                      so a check never reaches your real config or Cloudflare
@@ -67,6 +70,7 @@ exported in the environment, such as DOMAIN, are ignored: only the files count.
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     config: Option<PathBuf>,
+    domain: Option<String>,
     screenshot: Option<PathBuf>,
     /// With --screenshot: the screen shown and saved instead of Addresses.
     screen: Option<Screen>,
@@ -86,6 +90,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 let screen =
                     Screen::named(&name).ok_or(format!("--screen needs one of {}", Screen::NAMES.join(", ")))?;
                 parsed.screen = Some(screen);
+                continue;
+            }
+            "--domain" => {
+                let domain = args.next().filter(|domain| config::domain_valid(domain));
+                parsed.domain = Some(domain.ok_or("--domain needs a domain name such as example.com")?);
                 continue;
             }
             "-h" | "--help" => {
@@ -154,6 +163,20 @@ enum Screen {
 }
 
 impl Screen {
+    /// Its name in the sidebar, and its heading while it asks for a domain.
+    fn title(self) -> &'static str {
+        match self {
+            Screen::Addresses => "Addresses",
+            Screen::Inboxes => "Inboxes",
+            Screen::Domains => "Domains",
+            Screen::Health => "Health",
+            Screen::Settings => "Settings",
+            Screen::Setup => "Setup",
+            Screen::Sending => "Sending",
+            Screen::SendAs => "Send as",
+        }
+    }
+
     /// The names --screen takes, in the order of [`Screen::named`].
     const NAMES: [&'static str; 8] =
         ["addresses", "inboxes", "domains", "health", "settings", "setup", "sending", "send-as"];
@@ -182,9 +205,12 @@ type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
 pub type Dialogs = VecDeque<(Question, String)>;
 
 struct App {
-    /// What the app was opened on, with every configured domain.
+    /// What the app was opened on, with every configured domain, and the one selected.
     home: Home,
-    /// The domain that the screens about one domain show. Its name is empty while there is none to choose.
+    /// The domains that the selector offers.
+    choices: Domains,
+    /// The domain that the screens about one domain show: the one selected. With all of them selected it is the default
+    /// one, for the Health screen, as the others ask for one. Its name is empty while there is none to choose.
     shown: Site,
     /// What those screens hold for each domain they have shown. A change or a load ends here for the domain it was
     /// started for, also when another one is shown by then.
@@ -217,12 +243,12 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context, home: Home, workers: Workers, screenshot: Option<PathBuf>, outcome: Outcome) -> App {
         theme::install(ctx);
-        let shown = home.site_if_any();
         let mut app = App {
-            header: Header::read(&home, &shown),
+            header: Header::read(&home),
             stamps: Stamps::new(&home),
+            shown: home.site_if_any(),
             home,
-            shown,
+            choices: Domains::default(), // read with the first load, below
             kept: HashMap::new(),
             screen: Screen::Addresses,
             addresses: Every::default(),
@@ -242,24 +268,48 @@ impl App {
         app
     }
 
-    /// Show `site` on the screens about one domain. What they hold for the one shown before stays.
-    fn show(&mut self, site: Site) {
-        self.header = Header::read(&self.home, &site);
-        self.shown = site;
+    /// Select `domain` for the screens about one domain, or all of them. What the screens hold for the one shown before
+    /// stays.
+    fn select(&mut self, domain: Option<String>) {
+        self.home.select(domain);
+        self.header = Header::read(&self.home);
+        self.shown = self.home.site_if_any();
     }
 
-    /// Look again which domain the screens about one domain show: the default one, which can have changed. An error when
-    /// there is none to choose.
-    fn look(&mut self) -> cmail::error::Result<Site> {
-        let found = self.home.site();
-        self.show(found.as_ref().map_or_else(|_| self.home.site_if_any(), Site::clone));
-        found
-    }
-
-    /// Read the sidebar again. The screens about one domain go on with the one shown, unless a change gave it another
-    /// name or added the first one: only a load of theirs looks for another default.
+    /// Read the sidebar again, with the domains to choose from. The one selected stays, also under the new name that a
+    /// change gave it, until it is no longer configured.
     fn refresh(&mut self) {
-        self.show(self.home.after_change(&self.shown));
+        let mut selected = self.home.selected().map(str::to_string);
+        // A list that cannot be read changes nothing here: the screens about every domain say why.
+        if let Ok(choices) = Domains::read(&self.home) {
+            if selected.is_some() {
+                let now = self.home.after_change(&self.shown).domain().to_string();
+                selected = selected.into_iter().chain([now]).find(|domain| choices.has(domain));
+            }
+            selected = selected.or_else(|| choices.only().map(str::to_string));
+            self.choices = choices;
+        }
+        self.select(selected);
+    }
+
+    /// Read the sidebar again before a load of a screen about one domain: the domain to load. An error when there is none.
+    fn look(&mut self) -> cmail::error::Result<Site> {
+        self.refresh();
+        self.home.site()
+    }
+
+    /// Whether `screen` is about one domain and none is selected: it asks for one, and loads nothing.
+    fn asks(&self, screen: Screen) -> bool {
+        if self.home.selected().is_some() || !self.choices.is_choice() {
+            return false;
+        }
+        match screen {
+            Screen::Addresses | Screen::Inboxes | Screen::Domains | Screen::Setup => false,
+            Screen::Sending | Screen::SendAs => true,
+            // The settings of a file without a domain can only be corrected here.
+            Screen::Settings => !self.choices.has_nameless(),
+            Screen::Health => !self.choices.has_nameless() && self.shown.domain().is_empty(),
+        }
     }
 
     /// What the screens about one domain hold for the one shown.
@@ -386,6 +436,7 @@ impl App {
     /// A change on the Settings screen of `site` ended with `answer`.
     fn after_settings(&mut self, ctx: &egui::Context, site: Site, answer: Result<Settings, String>) {
         let kept = self.kept.entry(site.clone()).or_default();
+        let is_shown = self.shown == site;
         let settings = match answer {
             Ok(settings) => settings,
             Err(error) => {
@@ -397,6 +448,9 @@ impl App {
         // A new DOMAIN in the app's own file, or the first domain there is: the screen goes on with that one.
         let now = if settings.changed() { self.home.after_change(&site) } else { site.clone() };
         let form = std::mem::take(&mut kept.form);
+        if settings.changed() && is_shown && !now.domain().is_empty() {
+            self.home.select(Some(now.domain().to_string()));
+        }
         if settings.changed() {
             // The domains that an import is about are those whose settings are not the same now.
             let named = (!settings.import).then(|| site.clone());
@@ -506,6 +560,9 @@ impl App {
 
     /// Whether the screen on show is loading.
     fn busy(&self) -> bool {
+        if self.asks(self.screen) {
+            return false;
+        }
         let kept = self.kept.get(&self.shown);
         match self.screen {
             Screen::Addresses => self.addresses.busy() || self.panel.busy(),
@@ -521,6 +578,9 @@ impl App {
 
     /// Whether the screen on show has yet to be read, or to be read again after a change.
     fn unread(&self) -> bool {
+        if self.asks(self.screen) {
+            return false;
+        }
         let kept = self.kept.get(&self.shown);
         match self.screen {
             Screen::Addresses => self.addresses.unread(),
@@ -536,6 +596,9 @@ impl App {
 
     /// What the screen on show is waiting for.
     fn waiting(&self) -> Option<String> {
+        if self.asks(self.screen) {
+            return None;
+        }
         let kept = self.kept.get(&self.shown);
         match self.screen {
             Screen::Addresses => self.addresses.waiting(), // a change says it in its dialog
@@ -682,7 +745,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let waiting = self.waiting();
         let mut screen = self.screen;
-        let mut change = None;
+        let (mut change, mut choice) = (None, None);
         let navigation = egui::Frame::NONE.fill(theme::SURFACE).inner_margin(egui::Margin {
             left: 20,
             right: 16,
@@ -697,10 +760,14 @@ impl eframe::App for App {
             .frame(navigation)
             .show(ui, |ui| {
                 // A short window scrolls the sidebar rather than cutting off its last screens.
-                egui::ScrollArea::vertical()
-                    .id_salt("navigation")
-                    .show(ui, |ui| sidebar(ui, &mut screen, &self.header));
+                egui::ScrollArea::vertical().id_salt("navigation").show(ui, |ui| {
+                    let selected = self.home.selected();
+                    choice = sidebar(ui, &mut screen, &self.header, &self.choices, selected);
+                });
             });
+        if let Some(domain) = choice {
+            self.select(domain);
+        }
         let mut margin = egui::Margin::symmetric(if narrow { 20 } else { 32 }, 24);
         if waiting.is_some() {
             // The screen scrolls in all the height it gets, so the line and the button below it, two rows
@@ -712,6 +779,19 @@ impl eframe::App for App {
             .frame(page)
             .show(ui, |ui| {
                 recheck::banner(ui, &mut self.recheck, &mut screen, &mut self.setup);
+                if self.asks(screen) {
+                    if let Some((domain, by_keyboard)) = selector::ask(ui, screen.title(), &self.choices) {
+                        self.select(Some(domain));
+                        self.refocus = by_keyboard; // its button is gone, so the screen's own takes the focus
+                    }
+                    if screen == Screen::SendAs {
+                        ui.add_space(theme::GAP * 2.0);
+                        send_as_notice(ui);
+                    }
+                    return (false, false);
+                }
+                let default = self.home.selected().is_none().then(|| self.shown.domain().to_string());
+                let default = default.filter(|domain| !domain.is_empty() && self.choices.is_choice());
                 let refocus = &mut self.refocus;
                 let shown = &self.shown;
                 let kept = self.kept.entry(shown.clone()).or_default();
@@ -733,7 +813,8 @@ impl eframe::App for App {
                     }
                     // Each domain has its own ids, so undo in a field does not bring back what was typed for another one.
                     Screen::Health => {
-                        ui.push_id(shown, |ui| health_view(ui, kept.health.shown(), refocus, &mut self.offline)).inner
+                        let (health, offline) = (kept.health.shown(), &mut self.offline);
+                        ui.push_id(shown, |ui| health_view(ui, health, refocus, offline, default.as_deref())).inner
                     }
                     Screen::Settings => {
                         let view =
@@ -798,8 +879,10 @@ struct Header {
 }
 
 impl Header {
-    /// The app's file and the tokens of `site`. A file that cannot be read sets no token; the load then says why.
-    fn read(home: &Home, site: &Site) -> Header {
+    /// The app's file and the tokens of the domain selected, or those in the app's file while all of them are. A file
+    /// that cannot be read sets no token; the load then says why.
+    fn read(home: &Home) -> Header {
+        let site = if home.selected().is_some() { home.site_if_any() } else { home.shared() };
         let saved = site.config().ok();
         let tokens = config::KEYS
             .into_iter()
@@ -949,9 +1032,16 @@ fn logo_mark(ctx: &egui::Context) -> egui::TextureHandle {
     texture
 }
 
-/// The column on the left of every screen: the logo and the app's name, the screens, then the
-/// version, the file the app reads and which tokens it sets, never their values.
-fn sidebar(ui: &mut egui::Ui, screen: &mut Screen, header: &Header) {
+/// The column on the left of every screen: the logo and the app's name, the domain selector, the screens, then the
+/// version, the file the app reads and which tokens it sets, never their values. The new choice of the selector,
+/// once there is one.
+fn sidebar(
+    ui: &mut egui::Ui,
+    screen: &mut Screen,
+    header: &Header,
+    choices: &Domains,
+    selected: Option<&str>,
+) -> Option<Option<String>> {
     ui.horizontal(|ui| {
         // Decorative: the name beside it says the same to a screen reader. It is drawn once the
         // name's place is known, centred on it, with the image's clear edge left of the column.
@@ -964,6 +1054,7 @@ fn sidebar(ui: &mut egui::Ui, screen: &mut Screen, header: &Header) {
         let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
         ui.painter().image(logo_mark(ui.ctx()).id(), place, whole, egui::Color32::WHITE);
     });
+    let choice = selector::view(ui, choices, selected);
     ui.add_space(theme::GAP);
     switcher(ui, screen);
     ui.add_space(theme::GAP * 2.0);
@@ -978,25 +1069,29 @@ fn sidebar(ui: &mut egui::Ui, screen: &mut Screen, header: &Header) {
     for (name, set) in &header.tokens {
         ui.add(small(format!("{name}: {}", if *set { "set" } else { "not set" })));
     }
+    choice
 }
 
 /// Choose a screen, from four groups by task. Addresses comes first and is shown at start.
 fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
+    // The smallest window has room for every screen below the domain selector only if they are closer together.
+    let is_short = ui.ctx().content_rect().height() < 460.0;
+    let (gap, height) = if is_short { (theme::GAP / 2.0, 24.0) } else { (theme::GAP, 26.0) };
     // The group names differ from every screen's, so each screen's name finds one button.
-    let groups: [(&str, [(Screen, &str); 2]); 4] = [
-        ("Receive mail", [(Screen::Addresses, "Addresses"), (Screen::Inboxes, "Inboxes")]),
-        ("Your domains", [(Screen::Domains, "Domains"), (Screen::Setup, "Setup")]),
-        ("Send mail", [(Screen::Sending, "Sending"), (Screen::SendAs, "Send as")]),
-        ("This app", [(Screen::Health, "Health"), (Screen::Settings, "Settings")]),
+    let groups = [
+        ("Receive mail", [Screen::Addresses, Screen::Inboxes]),
+        ("Your domains", [Screen::Domains, Screen::Setup]),
+        ("Send mail", [Screen::Sending, Screen::SendAs]),
+        ("This app", [Screen::Health, Screen::Settings]),
     ];
     for (index, (group, screens)) in groups.into_iter().enumerate() {
         if index > 0 {
-            ui.add_space(theme::GAP);
+            ui.add_space(gap);
         }
         ui.label(egui::RichText::new(group).small().color(theme::MUTED));
         ui.spacing_mut().item_spacing.y = 0.0;
-        for (value, name) in screens {
-            if nav_item(ui, *screen == value, name).clicked() {
+        for value in screens {
+            if nav_item(ui, *screen == value, value.title(), height).clicked() {
                 *screen = value;
             }
         }
@@ -1007,10 +1102,10 @@ fn switcher(ui: &mut egui::Ui, screen: &mut Screen) {
 /// One screen in the sidebar. The screen shown is in 600 weight with a green bar beside it: the
 /// weight carries the state, the bar repeats it. Hover underlines the name; keyboard focus
 /// draws the 2 px ring every control has.
-fn nav_item(ui: &mut egui::Ui, selected: bool, name: &str) -> egui::Response {
+fn nav_item(ui: &mut egui::Ui, selected: bool, name: &str, height: f32) -> egui::Response {
     let font = if selected { theme::semibold(13.0) } else { egui::FontId::proportional(13.0) };
     let galley = ui.painter().layout_no_wrap(name.to_owned(), font, theme::TEXT);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::selected(Role::Button, enabled, selected, name));
     if ui.is_rect_visible(rect) {
@@ -1104,8 +1199,14 @@ fn inboxes_view(ui: &mut egui::Ui, state: &State<Inboxes>, refocus: &mut bool) -
 }
 
 /// Draw the Health screen; true when the user asked to run the checks again, also by turning
-/// offline mode on or off.
-fn health_view(ui: &mut egui::Ui, state: &State<Health>, refocus: &mut bool, offline: &mut health::Offline) -> bool {
+/// offline mode on or off. `default` is the default domain, when the checks are for it because all of them are selected.
+fn health_view(
+    ui: &mut egui::Ui,
+    state: &State<Health>,
+    refocus: &mut bool,
+    offline: &mut health::Offline,
+    default: Option<&str>,
+) -> bool {
     let words = Words { loading: ("Health", "Running the checks…"), failed: "Could not run the checks" };
     let mut turned = false;
     let reload = screen(
@@ -1116,6 +1217,12 @@ fn health_view(ui: &mut egui::Ui, state: &State<Health>, refocus: &mut bool, off
         |loaded| ("Health".into(), loaded.summary()),
         |ui, loaded| {
             page(ui, |ui| {
+                if let Some(default) = default {
+                    ui.label(format!(
+                        "These checks are for {default}, the default domain. To check another one, choose it above the \
+                         screens on the left."
+                    ));
+                }
                 turned = health::view(ui, loaded, offline);
                 scroll_with_keys(ui);
             });
@@ -1162,10 +1269,6 @@ fn send_as_view(
     let words = Words { loading: ("Send as", "Loading the guide…"), failed: "Could not load the guide" };
     // The January 2027 notice shows in every state, so a guide that fails to load still tells the
     // user Gmail Send as is going away; loaded, it sits above the first step as before.
-    let notice = |ui: &mut egui::Ui| {
-        ui.label(theme::strong(send_as::NOTICE));
-        ui.add_space(8.0);
-    };
     let reload = screen(
         ui,
         state,
@@ -1174,16 +1277,21 @@ fn send_as_view(
         |loaded| ("Send as".into(), send_as::summary(loaded)),
         |ui, loaded| {
             page(ui, |ui| {
-                notice(ui);
+                send_as_notice(ui);
                 send_as::view(ui, loaded, ticks);
                 scroll_with_keys(ui);
             });
         },
     );
     if !matches!(state, State::Loaded(_)) {
-        notice(ui);
+        send_as_notice(ui);
     }
     reload
+}
+
+fn send_as_notice(ui: &mut egui::Ui) {
+    ui.label(theme::strong(send_as::NOTICE));
+    ui.add_space(8.0);
 }
 
 /// Draw the Domains screen; true when the user asked to reload.
@@ -1547,7 +1655,14 @@ fn main() {
     if checking {
         loopback(std::env::var("CMAIL_CF_API").ok()).unwrap_or_else(|error| usage_error(error));
     }
-    let opened = Home::new(args.config);
+    let mut opened = Home::new(args.config);
+    if let Some(domain) = args.domain {
+        let found = Domains::read(&opened).and_then(|choices| choices.find(&domain));
+        opened.select(Some(found.unwrap_or_else(|error| {
+            eprintln!("cmail-app: {}", runner::describe(&error));
+            std::process::exit(3);
+        })));
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let (outcome, workers) = (Outcome::default(), Workers::with_tool_dirs(tool_dirs(home.as_deref())));
     let options = eframe::NativeOptions {
@@ -2355,6 +2470,11 @@ mod tests {
         assert!(args(&["--wat"]).is_err());
         assert!(args(&["--cmail", "cmail"]).is_err(), "the app runs no cmail program");
         assert_eq!(args(&[]), Ok(Args::default()));
+        for wrong in [&["--domain"][..], &["--domain", ""], &["--domain", "not_a_domain"], &["--domain", "--config"]] {
+            assert_eq!(args(wrong), Err("--domain needs a domain name such as example.com".into()), "{wrong:?}");
+        }
+        let given = args(&["--domain", "example.org", "--config", "f", "--screenshot", "x.png"]).unwrap();
+        assert_eq!(given.domain.as_deref(), Some("example.org"), "also with --screenshot");
         for version in ["--version", "-V"] {
             assert_eq!(args(&[version]), Ok(Args { version: true, ..Args::default() }));
         }
@@ -2374,8 +2494,11 @@ mod tests {
         assert_eq!(std::env::var("CMAIL_CF_API").as_deref(), Ok("http://127.0.0.1:9"));
     }
 
+    /// The sidebar's header once the app is opened on `home`.
     fn header(home: &Home) -> Header {
-        Header::read(home, &home.site_if_any())
+        let mut home = home.clone();
+        home.select(Domains::read(&home).unwrap_or_default().only().map(str::to_string));
+        Header::read(&home)
     }
 
     #[test]
@@ -2384,7 +2507,9 @@ mod tests {
         let token = "synthetic-token-7f3a";
         let path = directory.config(&format!("DOMAIN=example.com\nCLOUDFLARE_API_TOKEN={token}\nGDDY_PAT=\n"));
         let header = header(&path.clone().into());
-        let mut window = crate::theme::harness().build_ui(move |ui| sidebar(ui, &mut Screen::Addresses, &header));
+        let mut window = crate::theme::harness().build_ui(move |ui| {
+            sidebar(ui, &mut Screen::Addresses, &header, &Domains::default(), None);
+        });
         window.run();
         window.get_by_label(TITLE); // one node: the logo beside the name adds none
         window.get_by_label(&format!("Version {}", cmail::VERSION));
@@ -3210,9 +3335,9 @@ mod tests {
         assert!(data.starts_with(b"\x89PNG") && data.len() > 100, "the saved screenshot is not a PNG");
     }
 
-    /// The four screens that show one domain load the default one, wherever its settings are.
+    /// The four screens that show one domain load the one selected, wherever its settings are.
     #[test]
-    fn the_screens_for_one_domain_show_the_default_one_in_both_layouts() {
+    fn the_screens_for_one_domain_show_the_one_selected_in_both_layouts() {
         let _environment = environment();
         drop_exported_settings();
         sending::tests::serve(sending::tests::routes(vec![sending::tests::present()], true));
@@ -3226,6 +3351,7 @@ mod tests {
         for path in [single.config(&sending::tests::file(true)), site::tests::split(&beside, tokens, &store)] {
             let ctx = egui::Context::default();
             let mut app = App::new(&ctx, path.into(), Workers::default(), None, Outcome::default());
+            app.select(Some("example.com".into()));
             app.offline.on = true;
             app.load_health(&ctx);
             app.load_settings(&ctx);
@@ -3358,12 +3484,17 @@ mod tests {
             self.app.home.site_of(domain)
         }
 
-        /// Another domain becomes the default one, which the screens about one domain then show.
+        /// Select another domain, which the screens about one domain then show.
         fn switch(&mut self, domain: &str) {
-            cmail::domains::set_default(&self.env, domain).unwrap();
-            self.app.look().unwrap();
-            self.app.stamps.renew(&self.app.home); // so the next change is not blamed for it
+            self.app.select(Some(domain.into()));
+            assert_eq!(self.app.look().unwrap().domain(), domain);
             assert_eq!(self.app.shown.domain(), domain);
+        }
+
+        /// The window that draws the app, as wide as the narrowest one or wider.
+        fn window(self, width: f32) -> (Harness<'static, App>, TempDir, Environment) {
+            let Several { app, _directory, _environment, .. } = self;
+            (app_window(app, egui::vec2(width, 1400.0)), _directory, _environment)
         }
 
         /// Read every screen, the ones about one domain for each of them.
@@ -3471,7 +3602,7 @@ mod tests {
         until(&mut window, &|app| !app.kept[&com].settings.busy());
         assert!(shows(&window, "example.org"), "{:?}", tree_text(&window));
         // It is there once example.com is shown again, without another load.
-        window.state_mut().show(com.clone());
+        window.state_mut().select(Some("example.com".into()));
         window.run_steps(3);
         assert!(!window.state().kept[&com].settings.busy());
         assert!(shows(&window, "example.com"), "{:?}", tree_text(&window));
@@ -3499,16 +3630,367 @@ mod tests {
         assert_eq!(outcome("example.org"), None);
     }
 
-    /// Another program can change the default domain while a change is on screen: what it did stays there.
+    /// Another program can change the default domain: the one selected stays, and what a change to it did.
     #[test]
-    fn a_new_default_domain_is_shown_at_the_next_load_and_not_before() {
+    fn a_new_default_domain_is_shown_only_while_all_of_them_are_selected() {
         let mut several = Several::new();
         several.read_everything();
         cmail::domains::set_default(&several.env, "example.org").unwrap();
         several.save("NOTIFY_FROM", "alerts", Answer::Yes);
-        assert_eq!(several.app.shown.domain(), "example.com");
         several.app.load_settings(&several.ctx);
+        assert_eq!(several.app.shown.domain(), "example.com");
+        several.app.select(None);
+        several.app.load_health(&several.ctx);
         assert_eq!(several.app.shown.domain(), "example.org");
+    }
+
+    /// A window that draws `app` and takes what its operations did, as the real one does. The harness puts a margin of 8
+    /// around the app, which the real window does not have.
+    fn app_window(app: App, size: egui::Vec2) -> Harness<'static, App> {
+        let mut window = theme::harness().build_ui_state(
+            |ui, app: &mut App| {
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::logic(app, ui.ctx(), &mut frame);
+                eframe::App::ui(app, ui, &mut frame);
+            },
+            app,
+        );
+        window.set_size(size + egui::vec2(16.0, 16.0));
+        window.run_steps(3);
+        window
+    }
+
+    /// Draw frames until the screen on show has been read.
+    fn shown_screen(window: &mut Harness<'_, App>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        window.step();
+        while window.state().unread() || window.state().busy() {
+            assert!(Instant::now() < deadline, "the screen never loaded");
+            std::thread::sleep(Duration::from_millis(5));
+            window.step();
+        }
+        window.run_steps(3);
+    }
+
+    /// The value of the selector, as a screen reader reads it with its name.
+    fn selector_value(window: &Harness<'_, App>) -> Option<String> {
+        let selector = window.get_by_role_and_label(Role::ComboBox, selector::NAME);
+        let node = selector.accesskit_node();
+        if cfg!(target_os = "linux") {
+            assert_eq!(node.description(), node.value(), "AT-SPI has only a description for it");
+        }
+        node.value()
+    }
+
+    #[test]
+    fn the_app_opens_on_all_domains_or_the_only_one_or_the_one_given() {
+        let _environment = environment();
+        drop_exported_settings();
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        let (one, files, split, none) = (TempDir::new(), TempDir::new(), TempDir::new(), TempDir::new());
+        let one = one.config("DOMAIN=example.com\n");
+        let own = site::tests::private(&files, "domains/example.org.env", "DOMAIN=example.org\n");
+        // A second file for the domain of the app's own file is not used, so it is no further domain.
+        site::tests::private(&files, "domains/example.com.env", "DOMAIN=example.com\n");
+        let files = files.config("DOMAIN=example.com\n");
+        let store = json!({"version": 1, "default": "example.org", "domains": {"example.com": {}, "example.org": {}}});
+        let split = site::tests::split(&split, "", &store);
+        let open = |config: &Path, domain: Option<&str>| {
+            let mut home = Home::from(config.to_path_buf());
+            if let Some(domain) = domain {
+                home.select(Some(Domains::read(&home).unwrap().find(domain).unwrap()));
+            }
+            let mut app = App::new(&egui::Context::default(), home, Workers::default(), None, Outcome::default());
+            app.recheck.stop();
+            app
+        };
+        let selected = |app: &App| app.home.selected().map(str::to_string);
+        assert_eq!(selected(&open(&one, None)).as_deref(), Some("example.com"));
+        assert_eq!(selected(&open(&none.0.join("cmail.env"), None)), None, "there is no domain yet");
+        for config in [&files, &split] {
+            assert_eq!(selected(&open(config, None)), None, "all of them");
+            let app = open(config, Some("Example.ORG"));
+            assert_eq!((selected(&app).as_deref(), app.shown.domain()), (Some("example.org"), "example.org"));
+            let window = app_window(app, egui::vec2(720.0, 420.0));
+            assert_eq!(selector_value(&window).as_deref(), Some("example.org"));
+        }
+        assert_eq!(open(&files, Some("example.org")).shown.file(), own);
+        let refused = |config: &Path| {
+            let choices = Domains::read(&config.to_path_buf().into()).unwrap();
+            runner::describe(&choices.find("Other.example").unwrap_err())
+        };
+        assert_eq!(refused(&split), "other.example is not one of the configured domains: example.com, example.org");
+        assert_eq!(refused(&none.0.join("cmail.env")), "other.example is not configured, and no other domain is");
+    }
+
+    #[test]
+    fn a_screen_about_one_domain_asks_for_it_and_loads_nothing_while_all_are_selected() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        several.requests.lock().unwrap().clear();
+        let requests = several.requests.clone();
+        let (mut window, _directory, _environment) = several.window(1040.0);
+        assert_eq!(selector_value(&window).as_deref(), Some(selector::ALL));
+        for screen in [Screen::Settings, Screen::Sending, Screen::SendAs] {
+            window.state_mut().screen = screen;
+            window.run_steps(5);
+            window.get_by_role_and_label(Role::Heading, screen.title());
+            window.get_by_label(selector::ASK);
+            for (domain, ..) in DOMAINS {
+                window.get_by_role_and_label(Role::Button, domain);
+            }
+            let notice = window.query_all_by_label(send_as::NOTICE).count();
+            assert_eq!(notice, usize::from(screen == Screen::SendAs), "it shows in every state");
+        }
+        let nothing = |kept: &Kept| kept.settings.unread() && kept.sending.unread() && kept.send_as.unread();
+        assert!(window.state().kept.values().all(nothing), "nothing was loaded");
+        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new());
+
+        // A domain chosen there from the keyboard is selected, and the screen shows it.
+        window.get_by_role_and_label(Role::Button, "example.org").focus();
+        window.run();
+        window.key_press(egui::Key::Enter);
+        shown_screen(&mut window);
+        assert_eq!(selector_value(&window).as_deref(), Some("example.org"));
+        assert_eq!(window.query_all_by_label(selector::ASK).count(), 0);
+        assert!(window.get_by_label("Reload").is_focused(), "the keyboard goes on at the screen");
+        window.state_mut().screen = Screen::Settings;
+        shown_screen(&mut window);
+        let Some(State::Loaded(settings)) = &window.state_mut().kept().settings.state else { panic!("no settings") };
+        assert_eq!(settings.site.domain(), "example.org");
+    }
+
+    #[test]
+    fn a_screenshot_of_a_screen_that_asks_for_a_domain_is_taken() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        several.app.screenshot = Some(several._directory.0.join("sending.png"));
+        several.app.screen = Screen::Sending;
+        let (window, _directory, _environment) = several.window(1040.0);
+        assert!(window.state().screenshot.is_none(), "the run waits for a screen that loads nothing");
+    }
+
+    /// The files of domains are beside the app's own one, whichever domain is selected.
+    #[test]
+    fn an_import_goes_beside_the_apps_file_while_another_domain_is_selected() {
+        let _environment = environment();
+        drop_exported_settings();
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        let directory = TempDir::new();
+        let own = site::tests::private(&directory, "domains/example.org.env", "DOMAIN=example.org\n");
+        let source = site::tests::private(&directory, "old.env", "DOMAIN=example.net\n");
+        let config = directory.config("DOMAIN=example.com\n");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, config.into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        app.select(Some("example.org".into()));
+        assert_eq!(app.shown.file(), own);
+        app.kept().settings.state = Some(State::Loaded(settings::load(app.shown.clone()).unwrap()));
+        app.change_settings(&ctx, settings::Action::Import(vec![source]));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.kept().changing.is_some() {
+            app.finish_kept(&ctx);
+            if let Some((question, _)) = app.dialog.pop_front() {
+                question.answer(Answer::Yes);
+            }
+            assert!(Instant::now() < deadline, "the import never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(directory.0.join("domains/example.net.env").exists());
+        assert!(app.choices.has("example.net"), "the selector has it at once");
+        let Some(State::Loaded(settings)) = &app.kept().settings.state else { panic!("the settings are not there") };
+        assert_eq!((settings.site.domain(), settings.changed()), ("example.org", true), "what it did stays on screen");
+    }
+
+    #[test]
+    fn the_other_screens_keep_working_while_all_domains_are_selected() {
+        let (mut window, _directory, _environment) = Several::new().window(1040.0);
+        for screen in [Screen::Addresses, Screen::Inboxes, Screen::Domains, Screen::Setup, Screen::Health] {
+            window.state_mut().screen = screen;
+            shown_screen(&mut window);
+            assert_eq!(window.query_all_by_label(selector::ASK).count(), 0, "{screen:?}");
+        }
+        let note = |window: &Harness<'_, App>| window.query_all_by_label_contains("These checks are for").count();
+        window.get_by_label_contains("These checks are for example.com, the default domain.");
+        window.state_mut().select(Some("example.org".into()));
+        shown_screen(&mut window);
+        assert_eq!(note(&window), 0, "the selector says it");
+        // Without a default domain there is none to check.
+        let store = window.state().home.file().with_file_name("domains.json");
+        let saved = std::fs::read_to_string(&store).unwrap();
+        std::fs::write(&store, saved.replace("\"default\"", "\"was_default\"")).unwrap();
+        let app = window.state_mut();
+        app.refresh();
+        app.select(None);
+        window.run_steps(3);
+        window.get_by_label(selector::ASK);
+    }
+
+    /// The app's own file can have settings but no domain yet, beside files of domains: its settings are corrected here.
+    #[test]
+    fn a_file_without_a_domain_keeps_its_settings_on_screen() {
+        let _environment = environment();
+        drop_exported_settings();
+        let directory = TempDir::new();
+        site::tests::private(&directory, "domains/example.org.env", "DOMAIN=example.org\n");
+        let config = directory.config("DOMAIN=not_a_domain\n");
+        let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        app.screen = Screen::Settings;
+        let mut window = app_window(app, egui::vec2(1040.0, 1400.0));
+        shown_screen(&mut window);
+        assert_eq!(selector_value(&window).as_deref(), Some(selector::ALL));
+        window.get_by_label("Change DOMAIN");
+        window.state_mut().screen = Screen::Sending;
+        window.run_steps(3);
+        window.get_by_label(selector::ASK);
+    }
+
+    #[test]
+    fn the_selector_works_from_the_keyboard_and_gets_the_focus_back() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        let (mut window, _directory, _environment) = several.window(720.0);
+        let focus = |window: &Harness<'_, App>| {
+            let focused: Vec<String> = window
+                .root()
+                .children_recursive()
+                .filter(|node| node.is_focused())
+                .map(|node| node.accesskit_node().label().unwrap_or_default())
+                .collect();
+            focused.join(", ")
+        };
+        let press = |window: &mut Harness<'_, App>, key| {
+            window.key_press(key);
+            window.run_steps(4);
+        };
+        // It is the first stop.
+        press(&mut window, egui::Key::Tab);
+        assert_eq!(focus(&window), selector::NAME);
+        press(&mut window, egui::Key::Enter);
+        press(&mut window, egui::Key::ArrowDown);
+        assert_eq!(focus(&window), selector::ALL);
+        press(&mut window, egui::Key::ArrowDown);
+        press(&mut window, egui::Key::ArrowDown);
+        assert_eq!(focus(&window), "example.org");
+        press(&mut window, egui::Key::Enter);
+        assert_eq!((selector_value(&window).as_deref(), focus(&window)), (Some("example.org"), selector::NAME.into()));
+        assert_eq!(window.query_all_by_role_and_label(Role::Button, "example.dev").count(), 0, "the menu has closed");
+        assert_eq!(window.state().shown.domain(), "example.org");
+
+        press(&mut window, egui::Key::Space);
+        press(&mut window, egui::Key::ArrowDown);
+        press(&mut window, egui::Key::Escape);
+        assert_eq!((selector_value(&window).as_deref(), focus(&window)), (Some("example.org"), selector::NAME.into()));
+        assert_eq!(window.query_all_by_role_and_label(Role::Button, "example.dev").count(), 0, "the menu has closed");
+
+        // The mouse leaves no focus ring that the user did not cause.
+        window.state_mut().select(None);
+        window.run_steps(2);
+        window.get_by_role_and_label(Role::ComboBox, selector::NAME).click();
+        window.run_steps(4);
+        window.get_by_role_and_label(Role::Button, "example.dev").click();
+        window.run_steps(4);
+        assert_eq!(selector_value(&window).as_deref(), Some("example.dev"));
+    }
+
+    #[test]
+    fn a_single_domain_is_a_plain_label() {
+        let _environment = environment();
+        drop_exported_settings();
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        let directory = TempDir::new();
+        let config = directory.config("DOMAIN=example.com\n");
+        let mut app = App::new(&egui::Context::default(), config.into(), Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        app.screen = Screen::Setup;
+        let window = app_window(app, egui::vec2(720.0, 420.0));
+        assert_eq!(window.query_all_by_role(Role::ComboBox).count(), 0);
+        assert_eq!(window.get_by_label("example.com").accesskit_node().role(), Role::Label);
+        assert_eq!(window.query_all_by_label(selector::ALL).count(), 0);
+    }
+
+    /// The longest name that a domain can have, in the narrowest window, whose sidebar is 172 points wide.
+    #[test]
+    fn a_long_domain_name_fits_the_narrow_sidebar_and_leaves_every_screen_in_view() {
+        let long = format!("{0}.{0}.{0}.{1}.example", "a".repeat(60), "b".repeat(60));
+        assert!(config::domain_valid(&long) && long.len() > 240, "{}", long.len());
+        let _environment = environment();
+        drop_exported_settings();
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        for domains in [json!({&long: {}}), json!({&long: {}, "example.com": {}})] {
+            let several = domains.as_object().unwrap().len() > 1;
+            let directory = TempDir::new();
+            let env = site::tests::split(&directory, "", &json!({"version": 1, "domains": domains}));
+            let mut home = Home::from(env);
+            home.select(Some(long.clone()));
+            let mut app = App::new(&egui::Context::default(), home, Workers::default(), None, Outcome::default());
+            app.recheck.stop();
+            app.screen = Screen::Setup;
+            let mut window = app_window(app, egui::vec2(720.0, 420.0));
+            let sidebar = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(172.0, 420.0));
+            // The margins of the sidebar: 20 left, 16 right and 20 below.
+            let room =
+                egui::Rect::from_min_max(sidebar.min + egui::vec2(20.0, 0.0), sidebar.max - egui::vec2(16.0, 20.0));
+            let shown = if several {
+                assert_eq!(selector_value(&window).as_ref(), Some(&long), "the whole name is read out");
+                window.get_by_role_and_label(Role::ComboBox, selector::NAME).rect()
+            } else {
+                window.get_by_label(&long).rect()
+            };
+            assert!(room.expand(0.5).contains_rect(shown), "{shown:?} is not in {room:?}");
+            let last = window.get_by_label("Settings").rect();
+            assert!(room.expand(0.5).contains_rect(last), "Settings is cut off: {last:?}");
+            if several {
+                window.get_by_role_and_label(Role::ComboBox, selector::NAME).click();
+                window.run_steps(4);
+                let option = window.get_by_role_and_label(Role::Button, &long).rect();
+                assert!(option.right() < 8.0 + 720.0, "the name leaves the window: {option:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_domain_selected_stays_until_it_is_no_longer_configured() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        several.app.select(Some("example.org".into()));
+        let store = several.env.with_file_name("domains.json");
+        let saved = std::fs::read_to_string(&store).unwrap();
+        // A list that cannot be read for a moment changes nothing.
+        std::fs::write(&store, "{").unwrap();
+        several.app.refresh();
+        assert_eq!((several.app.home.selected(), several.app.choices.is_choice()), (Some("example.org"), true));
+        let mut fewer: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        fewer["domains"].as_object_mut().unwrap().remove("example.org");
+        std::fs::write(&store, fewer.to_string()).unwrap();
+        several.app.refresh();
+        assert_eq!((several.app.home.selected(), several.app.shown.domain()), (None, "example.com"));
+        fewer["domains"].as_object_mut().unwrap().remove("example.dev");
+        std::fs::write(&store, fewer.to_string()).unwrap();
+        several.app.refresh();
+        assert_eq!(several.app.home.selected(), Some("example.com"), "the only one");
+        // It stays when others come back, so what is on screen does.
+        std::fs::write(&store, saved).unwrap();
+        several.app.refresh();
+        assert_eq!(several.app.home.selected(), Some("example.com"));
+    }
+
+    #[test]
+    fn the_domain_selected_is_followed_to_the_name_another_program_gives_it() {
+        let _environment = environment();
+        drop_exported_settings();
+        std::env::set_var("CMAIL_CF_API", "http://127.0.0.1:9");
+        let directory = TempDir::new();
+        site::tests::private(&directory, "domains/example.org.env", "DOMAIN=example.org\n");
+        let config = directory.config("DOMAIN=example.com\n");
+        let mut home = Home::from(config.clone());
+        home.select(Some("example.com".into()));
+        let mut app = App::new(&egui::Context::default(), home, Workers::default(), None, Outcome::default());
+        app.recheck.stop();
+        std::fs::write(&config, "DOMAIN=example.net\n").unwrap();
+        app.refresh();
+        assert_eq!((app.home.selected(), app.shown.domain()), (Some("example.net"), "example.net"));
     }
 
     /// The core's questions do not all name a domain. The window has them do so for a domain with a file of its own too.
@@ -3646,10 +4128,9 @@ mod tests {
         let store = several.env.with_file_name("domains.json");
         let site = several.site("example.com");
         let enable = Operation::start(&several.app.workers, &several.ctx, move |run| {
-            let saved = std::fs::read_to_string(&store).unwrap();
-            let own = saved.replacen("\"example.com\": {", "\"example.com\": {\"sending_token\": \"dev\",", 1);
-            assert_ne!(own, saved);
-            std::fs::write(&store, own).unwrap();
+            let mut saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+            saved["domains"]["example.com"]["sending_token"] = "dev".into();
+            std::fs::write(&store, saved.to_string()).unwrap();
             run.info("synthetic outcome");
             Ok(sending::plan(run, &site, sending::CHOICES[0].dmarc))
         });
@@ -3948,21 +4429,21 @@ mod tests {
         window.run_steps(8);
         assert_eq!(field(&window), "for-com");
         // The field of the other domain opens empty, and undo in it brings nothing back.
-        window.state_mut().show(org.clone());
+        window.state_mut().select(Some("example.org".into()));
         window.run();
         assert_eq!(window.query_all_by_label_contains("New value of").count(), 0, "nothing is being changed there");
         window.get_by_label("Change NOTIFY_FROM").click();
         window.run();
         undo(&mut window);
         assert_eq!(field(&window), "");
-        window.state_mut().show(com.clone());
+        window.state_mut().select(Some("example.com".into()));
         window.run();
         assert_eq!(field(&window), "for-com", "it is still there for its own domain");
 
         window.state_mut().screen = Screen::Sending;
         window.run();
         type_in(&mut window, "Subject", " for com");
-        window.state_mut().show(org.clone());
+        window.state_mut().select(Some("example.org".into()));
         window.run();
         window.get_by_role_and_label(Role::TextInput, "Subject").focus();
         window.run();
