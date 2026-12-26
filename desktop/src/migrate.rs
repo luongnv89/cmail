@@ -664,6 +664,21 @@ pub mod tests {
         assert!(!offered(None), "domains.json is in use");
     }
 
+    /// The app opened on a domain's own file: that is gone afterwards, and its path stands for the domain.
+    #[test]
+    fn the_app_on_the_file_of_one_domain_goes_on_with_it() {
+        let mut opened = Opened::new(&files());
+        let own = opened.directory().join("domains/example.org.env");
+        opened.window = app_window(opened_on(Home::new(Some(own.clone()))), egui::vec2(1040.0, 900.0));
+        opened.ask(SHOW);
+        opened.answer("Yes");
+        shown_screen(&mut opened.window);
+        assert!(!own.exists());
+        let app = opened.window.state();
+        assert_eq!((app.home.selected(), app.shown.is_split()), (Some("example.org"), true));
+        assert_eq!(app.shown.config().unwrap().get("DEST_EMAIL"), "me@example.org");
+    }
+
     #[test]
     fn files_that_changed_since_the_plan_stay_and_the_banner_names_its_own_button() {
         let mut opened = Opened::new(&files());

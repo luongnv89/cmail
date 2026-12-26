@@ -1783,11 +1783,13 @@ mod tests {
     }
 
     /// The environment is one per process and tests run in threads: tests that change it take
-    /// turns, and leave no exported setting behind and PATH and XDG_CONFIG_HOME as they were.
+    /// turns, and leave no exported setting behind and PATH and XDG_CONFIG_HOME as they were. Public DNS cannot be reached.
     pub fn environment() -> Environment {
         static ENVIRONMENT: Mutex<()> = Mutex::new(());
         let guard = ENVIRONMENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let kept = ["PATH", "XDG_CONFIG_HOME"].map(|name| (name, std::env::var_os(name)));
+        // No test asks public DNS: one that needs an answer serves it.
+        std::env::set_var("CMAIL_DOH_URL", "http://127.0.0.1:9/dns-query");
         Environment { kept, _guard: guard }
     }
 
@@ -3493,7 +3495,11 @@ mod tests {
                 ]);
             }
             lists.extend(routes.into_iter().map(|(request, result)| (request, vec![Reply::Result(result)])));
+            lists.extend(DOMAINS.map(|(domain, ..)| {
+                (format!("GET /dns-query?name=_dmarc.{domain}&type=TXT"), vec![sending::tests::missing()])
+            }));
             let (url, requests, _) = serving(lists);
+            std::env::set_var("CMAIL_DOH_URL", format!("{url}/dns-query"));
             std::env::set_var("CMAIL_CF_API", url);
             // As setup saves them: without the account.
             let record =
