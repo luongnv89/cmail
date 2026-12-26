@@ -21,10 +21,11 @@
   that is running.
 - The app works with `domains.json`. Health, Settings, Send as and Sending are about its
   default domain, or the only one, and no longer say that the configuration is
-  incomplete; with several domains and no default they say how to choose one. A change
-  is made for the domain on screen, also when another program has changed the default
-  one since, and the cron command names the domain. On Settings, the question about a
-  token says which domains use it. Setup continues a domain that is in `domains.json`,
+  incomplete. With several domains and no default, Settings has only the shared tokens
+  and the import to offer, and the other three say how to choose a domain. A change is
+  made for the domain on screen, also when another program has changed the default one
+  since, and the cron command names the domain. On Settings, the question about a token
+  says which domains use it. Setup continues a domain that is in `domains.json`,
   and on a fresh start it creates `.env` and `domains.json`, as `cmail setup` does. A
   problem of a domain that Settings does not edit names the domain beside the file
   (#275).

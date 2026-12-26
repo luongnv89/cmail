@@ -10,7 +10,7 @@
 
 use cmail::config::{self, Config, Place, Source};
 use cmail::domains::{self, Entry};
-use cmail::error::Result;
+use cmail::error::{die, Result};
 use cmail::forward::quoted;
 use cmail::program::Program;
 use std::path::{Path, PathBuf};
@@ -143,6 +143,16 @@ impl Site {
     /// The file with the settings of the domain.
     pub fn settings_path(&self) -> PathBuf {
         self.place.settings_path()
+    }
+
+    /// An error when the settings are not where they were when this was made, such as after `cmail config migrate`:
+    /// a token that was this domain's own can be shared by then.
+    pub fn check_place(&self) -> Result<()> {
+        let is_split = matches!(Place::at(self.file())?, Place::Split { .. });
+        if is_split == self.is_split() {
+            return Ok(());
+        }
+        die("another program has moved the settings; nothing was saved — press Reload first")
     }
 
     /// What is saved for the domain, with defaults but without the environment.

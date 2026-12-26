@@ -96,6 +96,7 @@ pub fn save(ctx: &Context<'_>, site: Site, key: &'static str, value: String) -> 
 
 fn set(ctx: &Context<'_>, site: &Site, key: &'static str, value: &str) -> Result<Vec<String>> {
     config::check_value(key, value)?;
+    site.check_place()?;
     let change = match (value.is_empty(), config::is_secret(key)) {
         (true, _) => "Clear",
         (false, true) => "Replace",
@@ -111,6 +112,7 @@ fn set(ctx: &Context<'_>, site: &Site, key: &'static str, value: &str) -> Result
     if !ctx.prompts.confirm(&format!("{change} {key}{of_domain} in {}?", site.settings_path().display())) {
         return die("cancelled — nothing was changed");
     }
+    site.check_place()?; // again: the question can stay open for long
     config::set_checked(|| site.config(), None, key, value)?;
     Ok(vec![format!("Updated {key} (value hidden).")])
 }
@@ -133,6 +135,7 @@ fn set_token(ctx: &Context<'_>, site: &Site, change: &str, key: &str, value: &st
     if !ctx.prompts.confirm(&format!("{change} {saved} in {}? {used}", site.file().display())) {
         return die("cancelled — nothing was changed");
     }
+    site.check_place()?;
     match config::set_token(site.file(), key, None, named.is_some().then_some(site.domain()), value)? {
         TokenSet::Saved { key, .. } => Ok(vec![format!("Updated {key} (value hidden).")]),
         // Another program changed domains.json since the question: the shared one needs a question of its own.
@@ -1127,6 +1130,30 @@ mod tests {
         assert_eq!(shown(&settings, "DEST_EMAIL").0, "new@example.net");
         let saved = |domain| Config::saved_in_split(env.clone(), domain).unwrap().get("DEST_EMAIL").to_string();
         assert_eq!((saved("example.com"), saved("example.org")), ("new@example.net".into(), "org@example.net".into()));
+    }
+
+    /// `cmail config migrate` can move the settings while they are on screen. A token of the file is then the shared
+    /// one, so it is not replaced before the screen knows that.
+    #[test]
+    fn a_change_waits_for_a_reload_once_the_settings_have_moved() {
+        let moved = "another program has moved the settings; nothing was saved — press Reload first";
+        let store = serde_json::json!({"version": 1, "domains": {"example.com": {}, "example.org": {}}});
+        let tokens = format!("CLOUDFLARE_API_TOKEN={OLD}\n");
+        for own in [false, true] {
+            let directory = TempDir::new();
+            let env = crate::site::tests::private(&directory, ".env", &format!("DOMAIN=example.org\n{tokens}"));
+            let text = format!("DOMAIN=example.com\n{tokens}");
+            let file = crate::site::tests::private(&directory, "domains/example.com.env", &text);
+            let settings = load(site(if own { &file } else { &env })).unwrap();
+            assert!(!settings.site.is_split());
+            std::fs::remove_file(&file).unwrap();
+            crate::site::tests::split(&directory, &tokens, &store);
+            for (key, value) in [("CLOUDFLARE_API_TOKEN", NEW), ("DEST_EMAIL", "new@example.net")] {
+                let (asked, settings) = run_on(settings.site.clone(), save_of(key, value), None);
+                assert_eq!((asked, outcome(&settings)), (None, Err(moved.into())), "{key}");
+            }
+            assert_eq!(std::fs::read_to_string(&env).unwrap(), tokens);
+        }
     }
 
     #[test]
