@@ -9,7 +9,7 @@
 
 use crate::domains::Row;
 use crate::health::Health;
-use crate::runner::{describe, Message, Operation};
+use crate::runner::{describe, sentence_for, Message, Operation};
 use crate::settings::Settings;
 use crate::site::{Home, Site};
 use crate::{domains, send_as, sending, settings, Dialogs, State};
@@ -182,14 +182,16 @@ impl<T: Part> Every<T> {
             }
         }
         match broken {
-            Some(error) => (self.running, self.state) = (Vec::new(), Some(State::Failed(error))),
-            None => self.settle(),
+            Some(error) if self.state.is_some() => {
+                (self.running, self.state) = (Vec::new(), Some(State::Failed(error)))
+            }
+            _ => self.settle(),
         }
     }
 
-    /// Show the parts, unless one is still being read.
+    /// Show the parts, unless one is still being read, or was forgotten since the last load: the next one reads it.
     fn settle(&mut self) {
-        if self.running.is_empty() {
+        if self.running.is_empty() && self.state.is_some() {
             let parts: Vec<&T> = self.domains.iter().filter_map(|site| self.parts.get(site)).collect();
             self.state = Some(T::join(&parts).map_or_else(State::Failed, State::Loaded));
         }
@@ -253,7 +255,7 @@ impl Every<Row> {
     }
 }
 
-/// A hash of the settings saved for each domain, to tell which domains a change has affected: a shared token is part of
+/// A hash of the settings saved for each domain and of how it is listed, to tell which domains a change has affected: a shared token is part of
 /// the settings of every domain that uses it. The hash has a random key and stays in memory; no token is kept.
 pub struct Stamps {
     key: RandomState,
@@ -269,18 +271,26 @@ impl Stamps {
 
     /// The domains whose settings are not what they were the last time, with those that came and went.
     pub fn renew(&mut self, home: &Home) -> HashSet<Site> {
-        let sites = home.entries().unwrap_or_default().iter().map(Site::from).chain([home.site_if_any()]).collect();
-        let sites: HashSet<Site> = sites;
-        let now: HashMap<Site, u64> = sites.into_iter().map(|site| (site.clone(), self.stamp(&site))).collect();
+        let own = home.site_if_any(); // listed below too, unless it has no domain yet
+        let mut now = HashMap::from([(own.clone(), self.stamp(&own, None))]);
+        now.extend(home.entries().unwrap_or_default().iter().map(|entry| {
+            let site = Site::from(entry);
+            let stamp = self.stamp(&site, Some(entry));
+            (site, stamp)
+        }));
         let before = std::mem::replace(&mut self.seen, now);
         let sites = before.keys().chain(self.seen.keys());
         sites.filter(|site| before.get(site) != self.seen.get(site)).cloned().collect()
     }
 
-    fn stamp(&self, site: &Site) -> u64 {
+    fn stamp(&self, site: &Site, entry: Option<&Entry>) -> u64 {
+        let listed = entry.map(|entry| {
+            let problem = entry.problem.as_ref().map(|problem| sentence_for(entry, problem));
+            (entry.state.as_str(), entry.default, problem)
+        });
         match site.config() {
-            Ok(config) => self.key.hash_one(KEYS.map(|key| config.get(key))),
-            Err(error) => self.key.hash_one(describe(&error)),
+            Ok(config) => self.key.hash_one((KEYS.map(|key| config.get(key)), listed)),
+            Err(error) => self.key.hash_one((describe(&error), listed)),
         }
     }
 }

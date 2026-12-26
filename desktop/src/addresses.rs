@@ -137,6 +137,11 @@ impl Panel {
                 (outcome(lines), None, changed)
             }
         };
+        // The dialog shows the new inbox at once, also while the table loads other domains again.
+        if let (Some(listing), Some((_, forwarding))) = (&listing, &mut self.chosen) {
+            let read = listing.addresses.iter().find(|read| read.address.eq_ignore_ascii_case(&forwarding.address));
+            *forwarding = read.cloned().unwrap_or_else(|| forwarding.clone());
+        }
         // What was typed stays until it has been used, so a refused change can be corrected.
         if matches!(outcome, Outcome::Done(_)) {
             self.inbox.clear();
@@ -279,7 +284,8 @@ impl Panel {
                 }
             }
         });
-        self.pick = Some(picked.clone());
+        // The inbox it forwards to now is not kept as picked: a change gives it another one.
+        self.pick = Some(picked.clone()).filter(|picked| *picked != Pick::Listed(current.to_string()));
         let inbox = match picked {
             Pick::Listed(email) => email,
             Pick::Another => self.inbox.trim().to_string(),

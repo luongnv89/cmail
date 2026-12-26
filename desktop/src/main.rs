@@ -244,9 +244,6 @@ impl App {
 
     /// Show `site` on the screens about one domain. What they hold for the one shown before stays.
     fn show(&mut self, site: Site) {
-        if site != self.shown {
-            self.refocus = false; // it was about the other domain's Reload
-        }
         self.header = Header::read(&self.home, &site);
         self.shown = site;
     }
@@ -3270,7 +3267,7 @@ mod tests {
             let environment = environment();
             drop_exported_settings();
             let verified = |email: &str| json!({"email": email, "verified": "2026-01-01T00:00:00Z"});
-            let mut routes = HashMap::new();
+            let (mut routes, mut lists) = (HashMap::new(), HashMap::new());
             for (domain, zone, account) in DOMAINS {
                 let rules = format!("/zones/{}/email/routing/rules", id(zone));
                 let inboxes = format!("/accounts/{}/email/routing/addresses", id(account));
@@ -3281,10 +3278,13 @@ mod tests {
                 };
                 let zone_data =
                     json!({"id": id(zone), "name": domain, "status": "active", "account": {"id": id(account)}});
+                let list = |inbox: &str| Box::new(Reply::Result(json!([rule(inbox)])));
+                let (before, then) = (list("owner@example.net"), list("new@example.net"));
+                let changes = Reply::Changes { after: format!("PUT {rules}/r1"), before, then };
+                lists.insert(format!("GET {rules}?per_page=50&page=1"), vec![changes]);
                 routes.extend([
                     (format!("GET /zones/{}", id(zone)), zone_data),
                     (format!("GET /zones/{}/email/routing", id(zone)), json!({"enabled": true, "status": "ready"})),
-                    (format!("GET {rules}?per_page=50&page=1"), json!([rule("owner@example.net")])),
                     (format!("GET {rules}/catch_all"), serde_json::Value::Null),
                     (format!("PUT {rules}/r1"), rule("new@example.net")),
                     (format!("GET {rules}/r1"), rule("new@example.net")),
@@ -3295,7 +3295,8 @@ mod tests {
                     (format!("POST {inboxes}"), json!({"email": "ghost@example.io", "verified": null})),
                 ]);
             }
-            let (url, requests) = runner::tests::cloudflare(routes);
+            lists.extend(routes.into_iter().map(|(request, result)| (request, vec![Reply::Result(result)])));
+            let (url, requests, _) = serving(lists);
             std::env::set_var("CMAIL_CF_API", url);
             let record = |zone, account| {
                 json!({"destination": "owner@example.net", "addresses": ["hello"], "zone_id": id(zone),
@@ -3349,6 +3350,7 @@ mod tests {
         fn switch(&mut self, domain: &str) {
             cmail::domains::set_default(&self.env, domain).unwrap();
             self.app.look().unwrap();
+            self.app.stamps.renew(&self.app.home); // so the next change is not blamed for it
             assert_eq!(self.app.shown.domain(), domain);
         }
 
@@ -3618,6 +3620,94 @@ mod tests {
         assert!(several.unread().iter().all(|screen| screen.ends_with("example.org")), "{:?}", several.unread());
     }
 
+    /// A change can end while a screen about every domain is still being read for the others.
+    #[test]
+    fn a_domain_changed_during_a_load_is_read_by_the_next_one() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        several.app.load_settings(&several.ctx);
+        several.settle(Answer::No);
+        let (com, org) = (several.site("example.com"), several.site("example.org"));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        several.app.load_inboxes(&several.ctx);
+        let slow = several.app.inboxes.running.iter().position(|(site, _)| *site == org).unwrap();
+        let (_, load) = several.app.inboxes.running.remove(slow);
+        let load = Operation::start(&several.app.workers, &several.ctx, move |_| {
+            wait.recv().unwrap();
+            match runner::tests::next(&load) {
+                Message::Done(read, _) => read,
+                Message::Ask(_) => panic!("a load asked something"),
+            }
+        });
+        several.app.inboxes.running.push((org, load));
+        several
+            .app
+            .change_settings(&several.ctx, settings::Action::Save { key: "NOTIFY_FROM", value: "alerts".into() });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while several.app.kept[&com].changing.is_some() {
+            eframe::App::logic(&mut several.app, &several.ctx, &mut eframe::Frame::_new_kittest());
+            if let Some((question, _)) = several.app.dialog.pop_front() {
+                question.answer(Answer::Yes);
+            }
+            assert!(Instant::now() < deadline, "the change never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+        several.settle(Answer::No);
+        assert!(several.app.inboxes.unread(), "a screen without example.com");
+        several.app.load_inboxes(&several.ctx);
+        several.settle(Answer::No);
+        let Some(State::Loaded(inboxes)) = &several.app.inboxes.state else { panic!("no inboxes") };
+        assert_eq!(inboxes.accounts[0].domains, ["example.com", "example.org"]);
+    }
+
+    /// The table loads other domains again after the change, and the dialog over it must not offer the old inbox.
+    #[test]
+    fn after_a_change_the_dialog_has_the_new_inbox_picked_while_other_domains_load() {
+        let mut several = Several::new();
+        several.settle(Answer::No);
+        // example.com was read before new@example.net was verified in the account it shares with example.org.
+        let com = several.site("example.com");
+        let mut listing = several.app.addresses.parts()[&com].clone().unwrap();
+        listing.inboxes = vec![("new@example.net".into(), false), ("owner@example.net".into(), true)];
+        several.app.addresses.put(com, Ok(listing));
+        several.app.load(&several.ctx);
+        let Several { app, _directory, _environment, .. } = several;
+        let mut window = theme::harness().build_ui_state(
+            |ui, app: &mut App| {
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::logic(app, ui.ctx(), &mut frame);
+                eframe::App::ui(app, ui, &mut frame);
+            },
+            app,
+        );
+        window.set_size(egui::vec2(1040.0, 680.0));
+        let until = |window: &mut Harness<'_, App>, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(window.state()) {
+                assert!(Instant::now() < deadline, "the change neither asked nor ended");
+                window.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            window.run_steps(3);
+        };
+        window.run_steps(3);
+        for button in ["hello@example.org", "new@example.net", addresses::CHANGE] {
+            window.get_by_label(button).click();
+            window.run_steps(3);
+        }
+        until(&mut window, &|app| !app.dialog.is_empty());
+        window.get_by_label("Yes").click();
+        window.step();
+        until(&mut window, &|app| !app.panel.busy() && !app.addresses.busy());
+        let picked = window.get_by_label("new@example.net (now)").accesskit_node().toggled();
+        assert_eq!(picked, Some(egui::accesskit::Toggled::True));
+        assert!(
+            window.get_by_label(addresses::CHANGE).accesskit_node().is_disabled(),
+            "one press would undo the change"
+        );
+    }
+
     #[test]
     fn a_setup_reads_its_domain_again_and_those_of_the_account_that_miss_its_inbox() {
         let mut several = Several::new();
@@ -3711,9 +3801,22 @@ mod tests {
         drop_exported_settings();
         let directory = TempDir::new();
         let config = directory.config("DOMAIN=example.com\nNOTIFY_FROM=alerts\n");
+        site::tests::private(&directory, "domains/example.org.env", "DOMAIN=example.org\n");
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, config.into(), Workers::default(), None, Outcome::default());
         app.recheck.stop();
+        let setups = |app: &mut App| {
+            app.load_domains(&ctx);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.domains.busy() {
+                app.domains.finished();
+                assert!(Instant::now() < deadline, "the domains never loaded");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let Some(State::Loaded(overview)) = &app.domains.state else { panic!("no domains") };
+            overview.rows.iter().map(|row| format!("{}: {}", row.name(), row.setup.as_str())).collect::<Vec<_>>()
+        };
+        assert_eq!(setups(&mut app), ["example.com (default): incomplete", "example.org: incomplete"]);
         app.kept().settings.state = Some(State::Loaded(settings::load(app.shown.clone()).unwrap()));
         app.change_settings(&ctx, settings::Action::Save { key: "DOMAIN", value: "example.org".into() });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3729,6 +3832,8 @@ mod tests {
         let shown = app.shown.clone();
         let Some(State::Loaded(settings)) = &app.kept().settings.state else { panic!("the settings are not there") };
         assert_eq!((&settings.site, settings.changed()), (&shown, true), "a further change is for the new domain");
+        // The change made the other file one that is not used, without a change to that file.
+        assert_eq!(setups(&mut app), ["example.org (default): incomplete", "example.org: unused"]);
     }
 
     #[test]
